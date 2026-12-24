@@ -6,6 +6,7 @@ use thiserror::Error;
 
 pub mod audit;
 pub mod policy;
+pub mod router;
 
 pub use audit::{
     derive_audit_key, AuditDecision, AuditEntry, EncryptedAuditLog, AUDIT_KEY_DOMAIN,
@@ -14,6 +15,7 @@ pub use audit::{
 pub use policy::{
     AgentPolicy, AgentTier, McpPolicyStore, RepoGrant, RequiredTier, POLICY_FILE_NAME,
 };
+pub use router::{McpResourceDescriptor, McpResourceTemplate, McpRouter, McpToolDescriptor};
 
 /// Errors returned by `ng-mcp` policy, audit, router, and transport operations.
 #[derive(Debug, Error)]

@@ -2839,14 +2839,20 @@ dependencies = [
 name = "ng-mcp"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "chrono",
+ "gix",
  "ng-core",
  "ng-crypto",
+ "ng-social",
+ "ng-sync",
  "ng-vcs",
  "postcard",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
  "uuid",
  "zeroize",
 ]

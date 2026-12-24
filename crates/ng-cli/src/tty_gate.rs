@@ -101,6 +101,18 @@ pub fn format_approval_action(action: &ApprovalAction) -> String {
             let repo_name = sanitize_terminal_text(repo_name);
             format!("restore cold backup for repository '{repo_name}'")
         }
+        ApprovalAction::CreateBackup { repo_name, label } => {
+            let repo_name = sanitize_terminal_text(repo_name);
+            match label {
+                Some(label) => {
+                    let label = sanitize_terminal_text(label);
+                    format!(
+                        "create server backup for repository '{repo_name}' with label \"{label}\""
+                    )
+                }
+                None => format!("create server backup for repository '{repo_name}'"),
+            }
+        }
         ApprovalAction::AdminEpochChange { repo_name, summary } => {
             let repo_name = sanitize_terminal_text(repo_name);
             let summary = sanitize_terminal_text(summary);
@@ -197,6 +209,20 @@ mod tests {
                     repo_name: "Gamma".into(),
                 },
                 "restore cold backup for repository 'Gamma'",
+            ),
+            (
+                ApprovalAction::CreateBackup {
+                    repo_name: "Gamma".into(),
+                    label: Some("pre-release".into()),
+                },
+                "create server backup for repository 'Gamma' with label \"pre-release\"",
+            ),
+            (
+                ApprovalAction::CreateBackup {
+                    repo_name: "Gamma".into(),
+                    label: None,
+                },
+                "create server backup for repository 'Gamma'",
             ),
             (
                 ApprovalAction::AdminEpochChange {

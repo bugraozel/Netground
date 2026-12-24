@@ -19,6 +19,10 @@ pub enum ApprovalAction {
     RestoreBackup {
         repo_name: String,
     },
+    CreateBackup {
+        repo_name: String,
+        label: Option<String>,
+    },
     AdminEpochChange {
         repo_name: String,
         summary: String,
