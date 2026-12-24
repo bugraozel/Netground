@@ -49,10 +49,19 @@ impl HybridKemPublicKey {
         );
         mlkem_ss.as_mut_slice().zeroize();
 
-        let shared_secret = derive_hybrid_secret(x25519_ss.as_bytes(), &mlkem_ss_bytes, context);
+        let ephemeral_pk_bytes = ephemeral_pk.to_bytes();
+        let mlkem_ct_bytes = mlkem_ct.as_slice();
+        let shared_secret = derive_hybrid_secret(
+            x25519_ss.as_bytes(),
+            &mlkem_ss_bytes,
+            &ephemeral_pk_bytes,
+            &self.x25519_pk,
+            mlkem_ct_bytes,
+            context,
+        );
         let ct = HybridKemCiphertext {
-            x25519_ephemeral_pk: ephemeral_pk.to_bytes(),
-            mlkem_ct: mlkem_ct.as_slice().to_vec(),
+            x25519_ephemeral_pk: ephemeral_pk_bytes,
+            mlkem_ct: mlkem_ct_bytes.to_vec(),
         };
         Ok((ct, shared_secret))
     }
@@ -150,6 +159,9 @@ impl HybridKemKeypair {
         Ok(derive_hybrid_secret(
             x25519_ss.as_bytes(),
             &mlkem_ss_bytes,
+            &ct.x25519_ephemeral_pk,
+            &self.public_key.x25519_pk,
+            ct.mlkem_ct.as_slice(),
             context,
         ))
     }
@@ -196,10 +208,23 @@ impl fmt::Debug for HybridKemKeypair {
     }
 }
 
-fn derive_hybrid_secret(x25519_ss: &[u8; 32], mlkem_ss: &[u8; 32], context: &[u8]) -> [u8; 32] {
-    let mut material = Zeroizing::new(Vec::with_capacity(64 + context.len()));
+fn derive_hybrid_secret(
+    x25519_ss: &[u8; 32],
+    mlkem_ss: &[u8; 32],
+    ephemeral_x25519_pk: &[u8; 32],
+    recipient_x25519_pk: &[u8; 32],
+    mlkem_ct: &[u8],
+    context: &[u8],
+) -> [u8; 32] {
+    let capacity = 32 * 4 + 8 + mlkem_ct.len() + 8 + context.len();
+    let mut material = Zeroizing::new(Vec::with_capacity(capacity));
     material.extend_from_slice(x25519_ss);
     material.extend_from_slice(mlkem_ss);
+    material.extend_from_slice(ephemeral_x25519_pk);
+    material.extend_from_slice(recipient_x25519_pk);
+    material.extend_from_slice(&(mlkem_ct.len() as u64).to_le_bytes());
+    material.extend_from_slice(mlkem_ct);
+    material.extend_from_slice(&(context.len() as u64).to_le_bytes());
     material.extend_from_slice(context);
     blake3::derive_key(HYBRID_KEM_KDF_CONTEXT, &material)
 }

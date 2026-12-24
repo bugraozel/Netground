@@ -428,6 +428,26 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_kem_binds_transcript_against_x25519_high_bit_malleability() {
+        let kp = HybridKemKeypair::generate();
+        let (mut ct, ss_sender) = kp.public_key().encapsulate(b"repo-wrap").unwrap();
+        assert_eq!(kp.decapsulate(&ct, b"repo-wrap").unwrap(), ss_sender);
+
+        // RFC 7748 masks bit 255 of the u-coordinate; transcript binding must make it distinct.
+        ct.x25519_ephemeral_pk[31] ^= 0x80;
+        let ss_flipped_eph = kp.decapsulate(&ct, b"repo-wrap").unwrap();
+        assert_ne!(ss_sender, ss_flipped_eph);
+
+        // Flipping bit 255 on the recipient public key must also yield a distinct shared secret.
+        let mut flipped_pk = kp.public_key().clone();
+        flipped_pk.x25519_pk[31] ^= 0x80;
+        let (ct_flipped_rcpt, ss_sender_flipped_rcpt) =
+            flipped_pk.encapsulate(b"repo-wrap").unwrap();
+        let ss_recv_flipped_rcpt = kp.decapsulate(&ct_flipped_rcpt, b"repo-wrap").unwrap();
+        assert_ne!(ss_sender_flipped_rcpt, ss_recv_flipped_rcpt);
+    }
+
+    #[test]
     fn hybrid_signature_requires_both_ed25519_and_mldsa65() {
         let kp = HybridSigningKeypair::generate();
         let sig = kp.sign("netground-v1-test", b"hello pqc");
