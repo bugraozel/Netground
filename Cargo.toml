@@ -7,6 +7,7 @@ members = [
     "crates/ng-sync",
     "crates/ng-server",
     "crates/ng-core",
+    "crates/ng-mcp",
     "crates/ng-cli",
 ]
 
@@ -24,6 +25,7 @@ ng-social = { path = "crates/ng-social" }
 ng-sync = { path = "crates/ng-sync" }
 ng-server = { path = "crates/ng-server" }
 ng-core = { path = "crates/ng-core" }
+ng-mcp = { path = "crates/ng-mcp" }
 
 # Cryptography (Pure Rust)
 ml-kem = { version = "0.3.8", features = ["getrandom", "zeroize"] }

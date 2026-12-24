@@ -2836,6 +2836,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ng-mcp"
+version = "0.1.0"
+dependencies = [
+ "ng-core",
+ "ng-crypto",
+ "ng-vcs",
+ "postcard",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "ng-server"
 version = "0.1.0"
 dependencies = [

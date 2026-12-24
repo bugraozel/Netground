@@ -171,6 +171,13 @@ impl DeviceIdentity {
         out
     }
 
+    /// Derive a domain-separated 32-byte local-only subkey from this device's secret bytes
+    /// using BLAKE3 key derivation so raw device key material stays inside `ng-crypto`.
+    pub fn derive_local_subkey(&self, domain: &str) -> Zeroizing<[u8; 32]> {
+        let secret = self.to_secret_bytes();
+        Zeroizing::new(blake3::derive_key(domain, secret.as_slice()))
+    }
+
     /// Restore a device identity from its 176-byte serialized UUID and secret seeds.
     pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
         if bytes.len() != 16 + RECOVERY_PLAINTEXT_LEN {

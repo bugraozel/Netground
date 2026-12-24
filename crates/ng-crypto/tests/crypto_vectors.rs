@@ -189,6 +189,7 @@ fn aad_context_canonical_encoding_matches_spec() {
     assert_eq!(ObjectType::SocialEvent as u8, 3);
     assert_eq!(ObjectType::KeyBag as u8, 4);
     assert_eq!(ObjectType::ColdBackup as u8, 5);
+    assert_eq!(ObjectType::AuditLog as u8, 6);
 }
 
 #[test]

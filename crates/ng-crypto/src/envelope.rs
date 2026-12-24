@@ -39,6 +39,7 @@ pub enum ObjectType {
     SocialEvent = 3,
     KeyBag = 4,
     ColdBackup = 5,
+    AuditLog = 6,
 }
 
 /// Mandatory authenticated associated data binding every ciphertext to its context.
