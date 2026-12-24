@@ -1,0 +1,336 @@
+//! Encrypted, hash-chained, hybrid-PQC-signed team social feed events.
+
+use std::collections::HashMap;
+
+use ng_crypto::{
+    open_envelope, seal_envelope, AadContext, CryptoError, EncryptedEnvelope, HybridSignature,
+    HybridSigningKeypair, HybridVerifyingKey, ObjectType, SocialEpochKey, PROTOCOL_VERSION,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::SocialError;
+
+/// Hybrid signature domain separator for team social events.
+pub const SOCIAL_EVENT_SIG_DOMAIN: &str = "netground-v1-social-event";
+
+const SOCIAL_EVENT_HASH_DOMAIN: &[u8] = b"netground-v1-social-event-hash\0";
+
+/// Review verdict attached to a [`SocialEventKind::ReviewComment`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReviewStatus {
+    CommentOnly,
+    Lgtm,
+    ChangesRequested,
+}
+
+/// Encrypted social feed event variants (`"knk güncelledim"` pings, chat notes, inline reviews).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SocialEventKind {
+    CommitPing {
+        message: String,
+        commit_oid: String,
+        changed_files_count: u32,
+        mentions: Vec<String>,
+    },
+    ChatNote {
+        message: String,
+        mentions: Vec<String>,
+    },
+    ReviewComment {
+        commit_oid: String,
+        file_path: String,
+        start_line: u32,
+        end_line: u32,
+        body: String,
+        status: ReviewStatus,
+    },
+}
+
+/// Plaintext social event payload sealed inside a [`SignedSocialEvent`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocialEventPayload {
+    pub author_display_hint: String,
+    pub created_at_unix: i64,
+    pub kind: SocialEventKind,
+}
+
+/// Hash-chained, hybrid-PQC-signed social event containing an AEAD-encrypted [`SocialEventPayload`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedSocialEvent {
+    pub repo_id: Uuid,
+    pub epoch: u64,
+    pub seq: u64,
+    pub prev_event_hash: Option<[u8; 32]>,
+    pub encrypted_payload: EncryptedEnvelope,
+    pub author_pubkey_hash: [u8; 32],
+    pub signature: HybridSignature,
+}
+
+impl SignedSocialEvent {
+    /// Compute the canonical BLAKE3 event hash committing to all canonical fields and signature.
+    pub fn event_hash(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(SOCIAL_EVENT_HASH_DOMAIN);
+        let signing_bytes = canonical_signing_bytes(
+            self.repo_id,
+            self.epoch,
+            self.seq,
+            self.prev_event_hash,
+            &self.author_pubkey_hash,
+            &self.encrypted_payload,
+        );
+        hasher.update(&signing_bytes);
+        let ed_len = u32::try_from(self.signature.ed25519_sig.len()).unwrap_or(u32::MAX);
+        hasher.update(&ed_len.to_be_bytes());
+        hasher.update(&self.signature.ed25519_sig);
+        let mldsa_len = u32::try_from(self.signature.mldsa_sig.len()).unwrap_or(u32::MAX);
+        hasher.update(&mldsa_len.to_be_bytes());
+        hasher.update(&self.signature.mldsa_sig);
+        *hasher.finalize().as_bytes()
+    }
+}
+
+/// Encrypt `payload` under `key.social_enc_key()` and sign the event envelope with `signer`.
+pub fn create_signed_event(
+    repo_id: Uuid,
+    key: &SocialEpochKey,
+    seq: u64,
+    prev_hash: Option<[u8; 32]>,
+    payload: &SocialEventPayload,
+    signer: &HybridSigningKeypair,
+    author_pubkey_hash: [u8; 32],
+) -> Result<SignedSocialEvent, SocialError> {
+    let plaintext = Zeroizing::new(
+        postcard::to_stdvec(payload).map_err(|e| SocialError::Serialization(e.to_string()))?,
+    );
+    let aad = AadContext {
+        protocol_version: PROTOCOL_VERSION,
+        repo_id,
+        epoch: key.epoch,
+        object_type: ObjectType::SocialEvent,
+    };
+    let enc_key = Zeroizing::new(key.social_enc_key());
+    let encrypted_payload = seal_envelope(&enc_key, aad, &plaintext)?;
+
+    let msg = canonical_signing_bytes(
+        repo_id,
+        key.epoch,
+        seq,
+        prev_hash,
+        &author_pubkey_hash,
+        &encrypted_payload,
+    );
+    let signature = signer.sign(SOCIAL_EVENT_SIG_DOMAIN, &msg);
+
+    Ok(SignedSocialEvent {
+        repo_id,
+        epoch: key.epoch,
+        seq,
+        prev_event_hash: prev_hash,
+        encrypted_payload,
+        author_pubkey_hash,
+        signature,
+    })
+}
+
+/// Verify causal chain linkage, AAD binding, and hybrid signature on `event`, then decrypt if
+/// `keys` contains the event's epoch key.
+///
+/// Returns `Ok(None)` when `keys` does not hold `event.epoch` (e.g., pre-join epochs for a
+/// `FromJoin` member) after verifying `prev_event_hash`, AAD binding, and the hybrid signature.
+pub fn verify_and_decrypt_event(
+    event: &SignedSocialEvent,
+    keys: &HashMap<u64, SocialEpochKey>,
+    verifier: &HybridVerifyingKey,
+    expected_prev_hash: Option<[u8; 32]>,
+) -> Result<Option<SocialEventPayload>, SocialError> {
+    if event.prev_event_hash != expected_prev_hash {
+        return Err(SocialError::BrokenChain);
+    }
+
+    let expected_aad = AadContext {
+        protocol_version: PROTOCOL_VERSION,
+        repo_id: event.repo_id,
+        epoch: event.epoch,
+        object_type: ObjectType::SocialEvent,
+    };
+    if event.encrypted_payload.aad != expected_aad {
+        return Err(SocialError::Crypto(CryptoError::AuthenticationFailed));
+    }
+
+    let msg = canonical_signing_bytes(
+        event.repo_id,
+        event.epoch,
+        event.seq,
+        event.prev_event_hash,
+        &event.author_pubkey_hash,
+        &event.encrypted_payload,
+    );
+    verifier.verify(SOCIAL_EVENT_SIG_DOMAIN, &msg, &event.signature)?;
+
+    let Some(key) = keys.get(&event.epoch) else {
+        return Ok(None);
+    };
+    if key.epoch != event.epoch {
+        return Err(SocialError::EventEpochMismatch {
+            expected: event.epoch,
+            actual: key.epoch,
+        });
+    }
+
+    let enc_key = Zeroizing::new(key.social_enc_key());
+    let plaintext = Zeroizing::new(open_envelope(
+        &enc_key,
+        &expected_aad,
+        &event.encrypted_payload,
+    )?);
+    let payload = postcard::from_bytes::<SocialEventPayload>(&plaintext)
+        .map_err(|e| SocialError::Serialization(e.to_string()))?;
+    Ok(Some(payload))
+}
+
+fn canonical_signing_bytes(
+    repo_id: Uuid,
+    epoch: u64,
+    seq: u64,
+    prev_event_hash: Option<[u8; 32]>,
+    author_pubkey_hash: &[u8; 32],
+    encrypted_payload: &EncryptedEnvelope,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        2 + 16 + 8 + 8 + 33 + 32 + 27 + 24 + 8 + encrypted_payload.ciphertext.len(),
+    );
+    out.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    out.extend_from_slice(repo_id.as_bytes());
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
+    match prev_event_hash {
+        None => out.push(0),
+        Some(prev) => {
+            out.push(1);
+            out.extend_from_slice(&prev);
+        }
+    }
+    out.extend_from_slice(author_pubkey_hash);
+    out.extend_from_slice(&encrypted_payload.aad.to_bytes());
+    out.extend_from_slice(&encrypted_payload.nonce);
+    out.extend_from_slice(&(encrypted_payload.ciphertext.len() as u64).to_be_bytes());
+    out.extend_from_slice(&encrypted_payload.ciphertext);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resigned_cross_repo_and_cross_epoch_aad_forgery_is_rejected() {
+        let repo_a = Uuid::new_v4();
+        let repo_b = Uuid::new_v4();
+        let key0 = SocialEpochKey::generate(0);
+        let key1 = SocialEpochKey::generate(1);
+        let signer = HybridSigningKeypair::generate();
+        let author_hash = [0x44; 32];
+        let payload = SocialEventPayload {
+            author_display_hint: "alice".into(),
+            created_at_unix: 1_766_580_200,
+            kind: SocialEventKind::ChatNote {
+                message: "hello".into(),
+                mentions: vec![],
+            },
+        };
+
+        let original =
+            create_signed_event(repo_a, &key0, 1, None, &payload, &signer, author_hash).unwrap();
+
+        // Cross-repo replay with forged AAD metadata and fresh valid signature
+        let mut cross_repo_env = original.encrypted_payload.clone();
+        cross_repo_env.aad.repo_id = repo_b;
+        let msg_b = canonical_signing_bytes(
+            repo_b,
+            original.epoch,
+            original.seq,
+            original.prev_event_hash,
+            &author_hash,
+            &cross_repo_env,
+        );
+        let forged_repo = SignedSocialEvent {
+            repo_id: repo_b,
+            epoch: original.epoch,
+            seq: original.seq,
+            prev_event_hash: original.prev_event_hash,
+            encrypted_payload: cross_repo_env,
+            author_pubkey_hash: author_hash,
+            signature: signer.sign(SOCIAL_EVENT_SIG_DOMAIN, &msg_b),
+        };
+
+        // Cross-epoch replay with forged AAD metadata and fresh valid signature
+        let mut cross_epoch_env = original.encrypted_payload.clone();
+        cross_epoch_env.aad.epoch = 1;
+        let msg_e1 = canonical_signing_bytes(
+            repo_a,
+            1,
+            original.seq,
+            original.prev_event_hash,
+            &author_hash,
+            &cross_epoch_env,
+        );
+        let forged_epoch = SignedSocialEvent {
+            repo_id: repo_a,
+            epoch: 1,
+            seq: original.seq,
+            prev_event_hash: original.prev_event_hash,
+            encrypted_payload: cross_epoch_env,
+            author_pubkey_hash: author_hash,
+            signature: signer.sign(SOCIAL_EVENT_SIG_DOMAIN, &msg_e1),
+        };
+
+        let keys = HashMap::from([(0, key0), (1, key1)]);
+        let err_repo = verify_and_decrypt_event(&forged_repo, &keys, signer.verifying_key(), None)
+            .unwrap_err();
+        assert!(matches!(
+            err_repo,
+            SocialError::Crypto(CryptoError::AuthenticationFailed)
+        ));
+
+        let err_epoch =
+            verify_and_decrypt_event(&forged_epoch, &keys, signer.verifying_key(), None)
+                .unwrap_err();
+        assert!(matches!(
+            err_epoch,
+            SocialError::Crypto(CryptoError::AuthenticationFailed)
+        ));
+    }
+
+    #[test]
+    fn event_hash_commits_to_all_fields_and_signature() {
+        let repo_id = Uuid::new_v4();
+        let key = SocialEpochKey::generate(0);
+        let signer = HybridSigningKeypair::generate();
+        let payload = SocialEventPayload {
+            author_display_hint: "alice".into(),
+            created_at_unix: 1_766_580_300,
+            kind: SocialEventKind::ChatNote {
+                message: "hash check".into(),
+                mentions: vec![],
+            },
+        };
+        let event =
+            create_signed_event(repo_id, &key, 1, None, &payload, &signer, [0x11; 32]).unwrap();
+        let base_hash = event.event_hash();
+
+        let mut mod_seq = event.clone();
+        mod_seq.seq = 2;
+        assert_ne!(base_hash, mod_seq.event_hash());
+
+        let mut mod_sig = event.clone();
+        mod_sig.signature.ed25519_sig[0] ^= 0x01;
+        assert_ne!(base_hash, mod_sig.event_hash());
+
+        let mut mod_prev = event;
+        mod_prev.prev_event_hash = Some([0x22; 32]);
+        assert_ne!(base_hash, mod_prev.event_hash());
+    }
+}

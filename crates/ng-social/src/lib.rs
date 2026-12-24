@@ -1,11 +1,29 @@
 //! Encrypted team social feed DAG (CommitPing, ChatNote, ReviewComment) for Netground.
 
-use blake3 as _;
+use ng_crypto::CryptoError;
+use thiserror::Error;
+
+// Retained until downstream tasks or timestamps consume `chrono` in `ng-social`.
 use chrono as _;
-use ng_crypto as _;
-use postcard as _;
-use serde as _;
-use thiserror as _;
-use uuid as _;
+
+pub mod events;
+
+pub use events::{
+    create_signed_event, verify_and_decrypt_event, ReviewStatus, SignedSocialEvent,
+    SocialEventKind, SocialEventPayload, SOCIAL_EVENT_SIG_DOMAIN,
+};
 
 pub const SOCIAL_PROTOCOL_VERSION: u8 = 1;
+
+/// Errors returned by Netground social event feed operations.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum SocialError {
+    #[error("crypto error: {0}")]
+    Crypto(#[from] CryptoError),
+    #[error("serialization error: {0}")]
+    Serialization(String),
+    #[error("broken social event chain")]
+    BrokenChain,
+    #[error("social event epoch mismatch: expected {expected}, got {actual}")]
+    EventEpochMismatch { expected: u64, actual: u64 },
+}
