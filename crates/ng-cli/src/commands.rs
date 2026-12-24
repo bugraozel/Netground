@@ -924,10 +924,11 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
                         Ok(generated.snippet)
                     }
                     Some(out_path) => {
-                        let existing = if out_path.exists() {
-                            Some(std::fs::read_to_string(&out_path)?)
-                        } else {
-                            None
+                        let target_mode = config_output_mode(&out_path)?;
+                        let existing = match std::fs::read_to_string(&out_path) {
+                            Ok(prev) => Some(prev),
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                            Err(err) => return Err(err.into()),
                         };
                         let content = match kind {
                             McpClientKind::Claude
@@ -964,7 +965,7 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
                                 }
                             }
                         };
-                        write_file_atomic(&out_path, content.as_bytes())?;
+                        write_file_atomic_with_mode(&out_path, content.as_bytes(), target_mode)?;
                         Ok(format!(
                             "mcp config written\nclient: {}\nformat: {}\nout: {}\nsuggested_path: {}",
                             generated.client,
@@ -1378,63 +1379,196 @@ fn resolve_repo_id(raw: &str, data_dir: &Path) -> Result<Uuid, CliError> {
     )))
 }
 
-fn codex_config_has_server_section(existing: &str, server_name: &str) -> bool {
-    let bare_header = format!("[mcp_servers.{server_name}]");
-    let sub_prefix = format!("[mcp_servers.{server_name}.");
-    let dq_header = format!("[mcp_servers.\"{server_name}\"]");
-    let dq_sub_prefix = format!("[mcp_servers.\"{server_name}\".");
-    let sq_header = format!("[mcp_servers.'{server_name}']");
-    let sq_sub_prefix = format!("[mcp_servers.'{server_name}'.");
-    let dotted_assign = format!("mcp_servers.{server_name}");
-    let dotted_sub = format!("mcp_servers.{server_name}.");
-    let quoted_name = format!("\"{server_name}\"");
-    let single_quoted_name = format!("'{server_name}'");
-    let mut in_mcp_servers = false;
+fn config_output_mode(path: &Path) -> Result<Option<u32>, io::Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        match std::fs::metadata(path) {
+            Ok(meta) => Ok(Some(meta.permissions().mode() & 0o777)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Some(0o600)),
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
 
-    for raw_line in existing.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let without_comment = trimmed
-            .split_once('#')
-            .map_or(trimmed, |(before, _)| before.trim());
-        if without_comment.starts_with('[') {
-            in_mcp_servers = without_comment == "[mcp_servers]";
-            if without_comment == bare_header
-                || without_comment.starts_with(&sub_prefix)
-                || without_comment == dq_header
-                || without_comment.starts_with(&dq_sub_prefix)
-                || without_comment == sq_header
-                || without_comment.starts_with(&sq_sub_prefix)
-            {
-                return true;
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_basic = false;
+    let mut in_literal = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_basic {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_basic = false;
             }
             continue;
         }
-        if let Some(after) = trimmed.strip_prefix(&dotted_assign) {
-            if after.trim_start().starts_with('=') {
-                return true;
+        if in_literal {
+            if ch == '\'' {
+                in_literal = false;
             }
+            continue;
         }
-        if trimmed.starts_with(&dotted_sub) {
-            return true;
+        match ch {
+            '"' => in_basic = true,
+            '\'' => in_literal = true,
+            '#' => return &line[..idx],
+            _ => {}
         }
-        if in_mcp_servers {
-            for key in [
-                server_name,
-                quoted_name.as_str(),
-                single_quoted_name.as_str(),
-            ] {
-                if let Some(after) = trimmed.strip_prefix(key) {
-                    let rest = after.trim_start();
-                    if rest.starts_with('=') || rest.starts_with('.') {
+    }
+    line
+}
+
+fn parse_toml_key_path(mut input: &str) -> Option<(Vec<String>, &str)> {
+    let mut segments = Vec::new();
+    loop {
+        input = input.trim_start_matches([' ', '\t']);
+        let (segment, rest) = if let Some(after_open) = input.strip_prefix('"') {
+            let mut key = String::new();
+            let mut chars = after_open.char_indices();
+            let mut end_idx = None;
+            while let Some((idx, ch)) = chars.next() {
+                match ch {
+                    '\\' => {
+                        let (_, esc) = chars.next()?;
+                        let unescaped = match esc {
+                            '\\' => '\\',
+                            '"' => '"',
+                            'b' => '\u{0008}',
+                            't' => '\t',
+                            'n' => '\n',
+                            'f' => '\u{000c}',
+                            'r' => '\r',
+                            'u' => {
+                                let mut hex = String::with_capacity(4);
+                                for _ in 0..4 {
+                                    hex.push(chars.next()?.1);
+                                }
+                                char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?
+                            }
+                            'U' => {
+                                let mut hex = String::with_capacity(8);
+                                for _ in 0..8 {
+                                    hex.push(chars.next()?.1);
+                                }
+                                char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?
+                            }
+                            _ => return None,
+                        };
+                        key.push(unescaped);
+                    }
+                    '"' => {
+                        end_idx = Some(idx + 1);
+                        break;
+                    }
+                    c if c.is_control() => return None,
+                    c => key.push(c),
+                }
+            }
+            let end = end_idx?;
+            (key, &after_open[end..])
+        } else if let Some(after_open) = input.strip_prefix('\'') {
+            let end = after_open.find('\'')?;
+            let key = &after_open[..end];
+            if key.chars().any(char::is_control) {
+                return None;
+            }
+            (key.to_owned(), &after_open[end + 1..])
+        } else {
+            let len = input
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                .count();
+            if len == 0 {
+                return None;
+            }
+            (input[..len].to_owned(), &input[len..])
+        };
+
+        segments.push(segment);
+        let rest = rest.trim_start_matches([' ', '\t']);
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            input = after_dot;
+        } else {
+            return Some((segments, rest));
+        }
+    }
+}
+
+fn codex_config_has_server_section(existing: &str, server_name: &str) -> bool {
+    let content = existing.strip_prefix('\u{feff}').unwrap_or(existing);
+    let mut current_table: Vec<String> = Vec::new();
+
+    for raw_line in content.lines() {
+        let code = strip_toml_comment(raw_line).trim();
+        if code.is_empty() {
+            continue;
+        }
+
+        if let Some(after_open) = code.strip_prefix("[[") {
+            if let Some((segments, rest)) = parse_toml_key_path(after_open) {
+                if rest
+                    .trim_start_matches([' ', '\t'])
+                    .strip_prefix("]]")
+                    .is_some_and(|tail| tail.trim().is_empty())
+                {
+                    if segments.len() == 1 && segments[0] == "mcp_servers"
+                        || segments.len() >= 2
+                            && segments[0] == "mcp_servers"
+                            && segments[1] == server_name
+                    {
                         return true;
                     }
+                    current_table = segments;
+                    continue;
+                }
+            }
+            continue;
+        }
+
+        if let Some(after_open) = code.strip_prefix('[') {
+            if let Some((segments, rest)) = parse_toml_key_path(after_open) {
+                if rest
+                    .trim_start_matches([' ', '\t'])
+                    .strip_prefix(']')
+                    .is_some_and(|tail| tail.trim().is_empty())
+                {
+                    if segments.len() >= 2
+                        && segments[0] == "mcp_servers"
+                        && segments[1] == server_name
+                    {
+                        return true;
+                    }
+                    current_table = segments;
+                    continue;
+                }
+            }
+            continue;
+        }
+
+        if let Some((key_segments, rest)) = parse_toml_key_path(code) {
+            if rest.trim_start_matches([' ', '\t']).starts_with('=') {
+                let mut full_key = current_table.clone();
+                full_key.extend(key_segments);
+                if full_key.len() == 1 && full_key[0] == "mcp_servers" {
+                    return true;
+                }
+                if full_key.len() >= 2 && full_key[0] == "mcp_servers" && full_key[1] == server_name
+                {
+                    return true;
                 }
             }
         }
     }
+
     false
 }
 
@@ -1470,6 +1604,11 @@ fn write_file_atomic_with_mode(
         #[cfg(not(unix))]
         let _ = unix_mode;
         let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
         file.write_all(bytes)?;
         file.flush()?;
         file.sync_all()?;
@@ -1619,11 +1758,28 @@ mod tests {
         for existing in [
             "[mcp_servers.netground]\ncommand = \"ng\"\n",
             "  [mcp_servers.netground] # comment\n",
+            "\u{feff}[mcp_servers.netground]\ncommand = \"ng\"\n",
+            "\u{feff}mcp_servers = { other = { command = \"npx\" } }\n",
             "[mcp_servers.netground.env]\nFOO = \"1\"\n",
             "[mcp_servers.\"netground\"]\ncommand = \"ng\"\n",
             "[mcp_servers.'netground']\ncommand = \"ng\"\n",
+            "[ mcp_servers.netground ]\ncommand = \"ng\"\n",
+            "[mcp_servers . netground]\ncommand = \"ng\"\n",
+            "[[mcp_servers.netground]]\ncommand = \"ng\"\n",
+            "[[mcp_servers]]\ncommand = \"ng\"\n",
+            "[\"mcp_servers\".\"netground\"]\ncommand = \"ng\"\n",
+            "mcp_servers = { other = { command = \"npx\" } }\n",
+            "\"mcp_servers\" = { other = { command = \"npx\" } }\n",
+            "'mcp_servers' = { other = { command = \"npx\" } }\n",
             "mcp_servers.netground = { command = \"ng\" }\n",
+            "mcp_servers.\"netground\" = { command = \"ng\" }\n",
+            "mcp_servers.'netground' = { command = \"ng\" }\n",
+            "\"mcp_servers\".netground = { command = \"ng\" }\n",
+            "mcp_servers . netground = { command = \"ng\" }\n",
+            "mcp_servers . \"netground\" . command = \"ng\"\n",
             "[mcp_servers]\nnetground = { command = \"ng\" }\n",
+            "[mcp_servers]\n\"netground\".command = \"ng\"\n",
+            "[mcp_servers]\n'netground' = { command = \"ng\" }\n",
         ] {
             assert!(
                 codex_config_has_server_section(existing, "netground"),
@@ -1632,17 +1788,74 @@ mod tests {
         }
         for safe in [
             "",
+            "\u{feff}model = \"gpt-5\"\n",
             "model = \"gpt-5\"\n",
             "[mcp_servers.other]\ncommand = \"npx\"\n",
+            "[mcp_servers.other]\ncommand = \"echo # [mcp_servers.netground]\"\n",
             "# [mcp_servers.netground]\n",
             "[mcp_servers.netground-dev]\ncommand = \"ng\"\n",
             "[other]\nnetground = true\n",
+            "[other]\nmcp_servers = {}\n",
         ] {
             assert!(
                 !codex_config_has_server_section(safe, "netground"),
                 "unexpected collision detection for:\n{safe}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_config_out_defaults_to_0600_and_preserves_existing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let ctx = CliContext {
+            default_data_dir: tmp.path().join("data"),
+            vault: Arc::new(ng_core::MemoryVault::new()),
+            approval_gate: Arc::new(ng_core::DenyAllGate),
+            passphrase_provider: None,
+        };
+
+        let new_cfg = tmp.path().join("new-claude.json");
+        let cli = Cli::try_parse_from([
+            "ng",
+            "mcp",
+            "config",
+            "--client",
+            "claude",
+            "--out",
+            new_cfg.to_str().unwrap(),
+        ])
+        .unwrap();
+        execute_cli(cli, &ctx).await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&new_cfg).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let existing_cfg = tmp.path().join("existing-claude.json");
+        std::fs::write(&existing_cfg, r#"{"theme":"dark"}"#).unwrap();
+        std::fs::set_permissions(&existing_cfg, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let cli = Cli::try_parse_from([
+            "ng",
+            "mcp",
+            "config",
+            "--client",
+            "claude",
+            "--out",
+            existing_cfg.to_str().unwrap(),
+        ])
+        .unwrap();
+        execute_cli(cli, &ctx).await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&existing_cfg)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
     }
 
     #[test]
