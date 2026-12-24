@@ -18,6 +18,15 @@ const AAD_ENCODED_LEN: usize = 2 + 16 + 8 + 1;
 /// Domain separation prefix for hybrid KEM key wrapping context.
 const KEY_WRAP_CONTEXT_PREFIX: &[u8] = b"netground-v1-key-wrap\0";
 
+/// Domain separation prefix for per-message AEAD subkey derivation.
+const AEAD_SUBKEY_PREFIX: &[u8] = b"netground-v1-aead-enc\0";
+
+/// Domain separation prefix for CMT-4 key/context/tag commitment derivation.
+const AEAD_COMMITMENT_PREFIX: &[u8] = b"netground-v1-aead-cmt4\0";
+
+/// Poly1305 authentication tag length appended by XChaCha20-Poly1305.
+const POLY1305_TAG_LEN: usize = 16;
+
 /// Encoded byte length of [`build_key_wrap_context`].
 const KEY_WRAP_CONTEXT_LEN: usize = KEY_WRAP_CONTEXT_PREFIX.len() + AAD_ENCODED_LEN + 32;
 
@@ -54,16 +63,18 @@ impl AadContext {
     }
 }
 
-/// Authenticated XChaCha20-Poly1305 ciphertext envelope with its [`AadContext`] and 192-bit nonce.
+/// Authenticated, key-committing (CMT-4) XChaCha20-Poly1305 ciphertext envelope with its
+/// [`AadContext`], 192-bit nonce, and 32-byte BLAKE3 key/context/tag commitment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedEnvelope {
     pub aad: AadContext,
     pub nonce: [u8; 24],
+    pub key_commitment: [u8; 32],
     pub ciphertext: Vec<u8>,
 }
 
-/// Seal `plaintext` under `key` with XChaCha20-Poly1305, a fresh random 24-byte nonce,
-/// and mandatory AAD binding `aad.to_bytes()`.
+/// Seal `plaintext` under `key` with CMT-4 key-committing XChaCha20-Poly1305, a fresh random
+/// 24-byte nonce, per-message derived subkey, and mandatory AAD binding `aad.to_bytes()`.
 pub fn seal_envelope(
     key: &[u8; 32],
     aad: AadContext,
@@ -73,7 +84,8 @@ pub fn seal_envelope(
     rand::rng().fill(&mut nonce_bytes);
 
     let aad_bytes = aad.to_bytes();
-    let cipher = XChaCha20Poly1305::new(key.into());
+    let enc_key = derive_per_message_enc_key(key, &nonce_bytes, &aad_bytes);
+    let cipher = XChaCha20Poly1305::new((&*enc_key).into());
     let nonce = XNonce::from(nonce_bytes);
     let ciphertext = cipher
         .encrypt(
@@ -85,26 +97,41 @@ pub fn seal_envelope(
         )
         .map_err(|_| CryptoError::AuthenticationFailed)?;
 
+    if ciphertext.len() < POLY1305_TAG_LEN {
+        return Err(CryptoError::AuthenticationFailed);
+    }
+    let poly1305_tag = &ciphertext[ciphertext.len() - POLY1305_TAG_LEN..];
+    let key_commitment = compute_key_commitment(key, &nonce_bytes, &aad_bytes, poly1305_tag);
+
     Ok(EncryptedEnvelope {
         aad,
         nonce: nonce_bytes,
+        key_commitment,
         ciphertext,
     })
 }
 
-/// Open and authenticate `env` under `key`, verifying both `env.aad == *expected_aad`
-/// and the XChaCha20-Poly1305 authentication tag over `expected_aad.to_bytes()`.
+/// Open and authenticate `env` under `key`, verifying `env.aad == *expected_aad`,
+/// the constant-time CMT-4 `key_commitment`, and the XChaCha20-Poly1305 authentication tag.
 pub fn open_envelope(
     key: &[u8; 32],
     expected_aad: &AadContext,
     env: &EncryptedEnvelope,
 ) -> Result<Vec<u8>, CryptoError> {
-    if env.aad != *expected_aad {
+    if env.aad != *expected_aad || env.ciphertext.len() < POLY1305_TAG_LEN {
         return Err(CryptoError::AuthenticationFailed);
     }
 
     let aad_bytes = expected_aad.to_bytes();
-    let cipher = XChaCha20Poly1305::new(key.into());
+    let poly1305_tag = &env.ciphertext[env.ciphertext.len() - POLY1305_TAG_LEN..];
+    let expected_commitment = compute_key_commitment(key, &env.nonce, &aad_bytes, poly1305_tag);
+    // `blake3::Hash::eq` performs a constant-time comparison.
+    if blake3::Hash::from(expected_commitment) != blake3::Hash::from(env.key_commitment) {
+        return Err(CryptoError::AuthenticationFailed);
+    }
+
+    let enc_key = derive_per_message_enc_key(key, &env.nonce, &aad_bytes);
+    let cipher = XChaCha20Poly1305::new((&*enc_key).into());
     let nonce = XNonce::from(env.nonce);
     cipher
         .decrypt(
@@ -115,6 +142,32 @@ pub fn open_envelope(
             },
         )
         .map_err(|_| CryptoError::AuthenticationFailed)
+}
+
+fn derive_per_message_enc_key(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad_bytes: &[u8; AAD_ENCODED_LEN],
+) -> Zeroizing<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    hasher.update(AEAD_SUBKEY_PREFIX);
+    hasher.update(nonce);
+    hasher.update(aad_bytes);
+    Zeroizing::new(*hasher.finalize().as_bytes())
+}
+
+fn compute_key_commitment(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad_bytes: &[u8; AAD_ENCODED_LEN],
+    poly1305_tag: &[u8],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    hasher.update(AEAD_COMMITMENT_PREFIX);
+    hasher.update(nonce);
+    hasher.update(aad_bytes);
+    hasher.update(poly1305_tag);
+    *hasher.finalize().as_bytes()
 }
 
 /// A 32-byte epoch secret wrapped to a single recipient hybrid KEM public key.

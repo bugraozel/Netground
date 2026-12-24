@@ -1475,7 +1475,7 @@ async fn upload_blobs_batched<T: SyncTransport>(
     let mut est_bytes = 16usize;
 
     for chunk in chunks {
-        let chunk_est = 32 + 8 + 64 + chunk.envelope.ciphertext.len();
+        let chunk_est = 32 + 8 + 96 + chunk.envelope.ciphertext.len();
         if !batch.is_empty()
             && (batch.len() >= MAX_UPLOAD_BATCH_COUNT
                 || est_bytes.saturating_add(chunk_est) > MAX_UPLOAD_BATCH_BYTES)

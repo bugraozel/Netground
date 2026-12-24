@@ -177,7 +177,7 @@ fn canonical_signing_bytes(
     author_pubkey_hash: &[u8; 32],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(
-        2 + 16 + 8 + 8 + 33 + 27 + 24 + 8 + encrypted_payload.ciphertext.len() + 32,
+        2 + 16 + 8 + 8 + 33 + 27 + 24 + 32 + 8 + encrypted_payload.ciphertext.len() + 32,
     );
     out.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
     out.extend_from_slice(repo_id.as_bytes());
@@ -192,6 +192,7 @@ fn canonical_signing_bytes(
     }
     out.extend_from_slice(&encrypted_payload.aad.to_bytes());
     out.extend_from_slice(&encrypted_payload.nonce);
+    out.extend_from_slice(&encrypted_payload.key_commitment);
     out.extend_from_slice(&(encrypted_payload.ciphertext.len() as u64).to_be_bytes());
     out.extend_from_slice(&encrypted_payload.ciphertext);
     out.extend_from_slice(author_pubkey_hash);

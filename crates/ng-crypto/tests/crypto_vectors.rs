@@ -98,6 +98,54 @@ fn cross_context_aad_replay_fails_authentication() {
 }
 
 #[test]
+fn key_commitment_rejects_tampered_commitment_and_binds_key_context() {
+    let repo_id = Uuid::new_v4();
+    let k1 = VcsEpochKey::generate(0);
+    let k2 = VcsEpochKey::generate(0);
+    let aad = AadContext {
+        protocol_version: PROTOCOL_VERSION,
+        repo_id,
+        epoch: 0,
+        object_type: ObjectType::BlobChunk,
+    };
+
+    let env1 = seal_envelope(&k1.blob_enc_key(), aad, b"cmt4 key-committing payload").unwrap();
+    let env2 = seal_envelope(&k2.blob_enc_key(), aad, b"cmt4 key-committing payload").unwrap();
+
+    // Non-trivial 32-byte key commitment is populated and differs across keys
+    assert_ne!(env1.key_commitment, [0u8; 32]);
+    assert_ne!(env1.key_commitment, env2.key_commitment);
+
+    // Tampering with key_commitment alone (ciphertext & Poly1305 tag untouched) MUST fail
+    let mut bad_commit = env1.clone();
+    bad_commit.key_commitment[0] ^= 0x01;
+    assert!(matches!(
+        open_envelope(&k1.blob_enc_key(), &aad, &bad_commit),
+        Err(CryptoError::AuthenticationFailed)
+    ));
+
+    // Copying env2's commitment onto env1 MUST fail under both keys
+    let mut swapped_commit = env1.clone();
+    swapped_commit.key_commitment = env2.key_commitment;
+    assert!(matches!(
+        open_envelope(&k1.blob_enc_key(), &aad, &swapped_commit),
+        Err(CryptoError::AuthenticationFailed)
+    ));
+    assert!(matches!(
+        open_envelope(&k2.blob_enc_key(), &aad, &swapped_commit),
+        Err(CryptoError::AuthenticationFailed)
+    ));
+
+    // Truncated ciphertext (< 16-byte Poly1305 tag) fails cleanly without panicking
+    let mut short_ct = env1.clone();
+    short_ct.ciphertext.truncate(15);
+    assert!(matches!(
+        open_envelope(&k1.blob_enc_key(), &aad, &short_ct),
+        Err(CryptoError::AuthenticationFailed)
+    ));
+}
+
+#[test]
 fn keyed_dedup_differs_across_repos_and_matches_within_same_epoch() {
     let k1 = VcsEpochKey::generate(0);
     let k2 = VcsEpochKey::generate(0);

@@ -100,9 +100,9 @@ Netground/
 ## 5. Kriptografi ve Güvenlik Modeli (`ng-crypto`)
 
 ### 5.1 Kriptografik Primitifler (Sıfır Özel Algoritma)
-- **Hibrit Anahtar Kapsülleme (KEM):** `X25519` + **NIST FIPS 203 `ML-KEM-768`**. İki paylaşılan sır `BLAKE3` KDF ile birleştirilir (`derive_key("netground-v1-hybrid-kem", x25519_ss || mlkem_ss || context)`). Algoritmalardan biri kırılsa dahi diğeri gizliliği korur.
+- **Hibrit Anahtar Kapsülleme (KEM):** `X25519` + **NIST FIPS 203 `ML-KEM-768`**. İki paylaşılan sır X-Wing tarzı IND-CCA2 transcript bağlamıyla `BLAKE3` KDF üzerinden birleştirilir (`derive_key("netground-v1-hybrid-kem", x25519_ss || mlkem_ss || ephemeral_x25519_pk || recipient_x25519_pk || len(mlkem_ct) || mlkem_ct || len(context) || context)`). Algoritmalardan biri kırılsa dahi diğeri gizliliği korur.
 - **Hibrit Dijital İmza:** `Ed25519` + **NIST FIPS 204 `ML-DSA-65`**. Her iki imza da doğrulanmadan hiçbir manifest, commit paketi, üye değişikliği veya ekip mesajı kabul edilmez.
-- **Simetrik Doğrulamalı Şifreleme (AEAD):** `XChaCha20-Poly1305` (192-bit rastgele nonce, nonce yeniden kullanım riskini pratikte sıfırlar). Tüm şifreli zarflarda **Associated Data (AAD)** olarak `protocol_version || repo_id || epoch || object_type` bağlanır (cross-context replay engellenir).
+- **Simetrik Doğrulamalı Şifreleme (CMT-4 Key-Committing AEAD):** `XChaCha20-Poly1305` (192-bit rastgele nonce) + mesaj başına `BLAKE3` alt-anahtar türetimi ve 32 baytlık `key_commitment = BLAKE3_keyed(key, "netground-v1-aead-cmt4\0" || nonce || aad || poly1305_tag)` doğrulaması (invisible salamanders / çok-anahtarlı saldırılara karşı tam anahtar-bağlılık). Tüm şifreli zarflarda sabit genişlikli **Associated Data (AAD)** olarak `protocol_version || repo_id || epoch || object_type` bağlanır (cross-context replay engellenir).
 - **İçerik Adresleme ve Anahtar Türetme:** `BLAKE3` (KDF + anahtarlı MAC).
 - **Kurtarma Kiti Şifreleme:** `Argon2id` (yüksek bellek/iterasyon parametreleriyle) + 24 kelimelik kurtarma ifadesi veya çevrimdışı kurtarma dosyası.
 
