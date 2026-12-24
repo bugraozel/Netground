@@ -163,17 +163,7 @@ pub fn import_git_objects_bundle(
     let planned_refs = validate_and_map_refs(remote_refs, object_hash)?;
 
     let incoming_oids: HashSet<ObjectId> = parsed_objects.iter().map(|obj| obj.oid).collect();
-    for (_, target_oid) in &planned_refs {
-        if !target_oid.is_empty_tree()
-            && !incoming_oids.contains(target_oid)
-            && !repo.has_object(*target_oid)
-        {
-            return Err(VcsError::InvalidBundle(format!(
-                "ref target object {} not present in bundle or repository",
-                target_oid.to_hex()
-            )));
-        }
-    }
+    verify_object_graph_closure(&repo, &parsed_objects, &planned_refs, &incoming_oids)?;
 
     for obj in parsed_objects {
         if obj.oid.is_empty_tree() || repo.objects.exists_without_refresh(&obj.oid) {
@@ -238,7 +228,12 @@ pub fn checkout_ref_to_worktree(repo_path: &Path, ref_name: &str) -> Result<Stri
     let mut files = Vec::new();
     collect_tree_entries(&repo, tree, &PathBuf::new(), &mut files)?;
 
+    for (rel_path, _, _) in &files {
+        ensure_no_symlink_components(&workdir, rel_path)?;
+    }
+
     for (rel_path, kind, oid) in files {
+        ensure_no_symlink_components(&workdir, &rel_path)?;
         let dest = workdir.join(rel_path);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
@@ -430,11 +425,109 @@ fn collect_tree_entries(
     Ok(())
 }
 
+fn verify_object_graph_closure(
+    repo: &gix::Repository,
+    parsed_objects: &[ParsedObject<'_>],
+    planned_refs: &[(FullName, ObjectId)],
+    incoming_oids: &HashSet<ObjectId>,
+) -> Result<(), VcsError> {
+    let ensure_present = |dep: ObjectId, context: &str| -> Result<(), VcsError> {
+        if dep.is_empty_tree() || incoming_oids.contains(&dep) || repo.has_object(dep) {
+            Ok(())
+        } else {
+            Err(VcsError::InvalidBundle(format!(
+                "{context} references missing object {}",
+                dep.to_hex()
+            )))
+        }
+    };
+
+    for (ref_name, target_oid) in planned_refs {
+        ensure_present(*target_oid, &format!("ref {}", ref_name.as_bstr()))?;
+    }
+
+    let object_hash = repo.object_hash();
+    for obj in parsed_objects {
+        let hex = obj.oid.to_hex();
+        match obj.kind {
+            Kind::Commit => {
+                let commit =
+                    gix::objs::CommitRef::from_bytes(obj.data, object_hash).map_err(|e| {
+                        VcsError::InvalidBundle(format!("invalid commit object {hex}: {e}"))
+                    })?;
+                ensure_present(commit.tree(), &format!("commit {hex} tree"))?;
+                for parent in commit.parents() {
+                    ensure_present(parent, &format!("commit {hex} parent"))?;
+                }
+            }
+            Kind::Tree => {
+                let tree = gix::objs::TreeRef::from_bytes(obj.data, object_hash).map_err(|e| {
+                    VcsError::InvalidBundle(format!("invalid tree object {hex}: {e}"))
+                })?;
+                for entry in tree.entries {
+                    if entry.mode.kind() == EntryKind::Commit {
+                        continue;
+                    }
+                    ensure_present(entry.oid.to_owned(), &format!("tree {hex} entry"))?;
+                }
+            }
+            Kind::Tag => {
+                let tag = gix::objs::TagRef::from_bytes(obj.data, object_hash).map_err(|e| {
+                    VcsError::InvalidBundle(format!("invalid tag object {hex}: {e}"))
+                })?;
+                ensure_present(tag.target(), &format!("tag {hex} target"))?;
+            }
+            Kind::Blob => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn ensure_no_symlink_components(workdir: &Path, rel_path: &Path) -> Result<(), VcsError> {
+    let mut current = workdir.to_path_buf();
+    for component in rel_path.components() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(VcsError::InvalidPath(format!(
+                        "refusing to traverse symlink or reparse point during checkout: {}",
+                        rel_path.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(VcsError::Io(err)),
+        }
+    }
+    Ok(())
+}
+
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn validate_entry_name(name: &str) -> Result<(), VcsError> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.eq_ignore_ascii_case(".git")
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    if trimmed != name
+        || trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.eq_ignore_ascii_case(".git")
+        || is_git_short_name_alias(trimmed)
+        || is_windows_reserved_name(trimmed)
         || name.contains('/')
         || name.contains('\\')
         || name.contains('\0')
@@ -445,6 +538,45 @@ fn validate_entry_name(name: &str) -> Result<(), VcsError> {
         )));
     }
     Ok(())
+}
+
+fn is_git_short_name_alias(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let lower = stem.to_ascii_lowercase();
+    match lower.strip_prefix("git~") {
+        Some(rest) => !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name);
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 fn encode_kind(kind: Kind) -> u8 {

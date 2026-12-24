@@ -585,3 +585,295 @@ fn checkout_rejects_path_traversal_in_tree() {
         "expected InvalidPath, got {err:?}"
     );
 }
+
+fn encode_test_bundle(objects: &[(gix::ObjectId, gix::objs::Kind, Vec<u8>)]) -> Vec<u8> {
+    let mut bundle = Vec::new();
+    bundle.extend_from_slice(b"NGOBJ01\0");
+    bundle.extend_from_slice(&(objects.len() as u32).to_be_bytes());
+    for (oid, kind, data) in objects {
+        let oid_bytes = oid.as_bytes();
+        bundle.push(oid_bytes.len() as u8);
+        bundle.extend_from_slice(oid_bytes);
+        let kind_byte = match kind {
+            gix::objs::Kind::Commit => 1u8,
+            gix::objs::Kind::Tree => 2u8,
+            gix::objs::Kind::Blob => 3u8,
+            gix::objs::Kind::Tag => 4u8,
+        };
+        bundle.push(kind_byte);
+        bundle.extend_from_slice(&(data.len() as u64).to_be_bytes());
+        bundle.extend_from_slice(data);
+    }
+    bundle
+}
+
+#[test]
+fn checkout_rejects_windows_git_aliases_and_reserved_names() {
+    let bad_names = [
+        ".git",
+        ".GIT",
+        ".git.",
+        ".git ",
+        ".GIT.",
+        ".git. ",
+        ". ",
+        ".. ",
+        "GIT~1",
+        "git~2",
+        "GIT~1.bak",
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL.txt",
+        "COM1",
+        "LPT9.rs",
+    ];
+    for name in bad_names {
+        let dir = TempDir::new().unwrap();
+        let repo = init_repo(dir.path());
+        let blob_id = repo.write_blob(b"pwned").unwrap().detach();
+
+        let mut raw_tree = Vec::new();
+        raw_tree.extend_from_slice(format!("100644 {name}\0").as_bytes());
+        raw_tree.extend_from_slice(blob_id.as_bytes());
+        let tree_id =
+            gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Tree, &raw_tree).unwrap();
+        repo.objects
+            .write_buf_with_known_id(gix::objs::Kind::Tree, &raw_tree, tree_id)
+            .unwrap();
+
+        let sig = test_sig();
+        let mut time_buf = Default::default();
+        let sig_ref = sig.to_ref(&mut time_buf);
+        repo.commit_as(
+            sig_ref,
+            sig_ref,
+            "refs/remotes/netground/main",
+            "malicious alias tree",
+            tree_id,
+            Vec::<gix::ObjectId>::new(),
+        )
+        .unwrap();
+
+        let err = checkout_ref_to_worktree(dir.path(), "refs/remotes/netground/main").unwrap_err();
+        assert!(
+            matches!(err, VcsError::InvalidPath(_)),
+            "expected InvalidPath for {name:?}, got {err:?}"
+        );
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn try_create_dir_symlink(link: &Path, target: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(target, link).is_ok()
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn try_create_file_symlink(link: &Path, target: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
+}
+
+#[cfg(windows)]
+fn try_create_windows_junction(link: &Path, target: &Path) -> bool {
+    std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[test]
+fn checkout_rejects_preexisting_symlink_ancestor_and_target() {
+    let dir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let outside_target = outside.path().join("target.txt");
+    std::fs::write(&outside_target, b"original-outside").unwrap();
+
+    let repo = init_repo(dir.path());
+    let link_dir = dir.path().join("linked_dir");
+    if try_create_dir_symlink(&link_dir, outside.path()) {
+        let blob_id = repo.write_blob(b"overwritten").unwrap().detach();
+        let mut editor = repo.empty_tree().edit().unwrap();
+        editor
+            .upsert("linked_dir/escape.txt", EntryKind::Blob, blob_id)
+            .unwrap();
+        let tree_id = editor.write().unwrap().detach();
+        let sig = test_sig();
+        let mut time_buf = Default::default();
+        let sig_ref = sig.to_ref(&mut time_buf);
+        repo.commit_as(
+            sig_ref,
+            sig_ref,
+            "refs/remotes/netground/dir_test",
+            "dir symlink test",
+            tree_id,
+            Vec::<gix::ObjectId>::new(),
+        )
+        .unwrap();
+        let err =
+            checkout_ref_to_worktree(dir.path(), "refs/remotes/netground/dir_test").unwrap_err();
+        assert!(
+            matches!(err, VcsError::InvalidPath(_)),
+            "expected InvalidPath for symlink ancestor dir, got {err:?}"
+        );
+        assert!(!outside.path().join("escape.txt").exists());
+    } else {
+        eprintln!("SKIPPED dir symlink sub-check: OS denied unprivileged symlink creation");
+    }
+
+    #[cfg(windows)]
+    {
+        let junction_dir = dir.path().join("junction_dir");
+        assert!(
+            try_create_windows_junction(&junction_dir, outside.path()),
+            "failed to create Windows directory junction for test"
+        );
+        let blob_id = repo.write_blob(b"junction-pwned").unwrap().detach();
+        let mut editor = repo.empty_tree().edit().unwrap();
+        editor
+            .upsert("junction_dir/escape.txt", EntryKind::Blob, blob_id)
+            .unwrap();
+        let tree_id = editor.write().unwrap().detach();
+        let sig = test_sig();
+        let mut time_buf = Default::default();
+        let sig_ref = sig.to_ref(&mut time_buf);
+        repo.commit_as(
+            sig_ref,
+            sig_ref,
+            "refs/remotes/netground/junction_test",
+            "junction test",
+            tree_id,
+            Vec::<gix::ObjectId>::new(),
+        )
+        .unwrap();
+        let err = checkout_ref_to_worktree(dir.path(), "refs/remotes/netground/junction_test")
+            .unwrap_err();
+        assert!(
+            matches!(err, VcsError::InvalidPath(_)),
+            "expected InvalidPath for junction ancestor dir, got {err:?}"
+        );
+        assert!(!outside.path().join("escape.txt").exists());
+        let _ = std::fs::remove_dir(&junction_dir);
+    }
+
+    let link_file = dir.path().join("linked_file.txt");
+    if try_create_file_symlink(&link_file, &outside_target) {
+        let blob_id = repo.write_blob(b"overwritten").unwrap().detach();
+        let mut editor = repo.empty_tree().edit().unwrap();
+        editor
+            .upsert("linked_file.txt", EntryKind::Blob, blob_id)
+            .unwrap();
+        let tree_id = editor.write().unwrap().detach();
+        let sig = test_sig();
+        let mut time_buf = Default::default();
+        let sig_ref = sig.to_ref(&mut time_buf);
+        repo.commit_as(
+            sig_ref,
+            sig_ref,
+            "refs/remotes/netground/file_test",
+            "file symlink test",
+            tree_id,
+            Vec::<gix::ObjectId>::new(),
+        )
+        .unwrap();
+
+        let err =
+            checkout_ref_to_worktree(dir.path(), "refs/remotes/netground/file_test").unwrap_err();
+        assert!(
+            matches!(err, VcsError::InvalidPath(_)),
+            "expected InvalidPath for symlink target file, got {err:?}"
+        );
+        assert_eq!(std::fs::read(&outside_target).unwrap(), b"original-outside");
+    } else {
+        eprintln!("SKIPPED file symlink sub-check: OS denied unprivileged symlink creation");
+    }
+}
+
+#[test]
+fn import_rejects_incomplete_object_graph_without_mutating_repo() {
+    let dir_a = TempDir::new().unwrap();
+    let repo_a = init_repo(dir_a.path());
+    let c1 = commit_files(
+        &repo_a,
+        "refs/heads/main",
+        &[("file.txt", b"hello-closure")],
+        "c1",
+        None,
+    );
+    let c2 = commit_files(
+        &repo_a,
+        "refs/heads/main",
+        &[("file.txt", b"hello-closure-2")],
+        "c2",
+        Some(c1),
+    );
+
+    // Case 1: Bundle contains commit c1 without its tree or blob.
+    let c1_obj = repo_a.find_object(c1).unwrap();
+    let missing_tree_bundle = encode_test_bundle(&[(c1, c1_obj.kind, c1_obj.data.clone())]);
+    let refs_c1 = BTreeMap::from([("refs/heads/main".to_string(), c1.to_hex().to_string())]);
+
+    let dir_b = TempDir::new().unwrap();
+    let err = import_git_objects_bundle(dir_b.path(), &missing_tree_bundle, &refs_c1).unwrap_err();
+    assert!(
+        matches!(err, VcsError::InvalidBundle(_)),
+        "expected InvalidBundle for missing tree, got {err:?}"
+    );
+    let repo_b = gix::open(dir_b.path()).unwrap();
+    assert!(repo_b
+        .try_find_reference("refs/remotes/netground/main")
+        .unwrap()
+        .is_none());
+    assert!(!repo_b.has_object(c1));
+
+    // Case 2: Bundle contains c2 + t2 + b2, but omits parent commit c1.
+    let c2_obj = repo_a.find_object(c2).unwrap();
+    let t2_id = repo_a.find_commit(c2).unwrap().tree_id().unwrap().detach();
+    let t2_obj = repo_a.find_object(t2_id).unwrap();
+    let b2_id = repo_a
+        .find_tree(t2_id)
+        .unwrap()
+        .find_entry("file.txt")
+        .unwrap()
+        .id()
+        .detach();
+    let b2_obj = repo_a.find_object(b2_id).unwrap();
+    let missing_parent_bundle = encode_test_bundle(&[
+        (c2, c2_obj.kind, c2_obj.data.clone()),
+        (t2_id, t2_obj.kind, t2_obj.data.clone()),
+        (b2_id, b2_obj.kind, b2_obj.data.clone()),
+    ]);
+    let refs_c2 = BTreeMap::from([("refs/heads/main".to_string(), c2.to_hex().to_string())]);
+
+    let dir_c = TempDir::new().unwrap();
+    let err =
+        import_git_objects_bundle(dir_c.path(), &missing_parent_bundle, &refs_c2).unwrap_err();
+    assert!(
+        matches!(err, VcsError::InvalidBundle(_)),
+        "expected InvalidBundle for missing parent, got {err:?}"
+    );
+    let repo_c = gix::open(dir_c.path()).unwrap();
+    assert!(repo_c
+        .try_find_reference("refs/remotes/netground/main")
+        .unwrap()
+        .is_none());
+    assert!(!repo_c.has_object(c2));
+    assert!(!repo_c.has_object(t2_id));
+    assert!(!repo_c.has_object(b2_id));
+}
