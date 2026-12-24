@@ -36,6 +36,17 @@ impl LocalStatePin {
     /// Rejects repo mismatch, epoch rollback, sequence rollback, same-sequence equivocation,
     /// and broken `prev_state_hash` linkage when advancing by `+1`. Does not mutate `self` on
     /// error.
+    ///
+    /// As a V1 single-latest-manifest trade-off (because `GET /v1/repos/{repo_id}/manifest/latest`
+    /// returns only the head manifest rather than intermediate manifests), skip-ahead when
+    /// `manifest.seq > self.manifest_seq + 1` is allowed provided `manifest.epoch >= self.manifest_epoch`
+    /// and `manifest.prev_state_hash.is_some()`.
+    ///
+    /// # Security Precondition
+    ///
+    /// Callers MUST verify the manifest's hybrid PQC signature, AEAD/AAD binding, and active
+    /// repository membership BEFORE calling this method. Advancing the pin with an unverified
+    /// manifest (for example, `seq = u64::MAX`) will permanently lock out valid subsequent updates.
     pub fn verify_and_advance_manifest(
         &mut self,
         manifest: &SignedManifest,
@@ -100,10 +111,20 @@ impl LocalStatePin {
         Ok(())
     }
 
-    /// Verify `event` against the pinned social event state and advance on valid progression.
+    /// Verify `event` against the pinned social event state and advance on valid sequential
+    /// progression.
     ///
-    /// Rejects repo mismatch, sequence rollback, same-sequence equivocation, and broken
-    /// `prev_event_hash` linkage when advancing by `+1`. Does not mutate `self` on error.
+    /// Rejects repo mismatch, sequence rollback, same-sequence equivocation, sequence gaps
+    /// (`event.seq != self.social_seq + 1`), and broken `prev_event_hash` linkage once pinned.
+    /// Unlinked skip-ahead is disallowed so a server cannot silently withhold intermediate social
+    /// events fetched incrementally via `GET /v1/repos/{repo_id}/social?since={seq}`. Does not
+    /// mutate `self` on error.
+    ///
+    /// # Security Precondition
+    ///
+    /// Callers MUST verify the event's hybrid PQC signature, AEAD/AAD binding, and active
+    /// repository membership BEFORE calling this method. Advancing the pin with an unverified
+    /// event (for example, `seq = u64::MAX`) will permanently lock out valid subsequent updates.
     pub fn verify_and_advance_social(
         &mut self,
         event: &SignedSocialEvent,
@@ -145,17 +166,17 @@ impl LocalStatePin {
             return Ok(());
         }
 
-        if Some(event.seq) == self.social_seq.checked_add(1) {
-            if event.prev_event_hash != Some(pinned_hash) {
-                return Err(SyncError::Protocol(format!(
-                    "broken social chain at seq {}: prev_event_hash does not match pinned seq {}",
-                    event.seq, self.social_seq
-                )));
-            }
-        } else if event.prev_event_hash.is_none() {
+        if Some(event.seq) != self.social_seq.checked_add(1) {
             return Err(SyncError::Protocol(format!(
-                "non-genesis social event at seq {} must include prev_event_hash",
-                event.seq
+                "social event sequence gap: pinned seq {}, received seq {}",
+                self.social_seq, event.seq
+            )));
+        }
+
+        if event.prev_event_hash != Some(pinned_hash) {
+            return Err(SyncError::Protocol(format!(
+                "broken social chain at seq {}: prev_event_hash does not match pinned seq {}",
+                event.seq, self.social_seq
             )));
         }
 

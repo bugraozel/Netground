@@ -1,18 +1,21 @@
 //! HTTP + WebSocket [`SyncTransport`] client for the Netground Zero-Knowledge server.
 
 use std::fmt;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use ng_crypto::{EncryptedEnvelope, EpochBundle, HybridSigningKeypair, HybridVerifyingKey};
 use ng_social::SignedSocialEvent;
 use ng_vcs::{EncryptedBlobChunk, SignedManifest};
-use reqwest::{Response, StatusCode};
+use reqwest::{header::CONTENT_TYPE, redirect::Policy, Response, StatusCode};
 use serde::de::DeserializeOwned;
+use serde::Serialize;
 use tokio::sync::{mpsc, RwLock};
 use tokio_tungstenite::tungstenite::{
     client::IntoClientRequest,
     http::header::{HeaderValue, AUTHORIZATION},
+    protocol::WebSocketConfig,
     Error as WsError, Message,
 };
 use uuid::Uuid;
@@ -22,13 +25,25 @@ use crate::transport::{
     repo_manifest_latest_path, repo_manifest_path, repo_snapshots_path, repo_social_path,
     ws_repo_path, ChallengeRequest, ChallengeResponse, ConflictResponse, CreateRepoRequest,
     CreateSnapshotRequest, DownloadBlobsRequest, PushEpochRequest, PushManifestRequest,
-    PushSocialRequest, RegisterRequest, RepoSignal, SnapshotRecord, SyncTransport,
-    UploadBlobsRequest, VerifyRequest, VerifyResponse, AUTH_CHALLENGE_SIG_DOMAIN,
-    ROUTE_AUTH_CHALLENGE, ROUTE_AUTH_REGISTER, ROUTE_AUTH_VERIFY, ROUTE_REPOS,
+    PushSocialRequest, RegisterRequest, RepoSignal, SnapshotRecord, SyncTransport, VerifyRequest,
+    VerifyResponse, AUTH_CHALLENGE_SIG_DOMAIN, BLOB_CONTENT_TYPE, ROUTE_AUTH_CHALLENGE,
+    ROUTE_AUTH_REGISTER, ROUTE_AUTH_VERIFY, ROUTE_REPOS,
 };
 use crate::SyncError;
 
 const SIGNAL_CHANNEL_CAPACITY: usize = 64;
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+const WS_MAX_MESSAGE_BYTES: usize = 64 * 1024;
+const WS_MAX_FRAME_BYTES: usize = 64 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+
+#[derive(Serialize)]
+struct UploadBlobsRequestRef<'a> {
+    blobs: &'a [EncryptedBlobChunk],
+}
 
 /// `reqwest` + `tokio-tungstenite` client implementing [`SyncTransport`] and live WS signals.
 pub struct HttpWsTransport {
@@ -49,9 +64,15 @@ impl HttpWsTransport {
     /// Construct a new client targeting `base_url` (trailing slashes are trimmed).
     pub fn new(base_url: impl Into<String>) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_owned();
+        let client = reqwest::Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .timeout(HTTP_REQUEST_TIMEOUT)
+            .redirect(Policy::none())
+            .build()
+            .expect("reqwest client configuration is valid");
         Self {
             base_url,
-            client: reqwest::Client::new(),
+            client,
             token: RwLock::new(None),
         }
     }
@@ -82,32 +103,54 @@ impl HttpWsTransport {
             .map_err(|e| SyncError::Protocol(format!("invalid authorization header: {e}")))?;
         request.headers_mut().insert(AUTHORIZATION, auth_header);
 
-        let (mut ws_stream, _resp) = tokio_tungstenite::connect_async(request)
-            .await
-            .map_err(map_ws_error)?;
+        let ws_config = WebSocketConfig::default()
+            .max_message_size(Some(WS_MAX_MESSAGE_BYTES))
+            .max_frame_size(Some(WS_MAX_FRAME_BYTES));
+        let (mut ws_stream, _resp) = tokio::time::timeout(
+            WS_CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(request, Some(ws_config), false),
+        )
+        .await
+        .map_err(|_| SyncError::Network("websocket handshake timed out".into()))?
+        .map_err(map_ws_error)?;
 
         let (tx, rx) = mpsc::channel(SIGNAL_CHANNEL_CAPACITY);
         tokio::spawn(async move {
-            while let Some(item) = ws_stream.next().await {
-                match item {
-                    Ok(Message::Text(text)) => {
-                        let Ok(signal) = serde_json::from_str::<RepoSignal>(text.as_str()) else {
-                            break;
-                        };
-                        if tx.send(signal).await.is_err() {
-                            break;
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => {
+                        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws_stream.close(None)).await;
+                        break;
+                    }
+                    item = ws_stream.next() => {
+                        let Some(item) = item else { break; };
+                        match item {
+                            Ok(Message::Text(text)) => {
+                                let Ok(signal) = serde_json::from_str::<RepoSignal>(text.as_str()) else {
+                                    break;
+                                };
+                                if signal.repo_id != repo_id {
+                                    continue;
+                                }
+                                if tx.send(signal).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(Message::Binary(bytes)) => {
+                                let Ok(signal) = serde_json::from_slice::<RepoSignal>(&bytes) else {
+                                    break;
+                                };
+                                if signal.repo_id != repo_id {
+                                    continue;
+                                }
+                                if tx.send(signal).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(Message::Ping(_)) | Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => continue,
+                            Ok(Message::Close(_)) | Err(_) => break,
                         }
                     }
-                    Ok(Message::Binary(bytes)) => {
-                        let Ok(signal) = serde_json::from_slice::<RepoSignal>(&bytes) else {
-                            break;
-                        };
-                        if tx.send(signal).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Message::Ping(_)) | Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => continue,
-                    Ok(Message::Close(_)) | Err(_) => break,
                 }
             }
         });
@@ -250,14 +293,14 @@ impl SyncTransport for HttpWsTransport {
     ) -> Result<(), SyncError> {
         let token = self.require_token().await?;
         let path = repo_blobs_path(repo_id);
-        let body = UploadBlobsRequest {
-            blobs: blobs.to_vec(),
-        };
+        let body = postcard::to_stdvec(&UploadBlobsRequestRef { blobs })
+            .map_err(|e| SyncError::Protocol(format!("failed to encode blobs: {e}")))?;
         let resp = self
             .client
             .post(self.url(&path))
             .bearer_auth(token)
-            .json(&body)
+            .header(CONTENT_TYPE, BLOB_CONTENT_TYPE)
+            .body(body)
             .send()
             .await
             .map_err(|e| SyncError::Network(e.to_string()))?;
@@ -282,7 +325,15 @@ impl SyncTransport for HttpWsTransport {
             .send()
             .await
             .map_err(|e| SyncError::Network(e.to_string()))?;
-        parse_json_response(resp).await
+        if !resp.status().is_success() {
+            return Err(map_error_response(resp).await);
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| SyncError::Network(e.to_string()))?;
+        postcard::from_bytes::<Vec<EncryptedBlobChunk>>(&bytes)
+            .map_err(|e| SyncError::Protocol(format!("invalid postcard blob response: {e}")))
     }
 
     async fn push_manifest_cas(
@@ -433,20 +484,46 @@ async fn parse_json_response<T: DeserializeOwned>(resp: Response) -> Result<T, S
     }
 }
 
+async fn read_bounded_bytes(mut resp: Response, limit: usize) -> Result<Vec<u8>, SyncError> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| SyncError::Network(e.to_string()))?
+    {
+        let remaining = limit.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        out.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 async fn map_error_response(resp: Response) -> SyncError {
     let status = resp.status();
     match status {
         StatusCode::UNAUTHORIZED => SyncError::Unauthorized,
         StatusCode::FORBIDDEN => SyncError::Forbidden,
         StatusCode::NOT_FOUND => SyncError::NotFound,
-        StatusCode::CONFLICT => match resp.json::<ConflictResponse>().await {
-            Ok(conflict) => SyncError::ConflictRequiresFetch {
-                server_seq: conflict.server_seq,
+        StatusCode::CONFLICT => match read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES).await {
+            Ok(bytes) => match serde_json::from_slice::<ConflictResponse>(&bytes) {
+                Ok(conflict) => SyncError::ConflictRequiresFetch {
+                    server_seq: conflict.server_seq,
+                },
+                Err(e) => SyncError::Protocol(format!("409 conflict with invalid body: {e}")),
             },
-            Err(e) => SyncError::Protocol(format!("409 conflict with invalid body: {e}")),
+            Err(err) => err,
         },
         _ => {
-            let body = resp.text().await.unwrap_or_default();
+            let bytes = read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+            let body = String::from_utf8_lossy(&bytes);
             SyncError::Protocol(format!("unexpected HTTP status {status}: {body}"))
         }
     }
@@ -470,14 +547,14 @@ mod tests {
 
     use futures_util::SinkExt;
     use ng_crypto::VcsEpochKey;
-    use ng_vcs::{create_signed_manifest, ManifestPayload};
+    use ng_vcs::{create_signed_manifest, split_and_encrypt_pack, ManifestPayload};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_hdr_async;
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 
     use super::*;
-    use crate::transport::SignalKind;
+    use crate::transport::{SignalKind, UploadBlobsRequest};
 
     #[test]
     fn base_url_and_ws_url_conversion() {
@@ -499,7 +576,7 @@ mod tests {
         ));
     }
 
-    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, String) {
+    async fn read_http_request_raw(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         let header_end = loop {
@@ -527,9 +604,30 @@ mod tests {
             assert!(n > 0, "client closed before finishing body");
             buf.extend_from_slice(&chunk[..n]);
         }
-        let body =
-            String::from_utf8_lossy(&buf[header_end..header_end + content_length]).into_owned();
+        let body = buf[header_end..header_end + content_length].to_vec();
         (headers, body)
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, String) {
+        let (headers, body) = read_http_request_raw(stream).await;
+        (headers, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    async fn write_http_response_bytes(
+        stream: &mut tokio::net::TcpStream,
+        status: &str,
+        content_type: &str,
+        body: &[u8],
+    ) {
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream
+            .write_all(head.as_bytes())
+            .await
+            .expect("write response headers");
+        stream.write_all(body).await.expect("write response body");
     }
 
     async fn write_http_response(
@@ -538,14 +636,7 @@ mod tests {
         content_type: &str,
         body: &str,
     ) {
-        let raw = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream
-            .write_all(raw.as_bytes())
-            .await
-            .expect("write response");
+        write_http_response_bytes(stream, status, content_type, body.as_bytes()).await;
     }
 
     #[tokio::test]
@@ -663,8 +754,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subscribe_repo_signals_delivers_json_and_maps_403_handshake() {
+    async fn upload_and_download_blobs_use_binary_postcard_and_error_body_is_capped() {
         let repo_id = Uuid::new_v4();
+        let key = VcsEpochKey::generate(0);
+        let (ids, chunks) = split_and_encrypt_pack(repo_id, &key, b"encrypted-pack-bytes").unwrap();
+        assert_eq!(chunks.len(), 1);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let expected_chunks = chunks.clone();
+        let expected_ids = ids.clone();
+        let server = tokio::spawn(async move {
+            // 1. POST /v1/repos/{id}/blobs (binary postcard request)
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (hdr, raw_body) = read_http_request_raw(&mut s).await;
+            assert!(hdr.starts_with(&format!("POST /v1/repos/{repo_id}/blobs ")));
+            assert!(hdr
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("content-type: application/octet-stream")));
+            let decoded_req: UploadBlobsRequest = postcard::from_bytes(&raw_body).unwrap();
+            let decoded_vec: Vec<EncryptedBlobChunk> = postcard::from_bytes(&raw_body).unwrap();
+            assert_eq!(decoded_req.blobs, expected_chunks);
+            assert_eq!(decoded_vec, expected_chunks);
+            write_http_response(&mut s, "200 OK", "text/plain", "").await;
+
+            // 2. POST /v1/repos/{id}/blobs/download (JSON request, binary postcard response)
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (hdr, body) = read_http_request(&mut s).await;
+            assert!(hdr.starts_with(&format!("POST /v1/repos/{repo_id}/blobs/download ")));
+            let dl_req: DownloadBlobsRequest = serde_json::from_str(&body).unwrap();
+            assert_eq!(dl_req.blob_ids, expected_ids);
+            let resp_bytes = postcard::to_stdvec(&expected_chunks).unwrap();
+            write_http_response_bytes(&mut s, "200 OK", BLOB_CONTENT_TYPE, &resp_bytes).await;
+
+            // 3. Oversized 500 error body is truncated to MAX_ERROR_BODY_BYTES.
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s).await;
+            let huge = "X".repeat(MAX_ERROR_BODY_BYTES * 3);
+            write_http_response(&mut s, "500 Internal Server Error", "text/plain", &huge).await;
+        });
+
+        let client = HttpWsTransport::new(format!("http://{addr}"));
+        client.set_token("blob-token".into()).await;
+        client.upload_blobs(repo_id, &chunks).await.unwrap();
+        let downloaded = client.download_blobs(repo_id, &ids).await.unwrap();
+        assert_eq!(downloaded, chunks);
+
+        match client.list_snapshots(repo_id).await.unwrap_err() {
+            SyncError::Protocol(msg) => {
+                assert!(
+                    msg.len() <= MAX_ERROR_BODY_BYTES + 128,
+                    "error message was not bounded: {} bytes",
+                    msg.len()
+                );
+            }
+            other => panic!("expected SyncError::Protocol, got {other:?}"),
+        }
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn subscribe_repo_signals_filters_foreign_repo_and_closes_on_rx_drop() {
+        let repo_id = Uuid::new_v4();
+        let foreign_repo = Uuid::new_v4();
+        let foreign_signal = RepoSignal {
+            repo_id: foreign_repo,
+            kind: SignalKind::EpochUpdated,
+            seq: 99,
+        };
         let expected_signal = RepoSignal {
             repo_id,
             kind: SignalKind::ManifestUpdated,
@@ -675,8 +834,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let signal_clone = expected_signal.clone();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            // 1. Authorized connection receives one signal then closes.
+            // 1. Authorized connection receives one foreign signal, one matching signal, then client drops rx.
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = accept_hdr_async(stream, |req: &Request, resp: Response| {
                 let auth = req
@@ -688,9 +848,23 @@ mod tests {
             })
             .await
             .unwrap();
-            let json = serde_json::to_string(&signal_clone).unwrap();
-            ws.send(Message::Text(json.into())).await.unwrap();
-            let _ = ws.close(None).await;
+            ws.send(Message::Text(
+                serde_json::to_string(&foreign_signal).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                serde_json::to_string(&signal_clone).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+            // Dropping rx on the client must cause the server socket to observe close/EOF.
+            let observed = tokio::time::timeout(Duration::from_secs(3), ws.next()).await;
+            assert!(
+                matches!(observed, Ok(Some(Ok(Message::Close(_))) | None)),
+                "expected WebSocket close after rx drop, got {observed:?}"
+            );
+            let _ = closed_tx.send(());
 
             // 2. Revoked token rejected with 403 Forbidden during handshake.
             let (stream, _) = listener.accept().await.unwrap();
@@ -715,7 +889,11 @@ mod tests {
         client.set_token("good-token".into()).await;
         let mut rx = client.subscribe_repo_signals(repo_id).await.unwrap();
         assert_eq!(rx.recv().await, Some(expected_signal));
-        assert_eq!(rx.recv().await, None);
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(3), closed_rx)
+            .await
+            .expect("client task should close WebSocket promptly after rx drop")
+            .unwrap();
 
         client.set_token("revoked-token".into()).await;
         assert_eq!(

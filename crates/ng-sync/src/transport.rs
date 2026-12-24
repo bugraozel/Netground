@@ -14,6 +14,9 @@ use crate::SyncError;
 /// Domain separation label for hybrid PQC challenge-response authentication signatures.
 pub const AUTH_CHALLENGE_SIG_DOMAIN: &str = "netground-v1-auth-challenge";
 
+/// Content-Type header used for binary `postcard`-encoded blob upload and download bodies.
+pub const BLOB_CONTENT_TYPE: &str = "application/octet-stream";
+
 // Shared HTTP & WebSocket route patterns (Axum 0.8 `{param}` syntax).
 pub const ROUTE_AUTH_REGISTER: &str = "/v1/auth/register";
 pub const ROUTE_AUTH_CHALLENGE: &str = "/v1/auth/challenge";
@@ -130,13 +133,15 @@ pub struct PushEpochRequest {
     pub next_epoch: EpochBundle,
 }
 
-/// Request payload for `POST /v1/repos/{repo_id}/blobs`.
+/// Payload for `POST /v1/repos/{repo_id}/blobs`, encoded with `postcard` under
+/// [`BLOB_CONTENT_TYPE`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UploadBlobsRequest {
     pub blobs: Vec<EncryptedBlobChunk>,
 }
 
-/// Request payload for `POST /v1/repos/{repo_id}/blobs/download`.
+/// Request payload for `POST /v1/repos/{repo_id}/blobs/download` (JSON request; response body is
+/// `postcard`-encoded `Vec<EncryptedBlobChunk>` under [`BLOB_CONTENT_TYPE`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadBlobsRequest {
     pub blob_ids: Vec<[u8; 32]>,

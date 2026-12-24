@@ -372,6 +372,23 @@ fn local_state_pin_enforces_social_rollback_equivocation_and_chain_continuity() 
         Err(SyncError::Protocol(_))
     ));
 
+    // Unlinked skip-ahead (seq gap 2 -> 4) must be rejected without mutating pin.
+    let gap_e4 = make_social_event(
+        repo_id,
+        &s_key,
+        4,
+        Some([0xDD; 32]),
+        "gap",
+        &signer,
+        author_hash,
+    );
+    assert!(matches!(
+        pin.verify_and_advance_social(&gap_e4),
+        Err(SyncError::Protocol(_))
+    ));
+    assert_eq!(pin.social_seq, 2);
+    assert_eq!(pin.social_hash, Some(h2));
+
     // Valid sequential advance succeeds without disturbing manifest pin.
     pin.verify_and_advance_social(&e3).expect("social seq 3");
     assert_eq!(pin.social_seq, 3);
