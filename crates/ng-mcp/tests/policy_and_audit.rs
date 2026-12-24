@@ -413,6 +413,41 @@ fn audit_log_concurrent_appends_are_strictly_monotonic() {
 }
 
 #[test]
+fn audit_log_multi_handle_concurrent_appends_are_strictly_monotonic() {
+    let dir = tempdir().unwrap();
+    let device = DeviceIdentity::generate();
+
+    let mut handles = Vec::new();
+    for worker in 0..4u32 {
+        let state_dir = dir.path().to_path_buf();
+        let key = derive_audit_key(&device);
+        handles.push(thread::spawn(move || {
+            // Separate EncryptedAuditLog handle per thread (distinct in-process Mutex).
+            let log = EncryptedAuditLog::new(state_dir, key);
+            for idx in 0..10u32 {
+                log.append(make_entry(
+                    None,
+                    "multi_handle_op",
+                    &format!("worker-{worker}-item-{idx}"),
+                    0,
+                ))
+                .unwrap();
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let verifier = EncryptedAuditLog::from_device(dir.path(), &device);
+    let entries = verifier.read_all().unwrap();
+    assert_eq!(entries.len(), 40);
+    for (i, entry) in entries.iter().enumerate() {
+        assert_eq!(entry.seq, (i as u64) + 1);
+    }
+}
+
+#[test]
 fn audit_key_derivation_and_object_type_discriminant() {
     assert_eq!(ObjectType::AuditLog as u8, 6);
 

@@ -18,6 +18,9 @@ use crate::McpError;
 /// File name under `<state_dir>` storing encrypted MCP audit log records.
 pub const AUDIT_LOG_FILE_NAME: &str = "mcp_audit.log";
 
+/// Sibling lock file used to coordinate cross-process/multi-handle reads and appends.
+const AUDIT_LOCK_FILE_NAME: &str = "mcp_audit.lock";
+
 /// BLAKE3 `derive_key` domain string for deriving the local audit log symmetric key.
 pub const AUDIT_KEY_DOMAIN: &str = "netground-v1-local-audit-log";
 
@@ -60,8 +63,10 @@ pub struct AuditEntry {
 /// `AadContext { protocol_version: PROTOCOL_VERSION, repo_id: Uuid::nil(), epoch: seq, object_type: ObjectType::AuditLog }`.
 pub struct EncryptedAuditLog {
     path: PathBuf,
+    lock_path: PathBuf,
     key: Zeroizing<[u8; 32]>,
     lock: Mutex<()>,
+    max_log_bytes: u64,
 }
 
 impl fmt::Debug for EncryptedAuditLog {
@@ -76,11 +81,20 @@ impl fmt::Debug for EncryptedAuditLog {
 impl EncryptedAuditLog {
     /// Create an encrypted audit log handle backed by `<state_dir>/mcp_audit.log`.
     pub fn new(state_dir: impl Into<PathBuf>, key: Zeroizing<[u8; 32]>) -> Self {
+        let dir = state_dir.into();
         Self {
-            path: state_dir.into().join(AUDIT_LOG_FILE_NAME),
+            path: dir.join(AUDIT_LOG_FILE_NAME),
+            lock_path: dir.join(AUDIT_LOCK_FILE_NAME),
             key,
             lock: Mutex::new(()),
+            max_log_bytes: MAX_AUDIT_LOG_BYTES,
         }
+    }
+
+    #[cfg(test)]
+    fn with_max_log_bytes(mut self, max_log_bytes: u64) -> Self {
+        self.max_log_bytes = max_log_bytes;
+        self
     }
 
     /// Create an encrypted audit log handle deriving the symmetric key from `device`.
@@ -95,13 +109,18 @@ impl EncryptedAuditLog {
 
     /// Verify existing log integrity, assign the next strictly monotonic `seq` (`1..=N`),
     /// seal `entry` under CMT-4 AEAD, append it atomically to disk, and return the sealed entry.
+    ///
+    /// Coordinates both intra-process threads (via `Mutex`) and cross-process / multi-handle
+    /// writers (via an exclusive OS file lock on the sibling `mcp_audit.lock`).
     pub fn append(&self, mut entry: AuditEntry) -> Result<AuditEntry, McpError> {
         let _guard = self
             .lock
             .lock()
             .map_err(|_| McpError::AuditIntegrityFailed("audit log lock poisoned".into()))?;
+        let lock_file = self.open_lock_file()?;
+        lock_file.lock()?;
 
-        let existing = self.read_all_unlocked()?;
+        let (existing, current_len) = self.read_all_unlocked()?;
         let next_seq = (existing.len() as u64)
             .checked_add(1)
             .ok_or_else(|| McpError::AuditIntegrityFailed("audit sequence overflow".into()))?;
@@ -131,6 +150,16 @@ impl EncryptedAuditLog {
         frame.extend_from_slice(&rec_len.to_le_bytes());
         frame.extend_from_slice(&env_bytes);
 
+        let projected_len = current_len
+            .checked_add(frame.len() as u64)
+            .ok_or_else(|| McpError::AuditIntegrityFailed("audit log size cap exceeded".into()))?;
+        if projected_len > self.max_log_bytes {
+            return Err(McpError::AuditIntegrityFailed(format!(
+                "audit log size cap exceeded ({projected_len} > {})",
+                self.max_log_bytes
+            )));
+        }
+
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
@@ -159,26 +188,63 @@ impl EncryptedAuditLog {
             .lock
             .lock()
             .map_err(|_| McpError::AuditIntegrityFailed("audit log lock poisoned".into()))?;
-        self.read_all_unlocked()
+        if let Some(parent) = self
+            .lock_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            if !parent.exists() {
+                return Ok(Vec::new());
+            }
+        }
+        let lock_file = self.open_lock_file()?;
+        lock_file.lock_shared()?;
+        let (entries, _len) = self.read_all_unlocked()?;
+        Ok(entries)
     }
 
-    fn read_all_unlocked(&self) -> Result<Vec<AuditEntry>, McpError> {
+    fn open_lock_file(&self) -> Result<std::fs::File, McpError> {
+        if let Some(parent) = self
+            .lock_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        Ok(opts.open(&self.lock_path)?)
+    }
+
+    fn read_all_unlocked(&self) -> Result<(Vec<AuditEntry>, u64), McpError> {
         let meta = match std::fs::metadata(&self.path) {
             Ok(meta) => meta,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok((Vec::new(), 0)),
             Err(err) => return Err(McpError::Io(err)),
         };
-        if meta.len() > MAX_AUDIT_LOG_BYTES {
+        if meta.len() > self.max_log_bytes {
             return Err(McpError::AuditIntegrityFailed(format!(
-                "audit log exceeds maximum size of {MAX_AUDIT_LOG_BYTES} bytes"
+                "audit log exceeds maximum size of {} bytes",
+                self.max_log_bytes
             )));
         }
 
         let data = match std::fs::read(&self.path) {
             Ok(data) => data,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok((Vec::new(), 0)),
             Err(err) => return Err(McpError::Io(err)),
         };
+        if data.len() as u64 > self.max_log_bytes {
+            return Err(McpError::AuditIntegrityFailed(format!(
+                "audit log exceeds maximum size of {} bytes",
+                self.max_log_bytes
+            )));
+        }
 
         let mut entries = Vec::new();
         let mut offset = 0usize;
@@ -255,7 +321,7 @@ impl EncryptedAuditLog {
                 .ok_or_else(|| McpError::AuditIntegrityFailed("audit sequence overflow".into()))?;
         }
 
-        Ok(entries)
+        Ok((entries, data.len() as u64))
     }
 }
 
@@ -265,5 +331,62 @@ fn audit_aad(seq: u64) -> AadContext {
         repo_id: Uuid::nil(),
         epoch: seq,
         object_type: ObjectType::AuditLog,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn sample_entry(detail: &str) -> AuditEntry {
+        AuditEntry {
+            seq: 0,
+            timestamp_unix: 1_766_606_954,
+            agent_id: "claude".into(),
+            repo_id: None,
+            action: "test_action".into(),
+            required_tier: "read".into(),
+            decision: AuditDecision::Allowed,
+            detail: detail.into(),
+        }
+    }
+
+    #[test]
+    fn append_rejects_write_exceeding_size_cap_without_breaking_reads() {
+        let dir = tempdir().unwrap();
+        let device = DeviceIdentity::generate();
+        let log = EncryptedAuditLog::from_device(dir.path(), &device);
+
+        let first = log.append(sample_entry("first")).unwrap();
+        let len_after_first = std::fs::metadata(log.path()).unwrap().len();
+
+        // Cap strictly above record 1 so read_all() succeeds, but below record 1 + record 2.
+        let capped = EncryptedAuditLog::from_device(dir.path(), &device)
+            .with_max_log_bytes(len_after_first + 8);
+        let err = capped.append(sample_entry("second")).unwrap_err();
+        assert!(
+            matches!(err, McpError::AuditIntegrityFailed(ref msg) if msg.contains("audit log size cap exceeded")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(log.path()).unwrap().len(),
+            len_after_first
+        );
+        assert_eq!(capped.read_all().unwrap(), vec![first.clone()]);
+
+        // Exact-cap boundary must also refuse appending a second record without altering file.
+        let exact_capped =
+            EncryptedAuditLog::from_device(dir.path(), &device).with_max_log_bytes(len_after_first);
+        let err = exact_capped.append(sample_entry("third")).unwrap_err();
+        assert!(
+            matches!(err, McpError::AuditIntegrityFailed(ref msg) if msg.contains("audit log size cap exceeded")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(log.path()).unwrap().len(),
+            len_after_first
+        );
+        assert_eq!(exact_capped.read_all().unwrap(), vec![first]);
     }
 }
