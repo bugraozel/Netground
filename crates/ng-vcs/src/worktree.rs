@@ -21,7 +21,8 @@ use crate::VcsError;
 /// Maximum UTF-8 byte length emitted by [`compute_repo_diff`] (512 KiB).
 pub const MAX_DIFF_OUTPUT_BYTES: usize = 512 * 1024;
 
-const TRUNCATION_MARKER: &str = "\n... [diff truncated at 512 KiB]\n";
+/// Suffix appended by [`compute_repo_diff`] when output exceeds [`MAX_DIFF_OUTPUT_BYTES`].
+pub const DIFF_TRUNCATION_MARKER: &str = "\n... [diff truncated at 512 KiB]\n";
 const MAX_WORKTREE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_COMMIT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const CONTEXT_LINES: usize = 3;
@@ -219,13 +220,36 @@ pub fn create_worktree_commit(
             next
         }
         Some(raw_paths) => {
+            let head_lower: BTreeMap<String, &str> = head_snapshot
+                .files
+                .keys()
+                .map(|k| (k.to_ascii_lowercase(), k.as_str()))
+                .collect();
             let mut normalized = BTreeSet::new();
+            let mut normalized_lower: BTreeMap<String, String> = BTreeMap::new();
             for raw in raw_paths {
                 let rel = validate_and_normalize_rel_path(raw)?;
                 if is_under_gitlink(&rel, &head_snapshot.gitlinks) {
                     return Err(VcsError::InvalidPath(format!(
                         "cannot modify submodule path: {rel}"
                     )));
+                }
+                let rel_lower = rel.to_ascii_lowercase();
+                if !head_snapshot.files.contains_key(&rel) {
+                    if let Some(existing) = head_lower.get(&rel_lower) {
+                        return Err(VcsError::InvalidPath(format!(
+                            "path collides case-insensitively with tracked path: {rel} vs {existing}"
+                        )));
+                    }
+                }
+                if let Some(other) = normalized_lower.get(&rel_lower) {
+                    if other != &rel {
+                        return Err(VcsError::InvalidPath(format!(
+                            "path collides case-insensitively with another requested path: {rel} vs {other}"
+                        )));
+                    }
+                } else {
+                    normalized_lower.insert(rel_lower, rel.clone());
                 }
                 normalized.insert(rel);
             }
@@ -370,10 +394,12 @@ struct TreeSnapshot {
 
 fn is_under_gitlink(rel: &str, gitlinks: &BTreeMap<String, ObjectId>) -> bool {
     gitlinks.keys().any(|g| {
-        rel == g
-            || (rel.len() > g.len()
-                && rel.starts_with(g.as_str())
-                && rel.as_bytes()[g.len()] == b'/')
+        let mut rel_parts = rel.split('/');
+        g.split('/').all(|g_seg| {
+            rel_parts
+                .next()
+                .is_some_and(|r_seg| r_seg.eq_ignore_ascii_case(g_seg))
+        })
     })
 }
 
@@ -528,6 +554,11 @@ fn validate_and_normalize_rel_path(raw: &str) -> Result<String, VcsError> {
     for seg in raw.split('/') {
         validate_entry_name(seg)?;
         parts.push(seg);
+        if parts.len() > MAX_TREE_DEPTH {
+            return Err(VcsError::InvalidPath(format!(
+                "path exceeds maximum nesting depth ({MAX_TREE_DEPTH})"
+            )));
+        }
     }
     Ok(parts.join("/"))
 }
@@ -821,6 +852,12 @@ fn load_worktree_file_bounded(path: &Path, max_bytes: u64) -> Result<FileData, V
             path.display()
         )));
     }
+    if !meta.is_file() {
+        return Err(VcsError::InvalidPath(format!(
+            "path is not a regular file: {}",
+            path.display()
+        )));
+    }
     if meta.len() > max_bytes {
         return Ok(FileData::Oversized);
     }
@@ -855,7 +892,7 @@ impl DiffWriter {
         if self.truncated {
             return false;
         }
-        let content_budget = MAX_DIFF_OUTPUT_BYTES - TRUNCATION_MARKER.len();
+        let content_budget = MAX_DIFF_OUTPUT_BYTES - DIFF_TRUNCATION_MARKER.len();
         if self.buf.len().saturating_add(s.len()) <= content_budget {
             self.buf.push_str(s);
             return true;
@@ -866,7 +903,7 @@ impl DiffWriter {
             cut -= 1;
         }
         self.buf.push_str(&s[..cut]);
-        self.buf.push_str(TRUNCATION_MARKER);
+        self.buf.push_str(DIFF_TRUNCATION_MARKER);
         self.truncated = true;
         false
     }

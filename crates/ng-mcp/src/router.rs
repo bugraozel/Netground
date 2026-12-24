@@ -12,7 +12,9 @@ use ng_core::{
 use ng_crypto::{CodeHistoryPolicy, RepoPolicy, SocialHistoryPolicy};
 use ng_social::SocialEventKind;
 use ng_sync::SyncTransport;
-use ng_vcs::{compute_repo_diff, create_worktree_commit, inspect_repo_status};
+use ng_vcs::{
+    compute_repo_diff, create_worktree_commit, inspect_repo_status, DIFF_TRUNCATION_MARKER,
+};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -26,8 +28,8 @@ const DEFAULT_FEED_LIMIT: usize = 50;
 const MAX_FEED_LIMIT: usize = 500;
 const DEFAULT_AUTHOR_NAME: &str = "Netground User";
 const DEFAULT_AUTHOR_EMAIL: &str = "user@netground.local";
-const DIFF_TRUNCATION_MARKER: &str = "... [diff truncated at 512 KiB]\n";
 const MAX_AUDIT_DETAIL_CHARS: usize = 200;
+const MAX_APPROVAL_PREVIEW_CHARS: usize = 80;
 
 /// Metadata describing an exposed V1 MCP tool.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1062,6 +1064,7 @@ impl<T: SyncTransport> McpRouter<T> {
         let approval_summary = format_push_approval_message(
             parsed.commit_message.as_deref(),
             parsed.ping_message.as_deref(),
+            parsed.paths.as_deref(),
         );
         let approval_action = ApprovalAction::Push {
             repo_name: repo_name.clone(),
@@ -1217,7 +1220,7 @@ impl<T: SyncTransport> McpRouter<T> {
             }
         };
 
-        let preview: String = parsed.message.chars().take(80).collect();
+        let preview = format_preview_with_remainder(&parsed.message, MAX_APPROVAL_PREVIEW_CHARS);
         let approval_action = ApprovalAction::SendPing {
             repo_name: repo_name.clone(),
             preview: preview.clone(),
@@ -1792,15 +1795,43 @@ fn validate_optional_paths(paths: Option<&[String]>) -> Result<(), McpError> {
     Ok(())
 }
 
+fn format_preview_with_remainder(input: &str, max_chars: usize) -> String {
+    let total = input.chars().count();
+    if total <= max_chars {
+        return input.to_owned();
+    }
+    let head: String = input.chars().take(max_chars).collect();
+    let remaining = total - max_chars;
+    format!("{head}… (+{remaining} chars)")
+}
+
 fn format_push_approval_message(
     commit_message: Option<&str>,
     ping_message: Option<&str>,
+    paths: Option<&[String]>,
 ) -> Option<String> {
-    match (commit_message, ping_message) {
-        (Some(cm), Some(pm)) => Some(format!("commit: {cm} | ping: {pm}")),
-        (Some(cm), None) => Some(format!("commit: {cm}")),
-        (None, Some(pm)) => Some(pm.to_owned()),
-        (None, None) => None,
+    let mut parts = Vec::new();
+    if let Some(cm) = commit_message {
+        parts.push(format!(
+            "commit: \"{}\"",
+            format_preview_with_remainder(cm, MAX_APPROVAL_PREVIEW_CHARS)
+        ));
+    }
+    if let Some(path_list) = paths {
+        let count = path_list.len();
+        let noun = if count == 1 { "path" } else { "paths" };
+        parts.push(format!("{count} {noun}"));
+    }
+    if let Some(pm) = ping_message {
+        parts.push(format!(
+            "ping: \"{}\"",
+            format_preview_with_remainder(pm, MAX_APPROVAL_PREVIEW_CHARS)
+        ));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" | "))
     }
 }
 

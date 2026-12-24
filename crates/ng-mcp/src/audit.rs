@@ -181,8 +181,10 @@ impl EncryptedAuditLog {
 
     /// Read, decrypt, and verify every record in `<state_dir>/mcp_audit.log`.
     ///
-    /// Fails with [`McpError::AuditIntegrityFailed`] on any truncation, trailing garbage,
-    /// invalid length, reorder, replay, sequence mismatch, wrong key, or bit-flip.
+    /// Fails with [`McpError::AuditIntegrityFailed`] on any mid-record truncation, trailing
+    /// garbage, invalid length, reordering, replay, sequence mismatch, wrong key, or bit-flip.
+    /// Deleting complete trailing records (whole-record tail truncation) is not detectable from
+    /// the log file alone and requires external head anchoring.
     pub fn read_all(&self) -> Result<Vec<AuditEntry>, McpError> {
         let _guard = self
             .lock

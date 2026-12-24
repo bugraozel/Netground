@@ -903,6 +903,7 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
                             )?;
                             stderr.flush()?;
                         }
+                        drop(running.bearer_token);
                         axum::serve(listener, running.router)
                             .with_graceful_shutdown(async {
                                 let _ = tokio::signal::ctrl_c().await;

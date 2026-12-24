@@ -1157,3 +1157,155 @@ async fn router_rejects_hand_edited_admin_policy_through_call_tool() {
         );
     }
 }
+
+struct RecordingGate {
+    actions: Arc<RwLock<Vec<ApprovalAction>>>,
+}
+
+impl RecordingGate {
+    fn new() -> Self {
+        Self {
+            actions: Arc::new(RwLock::new(Vec::new())),
+        }
+    }
+
+    fn take(&self) -> Vec<ApprovalAction> {
+        std::mem::take(&mut *self.actions.write().unwrap())
+    }
+}
+
+#[async_trait]
+impl HumanApprovalGate for RecordingGate {
+    async fn request_approval(&self, action: &ApprovalAction) -> Result<bool, CoreError> {
+        self.actions.write().unwrap().push(action.clone());
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn router_shows_remainder_count_on_truncated_ping_and_labels_push_approval() {
+    let env = setup_env(false).await;
+    env.policy
+        .grant_repo("codex", env.repo_a_id, AgentTier::WriteGuarded)
+        .unwrap();
+
+    let gate = Arc::new(RecordingGate::new());
+    let router = McpRouter::new(
+        env.transport.clone(),
+        env.vault.clone(),
+        &env.state_dir,
+        env.policy.clone(),
+        env.audit.clone(),
+        gate.clone(),
+    );
+
+    // 100-char ping must report exact `… (+20 chars)` suffix in ApprovalAction::SendPing.
+    let ping_100 = "a".repeat(80) + &"b".repeat(20);
+    router
+        .call_tool(
+            "codex",
+            "netground_send_ping",
+            json!({ "repo_id": env.repo_a_id, "message": ping_100 }),
+        )
+        .await
+        .unwrap();
+    let actions = gate.take();
+    assert_eq!(actions.len(), 1);
+    match &actions[0] {
+        ApprovalAction::SendPing { repo_name, preview } => {
+            assert_eq!(repo_name, "alpha-secret");
+            assert_eq!(preview, &format!("{}… (+20 chars)", "a".repeat(80)));
+        }
+        other => panic!("expected SendPing, got {other:?}"),
+    }
+
+    // Commit-only push with partial paths labels commit and path count without mislabeling ping.
+    let long_commit = format!("{}EXTRA", "c".repeat(80));
+    router
+        .call_tool(
+            "codex",
+            "netground_commit_and_push",
+            json!({
+                "repo_id": env.repo_a_id,
+                "commit_message": long_commit,
+                "paths": ["README.md"]
+            }),
+        )
+        .await
+        .unwrap();
+    let actions = gate.take();
+    assert_eq!(actions.len(), 1);
+    match &actions[0] {
+        ApprovalAction::Push { message, .. } => {
+            let msg = message.as_deref().expect("push summary present");
+            assert_eq!(
+                msg,
+                format!("commit: \"{}… (+5 chars)\" | 1 path", "c".repeat(80))
+            );
+            assert!(!msg.contains("ping:"));
+        }
+        other => panic!("expected Push, got {other:?}"),
+    }
+
+    // Ping-only push labels ping clearly and bounds long ping text.
+    let long_ping = format!("{}TAIL", "p".repeat(80));
+    router
+        .call_tool(
+            "codex",
+            "netground_commit_and_push",
+            json!({
+                "repo_id": env.repo_a_id,
+                "ping_message": long_ping
+            }),
+        )
+        .await
+        .unwrap();
+    let actions = gate.take();
+    assert_eq!(actions.len(), 1);
+    match &actions[0] {
+        ApprovalAction::Push { message, .. } => {
+            let msg = message.as_deref().expect("push summary present");
+            assert_eq!(msg, format!("ping: \"{}… (+4 chars)\"", "p".repeat(80)));
+            assert!(!msg.contains("commit:"));
+        }
+        other => panic!("expected Push, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn router_diff_does_not_false_positive_truncated_when_file_contains_marker_text() {
+    let env = setup_env(false).await;
+    env.policy
+        .grant_repo("codex", env.repo_a_id, AgentTier::Read)
+        .unwrap();
+
+    std::fs::write(
+        env.repo_a_dir.join("notes.txt"),
+        "header\n... [diff truncated at 512 KiB]\n",
+    )
+    .unwrap();
+
+    let router = McpRouter::new(
+        env.transport.clone(),
+        env.vault.clone(),
+        &env.state_dir,
+        env.policy.clone(),
+        env.audit.clone(),
+        Arc::new(DenyAllGate),
+    );
+
+    let res = router
+        .call_tool(
+            "codex",
+            "netground_repo_diff",
+            json!({ "repo_id": env.repo_a_id }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["truncated"], false);
+    let diff = res["diff"].as_str().expect("diff string");
+    assert!(
+        diff.contains("+... [diff truncated at 512 KiB]\n"),
+        "unexpected diff: {diff:?}"
+    );
+}

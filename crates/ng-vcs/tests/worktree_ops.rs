@@ -700,3 +700,170 @@ fn diff_empty_file_to_multiline_and_back() {
         "expected pure deletion hunk, got: {diff:?}"
     );
 }
+
+#[test]
+fn rejects_case_variant_gitlink_and_case_colliding_partial_paths() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_main_repo(dir.path());
+
+    let sub_tree = repo.empty_tree().id;
+    let sig = gix::actor::Signature {
+        name: "Alice".into(),
+        email: "alice@example.invalid".into(),
+        time: gix::date::Time {
+            seconds: 1_700_000_000,
+            offset: 0,
+        },
+    };
+    let mut time_buf = Default::default();
+    let sig_ref = sig.to_ref(&mut time_buf);
+    let sub_commit_oid = repo
+        .commit_as(
+            sig_ref,
+            sig_ref,
+            "refs/heads/sub-target",
+            "submodule target commit",
+            sub_tree,
+            Vec::<gix::ObjectId>::new(),
+        )
+        .expect("sub commit")
+        .detach();
+
+    let app_blob = repo.write_blob(b"v1\n").expect("write app blob").detach();
+    let mut src_editor = repo.empty_tree().edit().expect("src tree editor");
+    src_editor
+        .upsert("App.rs", EntryKind::Blob, app_blob)
+        .expect("insert App.rs");
+    let src_tree = src_editor.write().expect("write src tree").detach();
+
+    let mut root_editor = repo.empty_tree().edit().expect("root tree editor");
+    root_editor
+        .upsert("src", EntryKind::Tree, src_tree)
+        .expect("insert src tree");
+    root_editor
+        .upsert("vendor/Sub", EntryKind::Commit, sub_commit_oid)
+        .expect("insert mixed-case gitlink");
+    let root_tree = root_editor.write().expect("write root tree").detach();
+    let base_oid = repo
+        .commit_as(
+            sig_ref,
+            sig_ref,
+            "refs/heads/main",
+            "base with mixed-case entries",
+            root_tree,
+            Vec::<gix::ObjectId>::new(),
+        )
+        .expect("base commit")
+        .detach()
+        .to_hex()
+        .to_string();
+
+    write_file(dir.path(), "src/App.rs", b"v2\n");
+    write_file(dir.path(), "vendor/Sub/file.rs", b"pub fn sub() {}\n");
+
+    // Case-variant gitlink bypass attempts must be rejected before touching git tree.
+    for bad in [
+        "vendor/sub",
+        "vendor/sub/file.rs",
+        "VENDOR/SUB/file.rs",
+        "Vendor/sub/nested/deep.rs",
+    ] {
+        let err = create_worktree_commit(
+            dir.path(),
+            "bypass-sub",
+            "Alice",
+            "alice@example.invalid",
+            Some(&[bad.to_string()]),
+        )
+        .expect_err("case-variant gitlink path must be rejected");
+        match err {
+            VcsError::InvalidPath(msg) => {
+                assert!(msg.contains("submodule"), "unexpected msg: {msg}");
+            }
+            other => panic!("expected InvalidPath for {bad:?}, got {other:?}"),
+        }
+    }
+
+    // Case-colliding partial path against tracked `src/App.rs` must be rejected.
+    let err = create_worktree_commit(
+        dir.path(),
+        "case-collide",
+        "Alice",
+        "alice@example.invalid",
+        Some(&["src/app.rs".to_string()]),
+    )
+    .expect_err("case-colliding tracked path must be rejected");
+    match err {
+        VcsError::InvalidPath(msg) => {
+            assert!(
+                msg.contains("collides case-insensitively"),
+                "unexpected msg: {msg}"
+            );
+        }
+        other => panic!("expected InvalidPath, got {other:?}"),
+    }
+
+    // Case-colliding pair inside the same partial paths list must also be rejected.
+    write_file(dir.path(), "src/new.rs", b"pub fn n() {}\n");
+    let pair_err = create_worktree_commit(
+        dir.path(),
+        "pair-collide",
+        "Alice",
+        "alice@example.invalid",
+        Some(&["src/new.rs".to_string(), "src/New.rs".to_string()]),
+    )
+    .expect_err("case-colliding pair in paths must be rejected");
+    match pair_err {
+        VcsError::InvalidPath(msg) => {
+            assert!(
+                msg.contains("collides case-insensitively"),
+                "unexpected msg: {msg}"
+            );
+        }
+        other => panic!("expected InvalidPath, got {other:?}"),
+    }
+
+    // Exact-case tracked path still commits cleanly and keeps a single entry.
+    let (next_oid, count) = create_worktree_commit(
+        dir.path(),
+        "exact-case",
+        "Alice",
+        "alice@example.invalid",
+        Some(&["src/App.rs".to_string()]),
+    )
+    .expect("exact-case path must succeed");
+    assert_eq!(count, 1);
+    assert_ne!(next_oid, base_oid);
+    assert_eq!(
+        collect_commit_tree_paths(dir.path(), &next_oid),
+        vec!["src/App.rs", "vendor/Sub"]
+    );
+}
+
+#[test]
+fn rejects_partial_path_exceeding_max_tree_depth() {
+    let dir = TempDir::new().unwrap();
+    init_main_repo(dir.path());
+
+    let deep_path = (0..257)
+        .map(|i| format!("d{i}"))
+        .collect::<Vec<_>>()
+        .join("/");
+    let err = create_worktree_commit(
+        dir.path(),
+        "too-deep",
+        "Alice",
+        "alice@example.invalid",
+        Some(&[deep_path]),
+    )
+    .expect_err("257-segment path must be rejected");
+    match err {
+        VcsError::InvalidPath(msg) => {
+            assert!(
+                msg.contains("maximum nesting depth"),
+                "unexpected msg: {msg}"
+            );
+        }
+        other => panic!("expected InvalidPath, got {other:?}"),
+    }
+}

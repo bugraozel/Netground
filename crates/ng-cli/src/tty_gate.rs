@@ -6,12 +6,16 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use ng_core::{ApprovalAction, CoreError, HumanApprovalGate};
 
+struct TtyIo {
+    reader: Box<dyn BufRead + Send>,
+    writer: Box<dyn Write + Send>,
+}
+
 /// Interactive terminal approval gate that prints the [`ApprovalAction`] summary
 /// and requires an explicit `"yes"` or `"y"` line before allowing guarded operations.
 #[derive(Clone)]
 pub struct TtyApprovalGate {
-    reader: Arc<Mutex<Box<dyn BufRead + Send>>>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    io: Arc<Mutex<TtyIo>>,
 }
 
 impl TtyApprovalGate {
@@ -27,8 +31,10 @@ impl TtyApprovalGate {
         W: Write + Send + 'static,
     {
         Self {
-            reader: Arc::new(Mutex::new(Box::new(reader))),
-            writer: Arc::new(Mutex::new(Box::new(writer))),
+            io: Arc::new(Mutex::new(TtyIo {
+                reader: Box::new(reader),
+                writer: Box::new(writer),
+            })),
         }
     }
 }
@@ -87,7 +93,7 @@ pub fn format_approval_action(action: &ApprovalAction) -> String {
             match message {
                 Some(msg) => {
                     let msg = sanitize_terminal_text(msg);
-                    format!("push repository '{repo_name}' with ping \"{msg}\"")
+                    format!("push repository '{repo_name}' ({msg})")
                 }
                 None => format!("push repository '{repo_name}'"),
             }
@@ -128,25 +134,17 @@ impl HumanApprovalGate for TtyApprovalGate {
             "[netground strict-mode] Approve {}? [y/N]: ",
             format_approval_action(action)
         );
-        let reader = Arc::clone(&self.reader);
-        let writer = Arc::clone(&self.writer);
+        let io = Arc::clone(&self.io);
 
         tokio::task::spawn_blocking(move || {
-            {
-                let mut w = writer
-                    .lock()
-                    .map_err(|_| CoreError::Vault("tty approval writer lock poisoned".into()))?;
-                w.write_all(prompt.as_bytes())?;
-                w.flush()?;
-            }
+            let mut io = io
+                .lock()
+                .map_err(|_| CoreError::Vault("tty approval io lock poisoned".into()))?;
+            io.writer.write_all(prompt.as_bytes())?;
+            io.writer.flush()?;
 
             let mut line = String::new();
-            let read_bytes = {
-                let mut r = reader
-                    .lock()
-                    .map_err(|_| CoreError::Vault("tty approval reader lock poisoned".into()))?;
-                r.read_line(&mut line)?
-            };
+            let read_bytes = io.reader.read_line(&mut line)?;
 
             if read_bytes == 0 {
                 return Ok(false);
@@ -186,9 +184,9 @@ mod tests {
             (
                 ApprovalAction::Push {
                     repo_name: "Alpha".into(),
-                    message: Some("ping msg".into()),
+                    message: Some("commit: \"fix bug\"".into()),
                 },
-                "push repository 'Alpha' with ping \"ping msg\"",
+                "push repository 'Alpha' (commit: \"fix bug\")",
             ),
             (
                 ApprovalAction::Push {
@@ -268,5 +266,153 @@ mod tests {
         // Preserves OSC terminated by ST (ESC \) and printable UTF-8.
         let cleaned = sanitize_terminal_text("\x1b]52;c;abc\x1b\\knk güncelledim");
         assert_eq!(cleaned, "knk güncelledim");
+
+        // Commit-only push wording must never mislabel a commit message as a ping.
+        let cap2 = Capture::default();
+        let gate2 = TtyApprovalGate::with_io(Cursor::new("y\n"), cap2.clone());
+        let commit_only = ApprovalAction::Push {
+            repo_name: "Alpha".into(),
+            message: Some("commit: \"fix bug\"".into()),
+        };
+        assert!(gate2.request_approval(&commit_only).await.unwrap());
+        let rendered = String::from_utf8(cap2.0.lock().unwrap().clone()).unwrap();
+        assert!(!rendered.contains("with ping"), "prompt was: {rendered:?}");
+        assert!(rendered.contains("push repository 'Alpha' (commit: \"fix bug\")"));
+    }
+
+    #[tokio::test]
+    async fn serializes_concurrent_prompt_write_and_reply_read_atomically() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct EventWriter {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Write for EventWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let text = String::from_utf8_lossy(buf).into_owned();
+                self.events.lock().unwrap().push(format!("write:{text}"));
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct BlockingReader {
+            events: Arc<Mutex<Vec<String>>>,
+            call_index: usize,
+            first_entered_tx: Option<mpsc::Sender<()>>,
+            first_release_rx: Option<mpsc::Receiver<()>>,
+        }
+
+        impl io::Read for BlockingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                unreachable!("read_line is implemented directly")
+            }
+        }
+
+        impl BufRead for BlockingReader {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                unreachable!("read_line is implemented directly")
+            }
+
+            fn consume(&mut self, _amt: usize) {
+                unreachable!("read_line is implemented directly")
+            }
+
+            fn read_line(&mut self, buf: &mut String) -> io::Result<usize> {
+                self.call_index += 1;
+                let idx = self.call_index;
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("read_start:{idx}"));
+                if idx == 1 {
+                    if let Some(tx) = self.first_entered_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.first_release_rx.take() {
+                        rx.recv_timeout(Duration::from_secs(5))
+                            .expect("first approval read was not released in time");
+                    }
+                    buf.push_str("yes\n");
+                } else {
+                    buf.push_str("no\n");
+                }
+                self.events.lock().unwrap().push(format!("read_end:{idx}"));
+                Ok(buf.len())
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (first_entered_tx, first_entered_rx) = mpsc::channel();
+        let (first_release_tx, first_release_rx) = mpsc::channel();
+        let gate = TtyApprovalGate::with_io(
+            BlockingReader {
+                events: Arc::clone(&events),
+                call_index: 0,
+                first_entered_tx: Some(first_entered_tx),
+                first_release_rx: Some(first_release_rx),
+            },
+            EventWriter {
+                events: Arc::clone(&events),
+            },
+        );
+
+        let gate1 = gate.clone();
+        let t1 = tokio::spawn(async move {
+            gate1
+                .request_approval(&ApprovalAction::Push {
+                    repo_name: "RepoOne".into(),
+                    message: Some("commit: \"first\"".into()),
+                })
+                .await
+                .unwrap()
+        });
+
+        tokio::task::spawn_blocking(move || {
+            first_entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first prompt never entered read_line");
+        })
+        .await
+        .unwrap();
+
+        let gate2 = gate.clone();
+        let t2 = tokio::spawn(async move {
+            gate2
+                .request_approval(&ApprovalAction::Push {
+                    repo_name: "RepoTwo".into(),
+                    message: Some("commit: \"second\"".into()),
+                })
+                .await
+                .unwrap()
+        });
+
+        // Give task 2 time to schedule and contend on the gate lock while task 1 holds it.
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        {
+            let snapshot = events.lock().unwrap().clone();
+            assert_eq!(snapshot.len(), 2, "events interleaved: {snapshot:?}");
+            assert!(snapshot[0].contains("RepoOne"), "events: {snapshot:?}");
+            assert_eq!(snapshot[1], "read_start:1");
+        }
+
+        first_release_tx.send(()).unwrap();
+        let (r1, r2) = tokio::join!(t1, t2);
+        assert!(r1.unwrap(), "first prompt must receive 'yes'");
+        assert!(!r2.unwrap(), "second prompt must receive 'no'");
+
+        let final_events = events.lock().unwrap().clone();
+        assert_eq!(final_events.len(), 6, "events: {final_events:?}");
+        assert!(final_events[0].contains("RepoOne"));
+        assert_eq!(final_events[1], "read_start:1");
+        assert_eq!(final_events[2], "read_end:1");
+        assert!(final_events[3].contains("RepoTwo"));
+        assert_eq!(final_events[4], "read_start:2");
+        assert_eq!(final_events[5], "read_end:2");
     }
 }
