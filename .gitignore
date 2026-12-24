@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+.superpowers/
+**/*.sqlite
+**/*.sqlite-wal
+**/*.sqlite-shm
+.netground/
+*.ngbak
+*.key
+*.kit
+.DS_Store
+Thumbs.db
