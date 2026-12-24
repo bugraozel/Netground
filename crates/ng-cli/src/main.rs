@@ -45,6 +45,7 @@ async fn main() -> ExitCode {
         default_data_dir: default_data_dir(),
         vault: Arc::new(OsKeyringVault::default()),
         approval_gate: Arc::new(TtyApprovalGate::stdin_stderr()),
+        passphrase_provider: None,
     };
 
     match execute_cli(cli, &ctx).await {

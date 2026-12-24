@@ -3,5 +3,5 @@
 pub mod commands;
 pub mod tty_gate;
 
-pub use commands::{execute_cli, Cli, CliContext, CliError};
-pub use tty_gate::{format_approval_action, TtyApprovalGate};
+pub use commands::{execute_cli, Cli, CliContext, CliError, PassphraseProvider};
+pub use tty_gate::{format_approval_action, sanitize_terminal_text, TtyApprovalGate};

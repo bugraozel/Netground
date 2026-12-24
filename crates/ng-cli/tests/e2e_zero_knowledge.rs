@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 use gix::objs::tree::EntryKind;
-use ng_cli::{execute_cli, Cli, CliContext, TtyApprovalGate};
+use ng_cli::{execute_cli, Cli, CliContext, PassphraseProvider, TtyApprovalGate};
 use ng_core::{AllowAllGate, ApprovalAction, DenyAllGate, HumanApprovalGate, MemoryVault};
 use ng_server::{build_router, ServerConfig};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
+use zeroize::Zeroizing;
 
 const FORBIDDEN_PLAINTEXTS: &[&str] = &[
     "SuperGizliProje",
@@ -213,11 +214,15 @@ async fn two_developers_collaborate_and_server_stores_zero_plaintext() {
         default_data_dir: alice_data,
         vault: Arc::new(MemoryVault::new()),
         approval_gate: Arc::new(AllowAllGate),
+        passphrase_provider: None,
     };
+    let bob_passphrase: PassphraseProvider =
+        Arc::new(|| Ok(Zeroizing::new("bob-recovery-passphrase-123".to_owned())));
     let bob_ctx = CliContext {
         default_data_dir: bob_data,
         vault: Arc::new(MemoryVault::new()),
         approval_gate: Arc::new(AllowAllGate),
+        passphrase_provider: Some(bob_passphrase.clone()),
     };
 
     // 1. Both developers initialize identities and export bundles + Bob's Recovery Kit.
@@ -259,8 +264,6 @@ async fn two_developers_collaborate_and_server_stores_zero_plaintext() {
             "export-recovery",
             "--out",
             bob_recovery.to_str().unwrap(),
-            "--passphrase",
-            "bob-recovery-passphrase-123",
         ],
     )
     .await;
@@ -436,6 +439,7 @@ async fn two_developers_collaborate_and_server_stores_zero_plaintext() {
         default_data_dir: offline_data,
         vault: Arc::new(MemoryVault::new()),
         approval_gate: Arc::new(AllowAllGate),
+        passphrase_provider: Some(bob_passphrase),
     };
     run_cli(
         &offline_restore_ctx,
@@ -448,8 +452,6 @@ async fn two_developers_collaborate_and_server_stores_zero_plaintext() {
             bob_recovery.to_str().unwrap(),
             "--to",
             restored_repo.to_str().unwrap(),
-            "--passphrase",
-            "bob-recovery-passphrase-123",
         ],
     )
     .await;
@@ -492,6 +494,7 @@ async fn two_developers_collaborate_and_server_stores_zero_plaintext() {
         default_data_dir: alice_ctx.default_data_dir.clone(),
         vault: alice_ctx.vault.clone(),
         approval_gate: Arc::new(DenyAllGate),
+        passphrase_provider: None,
     };
     let denied_err = run_cli_err(
         &alice_deny_ctx,
@@ -542,19 +545,37 @@ async fn two_developers_collaborate_and_server_stores_zero_plaintext() {
     );
 
     let mut blob_files_seen = 0usize;
-    let mut db_files_seen = 0usize;
+    let mut server_sqlite_seen = false;
+    let mut total_db_bytes = 0usize;
+    let mut total_blob_bytes = 0usize;
+    let server_sqlite_path = server_tmp.path().join("server.sqlite");
+    let blobs_dir = server_tmp.path().join("blobs");
     for path in &server_files {
         let raw = std::fs::read(path)
             .unwrap_or_else(|e| panic!("failed to read server file {}: {e}", path.display()));
-        if path.starts_with(server_tmp.path().join("blobs")) {
+        if path == &server_sqlite_path {
+            server_sqlite_seen = true;
+            assert!(
+                !raw.is_empty(),
+                "expected server.sqlite to be non-empty: {}",
+                path.display()
+            );
+        }
+        if path.starts_with(&blobs_dir) {
             blob_files_seen += 1;
+            assert!(
+                !raw.is_empty(),
+                "expected encrypted blob file to be non-empty: {}",
+                path.display()
+            );
+            total_blob_bytes += raw.len();
         }
         if path
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.contains("server.sqlite"))
         {
-            db_files_seen += 1;
+            total_db_bytes += raw.len();
         }
         for forbidden in FORBIDDEN_PLAINTEXTS {
             assert!(
@@ -564,10 +585,15 @@ async fn two_developers_collaborate_and_server_stores_zero_plaintext() {
             );
         }
     }
-    assert!(db_files_seen >= 1, "expected at least one SQLite file");
+    assert!(server_sqlite_seen, "expected server.sqlite to exist");
+    assert!(total_db_bytes > 0, "expected non-empty SQLite DB bytes");
     assert!(
         blob_files_seen >= 1,
         "expected at least one encrypted blob file"
+    );
+    assert!(
+        total_blob_bytes > 0,
+        "expected non-empty encrypted blob bytes"
     );
 
     server_handle.abort();

@@ -40,11 +40,29 @@ pub enum CliError {
     Unsupported(String),
 }
 
+/// Passphrase supplier callback returning a zeroizing Recovery Kit passphrase.
+pub type PassphraseProvider = Arc<dyn Fn() -> Result<Zeroizing<String>, CliError> + Send + Sync>;
+
 /// Injectable runtime dependencies allowing tests to run full CLI commands with `MemoryVault`.
 pub struct CliContext {
     pub default_data_dir: PathBuf,
     pub vault: Arc<dyn SecretVault>,
     pub approval_gate: Arc<dyn HumanApprovalGate>,
+    pub passphrase_provider: Option<PassphraseProvider>,
+}
+
+impl std::fmt::Debug for CliContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CliContext")
+            .field("default_data_dir", &self.default_data_dir)
+            .field("vault", &"<SecretVault>")
+            .field("approval_gate", &"<HumanApprovalGate>")
+            .field(
+                "passphrase_provider",
+                &self.passphrase_provider.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// Netground Zero-Knowledge Hybrid-PQC developer CLI (`ng`).
@@ -159,9 +177,6 @@ pub struct ExportRecoveryArgs {
     /// Output Recovery Kit file path.
     #[arg(long)]
     pub out: PathBuf,
-    /// Passphrase used to encrypt the Recovery Kit (prompts if omitted).
-    #[arg(long)]
-    pub passphrase: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -295,9 +310,6 @@ pub struct BackupRestoreArgs {
     /// Target directory for the restored repository.
     #[arg(long = "to")]
     pub to: PathBuf,
-    /// Passphrase for the Recovery Kit (prompts if omitted).
-    #[arg(long)]
-    pub passphrase: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -386,7 +398,7 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
                 ))
             }
             IdentityCommand::ExportRecovery(args) => {
-                let passphrase = read_passphrase(args.passphrase)?;
+                let passphrase = read_passphrase(ctx.passphrase_provider.as_ref())?;
                 let client = build_offline_client(ctx, &data_dir);
                 let kit_bytes = client.export_recovery_kit(&passphrase)?;
                 write_file_atomic(&args.out, &kit_bytes)?;
@@ -620,7 +632,7 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
                 ))
             }
             BackupCommand::Restore(args) => {
-                let passphrase = read_passphrase(args.passphrase)?;
+                let passphrase = read_passphrase(ctx.passphrase_provider.as_ref())?;
                 let recovery_bytes = std::fs::read(&args.recovery)?;
                 let client = build_offline_client(ctx, &data_dir);
                 let restored = client
@@ -728,9 +740,9 @@ fn load_invite_bundle(path: &Path) -> Result<MemberInviteBundle, CliError> {
     serde_json::from_slice(&bytes).map_err(CliError::from)
 }
 
-fn read_passphrase(flag: Option<String>) -> Result<Zeroizing<String>, CliError> {
-    let pass = if let Some(p) = flag {
-        Zeroizing::new(p)
+fn read_passphrase(provider: Option<&PassphraseProvider>) -> Result<Zeroizing<String>, CliError> {
+    let pass = if let Some(supply) = provider {
+        supply()?
     } else if let Ok(p) = std::env::var(RECOVERY_PASSPHRASE_ENV) {
         Zeroizing::new(p)
     } else {
@@ -739,8 +751,10 @@ fn read_passphrase(flag: Option<String>) -> Result<Zeroizing<String>, CliError> 
         stderr.flush()?;
         let mut line = Zeroizing::new(String::new());
         io::stdin().read_line(&mut line)?;
-        let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
-        Zeroizing::new(trimmed)
+        while line.ends_with(['\r', '\n']) {
+            line.pop();
+        }
+        line
     };
     if pass.is_empty() {
         return Err(CliError::InvalidArgument(
@@ -789,8 +803,9 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn short_oid(oid: &str) -> &str {
-    let end = oid.len().min(8);
-    &oid[..end]
+    oid.char_indices()
+        .nth(8)
+        .map_or(oid, |(idx, _)| &oid[..idx])
 }
 
 fn format_policy(policy: &RepoPolicy) -> String {
@@ -838,11 +853,12 @@ pub fn format_feed_output(
     state_root_fingerprint: Option<&str>,
     now_unix: i64,
 ) -> String {
+    let sanitize = crate::tty_gate::sanitize_terminal_text;
     let mut lines = Vec::new();
-    lines.push(format!(
-        "state_root_fingerprint: {}",
-        state_root_fingerprint.unwrap_or("(none)")
-    ));
+    let fp = state_root_fingerprint
+        .map(sanitize)
+        .unwrap_or_else(|| "(none)".into());
+    lines.push(format!("state_root_fingerprint: {fp}"));
     if items.is_empty() {
         lines.push("(no feed items)".into());
         return lines.join("\n");
@@ -853,7 +869,7 @@ pub fn format_feed_output(
         let author = if item.payload.author_display_hint.is_empty() {
             hex_encode(&item.author_pubkey_hash[..8])
         } else {
-            item.payload.author_display_hint.clone()
+            sanitize(&item.payload.author_display_hint)
         };
         match &item.payload.kind {
             SocialEventKind::CommitPing {
@@ -862,10 +878,13 @@ pub fn format_feed_output(
                 mentions,
                 ..
             } => {
+                let message = sanitize(message);
+                let safe_oid = sanitize(commit_oid);
                 let mention_suffix = if mentions.is_empty() {
                     String::new()
                 } else {
-                    format!(" [mentions: {}]", mentions.join(", "))
+                    let safe_mentions: Vec<String> = mentions.iter().map(|m| sanitize(m)).collect();
+                    format!(" [mentions: {}]", safe_mentions.join(", "))
                 };
                 lines.push(format!(
                     "#{} [e{}] {} ({}) commit {} — {}{}",
@@ -873,16 +892,18 @@ pub fn format_feed_output(
                     item.epoch,
                     author,
                     rel,
-                    short_oid(commit_oid),
+                    short_oid(&safe_oid),
                     message,
                     mention_suffix
                 ));
             }
             SocialEventKind::ChatNote { message, mentions } => {
+                let message = sanitize(message);
                 let mention_suffix = if mentions.is_empty() {
                     String::new()
                 } else {
-                    format!(" [mentions: {}]", mentions.join(", "))
+                    let safe_mentions: Vec<String> = mentions.iter().map(|m| sanitize(m)).collect();
+                    format!(" [mentions: {}]", safe_mentions.join(", "))
                 };
                 lines.push(format!(
                     "#{} [e{}] {} ({}) note — {}{}",
@@ -897,6 +918,9 @@ pub fn format_feed_output(
                 body,
                 status,
             } => {
+                let safe_oid = sanitize(commit_oid);
+                let file_path = sanitize(file_path);
+                let body = sanitize(body);
                 lines.push(format!(
                     "#{} [e{}] {} ({}) review {:?} {} {}:{}–{} — {}",
                     item.seq,
@@ -904,7 +928,7 @@ pub fn format_feed_output(
                     author,
                     rel,
                     status,
-                    short_oid(commit_oid),
+                    short_oid(&safe_oid),
                     file_path,
                     start_line,
                     end_line,
@@ -971,15 +995,7 @@ mod tests {
                 "INV",
             ],
             vec!["ng", "identity", "export-bundle", "--out", "me.json"],
-            vec![
-                "ng",
-                "identity",
-                "export-recovery",
-                "--out",
-                "me.ngkit",
-                "--passphrase",
-                "pw",
-            ],
+            vec!["ng", "identity", "export-recovery", "--out", "me.ngkit"],
             vec![
                 "ng",
                 "repo",
@@ -1137,11 +1153,96 @@ mod tests {
     }
 
     #[test]
-    fn read_passphrase_rejects_empty_flag() {
-        assert!(read_passphrase(Some(String::new())).is_err());
-        assert_eq!(
-            read_passphrase(Some("secret".into())).unwrap().as_str(),
-            "secret"
-        );
+    fn rejects_passphrase_cli_flag() {
+        assert!(Cli::try_parse_from([
+            "ng",
+            "identity",
+            "export-recovery",
+            "--out",
+            "me.ngkit",
+            "--passphrase",
+            "pw",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "ng",
+            "backup",
+            "restore",
+            "repo.ngbak",
+            "--recovery",
+            "me.ngkit",
+            "--to",
+            "out_dir",
+            "--passphrase",
+            "pw",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn short_oid_handles_multibyte_utf8_safely() {
+        assert_eq!(short_oid("ééééééééé"), "éééééééé");
+        assert_eq!(short_oid("abcdef"), "abcdef");
+        assert_eq!(short_oid("0123456789abcdef"), "01234567");
+    }
+
+    #[test]
+    fn feed_output_sanitizes_ansi_and_control_characters() {
+        let items = vec![
+            DecryptedFeedItem {
+                seq: 1,
+                epoch: 0,
+                event_hash: [1; 32],
+                author_pubkey_hash: [2; 32],
+                payload: SocialEventPayload {
+                    author_display_hint: "\x1b[2J\rFAKE".into(),
+                    created_at_unix: 995,
+                    kind: SocialEventKind::CommitPing {
+                        message: "ok\x1b]0;spoof\x07\nNEXT".into(),
+                        commit_oid: "\x1b[31mééééééééé".into(),
+                        changed_files_count: 1,
+                        mentions: vec!["@bob\x1b[0m\r!".into()],
+                    },
+                },
+            },
+            DecryptedFeedItem {
+                seq: 2,
+                epoch: 0,
+                event_hash: [3; 32],
+                author_pubkey_hash: [4; 32],
+                payload: SocialEventPayload {
+                    author_display_hint: "alice".into(),
+                    created_at_unix: 998,
+                    kind: SocialEventKind::ReviewComment {
+                        commit_oid: "1122334455667788".into(),
+                        file_path: "src/\rlib.rs".into(),
+                        start_line: 1,
+                        end_line: 2,
+                        body: "bad\x1b[2J\nline".into(),
+                        status: ReviewStatus::CommentOnly,
+                    },
+                },
+            },
+        ];
+
+        let rendered = format_feed_output(&items, Some("deadbeefcafebabe"), 1000);
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\r'));
+        assert!(!rendered.contains('\x07'));
+        assert!(!rendered.contains("[2J"));
+        assert!(!rendered.contains("spoof"));
+        assert_eq!(rendered.lines().count(), 3);
+        assert!(rendered.contains("commit éééééééé"));
+        assert!(rendered.contains("FAKE"));
+        assert!(rendered.contains("NEXT"));
+    }
+
+    #[test]
+    fn read_passphrase_uses_provider_and_rejects_empty() {
+        let empty: PassphraseProvider = Arc::new(|| Ok(Zeroizing::new(String::new())));
+        assert!(read_passphrase(Some(&empty)).is_err());
+
+        let valid: PassphraseProvider = Arc::new(|| Ok(Zeroizing::new("secret".into())));
+        assert_eq!(read_passphrase(Some(&valid)).unwrap().as_str(), "secret");
     }
 }

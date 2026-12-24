@@ -33,20 +33,77 @@ impl TtyApprovalGate {
     }
 }
 
+/// Strip ANSI CSI/OSC/Fe escape sequences and replace remaining control characters with spaces
+/// so untrusted repository metadata or feed messages cannot inject terminal control sequences.
+pub fn sanitize_terminal_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek().copied() == Some('\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(next) if ('@'..='_').contains(&next) => {
+                    let _ = chars.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c.is_control() {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+
+    out
+}
+
 /// Format an [`ApprovalAction`] into the exact human-readable summary shown at confirmation time.
 pub fn format_approval_action(action: &ApprovalAction) -> String {
     match action {
-        ApprovalAction::Push { repo_name, message } => match message {
-            Some(msg) => format!("push repository '{repo_name}' with ping \"{msg}\""),
-            None => format!("push repository '{repo_name}'"),
-        },
+        ApprovalAction::Push { repo_name, message } => {
+            let repo_name = sanitize_terminal_text(repo_name);
+            match message {
+                Some(msg) => {
+                    let msg = sanitize_terminal_text(msg);
+                    format!("push repository '{repo_name}' with ping \"{msg}\"")
+                }
+                None => format!("push repository '{repo_name}'"),
+            }
+        }
         ApprovalAction::SendPing { repo_name, preview } => {
+            let repo_name = sanitize_terminal_text(repo_name);
+            let preview = sanitize_terminal_text(preview);
             format!("send ping to repository '{repo_name}': \"{preview}\"")
         }
         ApprovalAction::RestoreBackup { repo_name } => {
+            let repo_name = sanitize_terminal_text(repo_name);
             format!("restore cold backup for repository '{repo_name}'")
         }
         ApprovalAction::AdminEpochChange { repo_name, summary } => {
+            let repo_name = sanitize_terminal_text(repo_name);
+            let summary = sanitize_terminal_text(summary);
             format!("admin epoch change on repository '{repo_name}': {summary}")
         }
     }
@@ -160,5 +217,30 @@ mod tests {
                 "expected prompt {out:?} to contain {expected:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sanitizes_ansi_and_control_characters_in_approval_prompt() {
+        let cap = Capture::default();
+        let gate = TtyApprovalGate::with_io(Cursor::new("no\n"), cap.clone());
+        let action = ApprovalAction::Push {
+            repo_name: "\x1b[2J\rFAKE".into(),
+            message: Some("ok\x1b]0;evil\x07\nNEXT\t!".into()),
+        };
+        assert!(!gate.request_approval(&action).await.unwrap());
+        let out = String::from_utf8(cap.0.lock().unwrap().clone()).unwrap();
+        assert!(!out.contains('\x1b'));
+        assert!(!out.contains('\r'));
+        assert!(!out.contains('\n'));
+        assert!(!out.contains('\t'));
+        assert!(!out.contains('\x07'));
+        assert!(!out.contains("[2J"));
+        assert!(!out.contains("evil"));
+        assert!(out.contains("FAKE"));
+        assert!(out.contains("NEXT"));
+
+        // Preserves OSC terminated by ST (ESC \) and printable UTF-8.
+        let cleaned = sanitize_terminal_text("\x1b]52;c;abc\x1b\\knk güncelledim");
+        assert_eq!(cleaned, "knk güncelledim");
     }
 }
