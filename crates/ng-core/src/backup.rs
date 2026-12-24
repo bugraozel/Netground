@@ -343,11 +343,20 @@ pub(crate) fn restore_verified_archive(
 
     let mut restored_feed_items = Vec::new();
     let mut expected_prev_hash: Option<[u8; 32]> = None;
+    let mut last_social_epoch: Option<u64> = None;
     for event in &archive.social_events {
         if event.repo_id != archive.repo_id {
             return Err(CoreError::BackupIntegrityFailed(
                 "social event repo_id mismatch in backup".into(),
             ));
+        }
+        if let Some(prev_epoch) = last_social_epoch {
+            if event.epoch < prev_epoch {
+                return Err(CoreError::BackupIntegrityFailed(format!(
+                    "social event epoch rollback at seq {}: epoch {} < {}",
+                    event.seq, event.epoch, prev_epoch
+                )));
+            }
         }
         let author_epoch = epoch_map.get(&event.epoch).ok_or_else(|| {
             CoreError::BackupIntegrityFailed(format!(
@@ -364,6 +373,7 @@ pub(crate) fn restore_verified_archive(
         // Pin ONLY after chain, AAD, and signature verification succeed.
         pin.verify_and_advance_social(event)?;
         expected_prev_hash = Some(event.event_hash());
+        last_social_epoch = Some(event.epoch);
 
         if let Some(payload) = decrypted {
             restored_feed_items.push(DecryptedFeedItem {
@@ -386,6 +396,7 @@ pub(crate) fn restore_verified_archive(
     std::fs::create_dir(&staging_path)?;
     let mut staging = TempDirGuard::new(staging_path);
 
+    let mut known_oids = HashSet::new();
     if decoded_packs.is_empty() {
         import_git_objects_bundle(staging.path(), &[], &remote_refs)?;
     } else {
@@ -396,12 +407,14 @@ pub(crate) fn restore_verified_archive(
                 &BTreeMap::new()
             };
             import_git_objects_bundle(staging.path(), pack_bytes, refs)?;
+            known_oids.extend(extract_bundle_oids(pack_bytes));
         }
     }
 
     let (checked_out_ref, checked_out_commit) =
         if let Some(target_ref) = select_default_checkout_ref(&remote_refs) {
             let commit_oid = checkout_ref_to_worktree(staging.path(), &target_ref)?;
+            setup_local_branch_refs_and_head(staging.path(), &remote_refs)?;
             (Some(target_ref), Some(commit_oid))
         } else {
             (None, None)
@@ -412,7 +425,7 @@ pub(crate) fn restore_verified_archive(
         repo_name: repo_name.clone(),
         epochs: archive.epochs,
         pin,
-        known_oids: HashSet::new(),
+        known_oids,
         latest_manifest: archive.latest_manifest,
         social_events: archive.social_events,
     };
@@ -542,6 +555,16 @@ pub(crate) fn verify_and_decrypt_manifest_for_epoch(
                 "manifest author is not an active member in manifest epoch".into(),
             ))
         })?;
+    if !matches!(
+        member.role,
+        ng_crypto::Role::Admin | ng_crypto::Role::Member
+    ) {
+        return Err(CoreError::Crypto(
+            ng_crypto::CryptoError::InvalidTransition(
+                "manifest author must have Admin or Member role".into(),
+            ),
+        ));
+    }
 
     let mut last_err = None;
     for vk in candidate_verifying_keys(member) {
@@ -575,6 +598,16 @@ pub(crate) fn verify_and_decrypt_event_for_epoch(
                 "social event author is not an active member in event epoch".into(),
             ))
         })?;
+    if !matches!(
+        member.role,
+        ng_crypto::Role::Admin | ng_crypto::Role::Member
+    ) {
+        return Err(CoreError::Crypto(
+            ng_crypto::CryptoError::InvalidTransition(
+                "social event author must have Admin or Member role".into(),
+            ),
+        ));
+    }
 
     let mut last_err = None;
     for vk in candidate_verifying_keys(member) {
@@ -642,4 +675,107 @@ fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+/// Extract lowercase hex object IDs from a bundle already verified by `import_git_objects_bundle`.
+pub(crate) fn extract_bundle_oids(bundle_bytes: &[u8]) -> HashSet<String> {
+    const BUNDLE_MAGIC: &[u8; 8] = b"NGOBJ01\0";
+    let mut oids = HashSet::new();
+    if bundle_bytes.len() < BUNDLE_MAGIC.len() + 4 || &bundle_bytes[..8] != BUNDLE_MAGIC {
+        return oids;
+    }
+    let count =
+        u32::from_be_bytes(bundle_bytes[8..12].try_into().expect("4-byte count slice")) as usize;
+    let mut pos = BUNDLE_MAGIC.len() + 4;
+    for _ in 0..count {
+        if pos >= bundle_bytes.len() {
+            break;
+        }
+        let oid_len = bundle_bytes[pos] as usize;
+        pos += 1;
+        if bundle_bytes.len().saturating_sub(pos) < oid_len + 1 + 8 {
+            break;
+        }
+        let oid_hex = hex_encode(&bundle_bytes[pos..pos + oid_len]);
+        pos += oid_len + 1; // skip oid + kind byte
+        let Some(len_end) = pos.checked_add(8) else {
+            break;
+        };
+        let data_len_u64 = u64::from_be_bytes(
+            bundle_bytes[pos..len_end]
+                .try_into()
+                .expect("8-byte length slice"),
+        );
+        let Ok(data_len) = usize::try_from(data_len_u64) else {
+            break;
+        };
+        let Some(next_pos) = len_end.checked_add(data_len) else {
+            break;
+        };
+        if next_pos > bundle_bytes.len() {
+            break;
+        }
+        oids.insert(oid_hex);
+        pos = next_pos;
+    }
+    oids
+}
+
+/// Populate local branch refs (`refs/heads/<branch>`) and `HEAD` in a freshly cloned or restored
+/// Git repository so developers can immediately commit and push without overwriting existing refs.
+pub(crate) fn setup_local_branch_refs_and_head(
+    repo_path: &Path,
+    remote_refs: &BTreeMap<String, String>,
+) -> Result<(), CoreError> {
+    let git_dir = if repo_path.join(".git").is_dir() {
+        repo_path.join(".git")
+    } else {
+        repo_path.to_path_buf()
+    };
+
+    let mut branches = Vec::new();
+    for (ref_name, oid_hex) in remote_refs {
+        let Some(branch) = ref_name.strip_prefix("refs/heads/") else {
+            continue;
+        };
+        if !is_safe_ref_subpath(branch)
+            || !matches!(oid_hex.len(), 40 | 64)
+            || !oid_hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(CoreError::Store(format!(
+                "invalid branch ref entry during local setup: {ref_name}"
+            )));
+        }
+        let target = git_dir.join("refs").join("heads").join(branch);
+        if !target.exists() {
+            write_file_atomic(&target, format!("{oid_hex}\n").as_bytes())?;
+        }
+        branches.push(branch.to_owned());
+    }
+
+    if let Some(default_branch) = branches
+        .iter()
+        .find(|b| b.as_str() == "main")
+        .or_else(|| branches.iter().find(|b| b.as_str() == "master"))
+        .or_else(|| branches.first())
+    {
+        write_file_atomic(
+            &git_dir.join("HEAD"),
+            format!("ref: refs/heads/{default_branch}\n").as_bytes(),
+        )?;
+    }
+
+    Ok(())
+}
+
+fn is_safe_ref_subpath(branch: &str) -> bool {
+    !branch.is_empty()
+        && !branch.contains('\0')
+        && !branch.contains('\\')
+        && !branch.contains(':')
+        && branch
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }

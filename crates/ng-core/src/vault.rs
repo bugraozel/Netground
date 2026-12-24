@@ -25,7 +25,7 @@ pub trait SecretVault: Send + Sync {
     /// Optionally persist the root identity inside the OS encrypted keychain (never plaintext on disk)
     /// to support cross-invocation CLI operations like `ng repo init` and `ng identity export-recovery`.
     fn store_root_identity(&self, _root: &UserRootIdentity) -> Result<(), CoreError> {
-        Err(CoreError::Vault(
+        Err(CoreError::VaultUnsupported(
             "vault does not support storing UserRootIdentity".into(),
         ))
     }

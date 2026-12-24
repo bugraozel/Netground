@@ -1,20 +1,22 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use gix::objs::tree::EntryKind;
 use ng_core::{
-    restore_cold_backup, AllowAllGate, CoreError, DenyAllGate, MemoryVault, NetgroundClient,
+    load_repo_state, restore_cold_backup, AllowAllGate, CoreError, DenyAllGate, MemoryVault,
+    NetgroundClient, SecretVault,
 };
 use ng_crypto::{
-    Argon2Params, CodeHistoryPolicy, CryptoError, EncryptedEnvelope, EpochBundle,
-    HybridSigningKeypair, HybridVerifyingKey, RecoveryKit, RepoPolicy, Role, SocialHistoryPolicy,
+    unwrap_epoch_keys_for_member, Argon2Params, CodeHistoryPolicy, CryptoError, DeviceIdentity,
+    EncryptedEnvelope, EpochBundle, HybridSigningKeypair, HybridVerifyingKey, RecoveryKit,
+    RepoPolicy, Role, SocialHistoryPolicy, UserPublicBundle,
 };
-use ng_social::{SignedSocialEvent, SocialEventKind};
+use ng_social::{create_signed_event, SignedSocialEvent, SocialEventKind, SocialEventPayload};
 use ng_sync::{SnapshotRecord, SyncError, SyncTransport};
-use ng_vcs::{EncryptedBlobChunk, SignedManifest};
+use ng_vcs::{create_signed_manifest, EncryptedBlobChunk, ManifestPayload, SignedManifest};
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -33,6 +35,7 @@ struct MockTransport {
     state: Arc<RwLock<MockServerState>>,
     calls: Arc<AtomicUsize>,
     authed_user: Arc<RwLock<Option<[u8; 32]>>>,
+    fail_next_social_push: Arc<AtomicBool>,
 }
 
 impl MockTransport {
@@ -41,6 +44,7 @@ impl MockTransport {
             state,
             calls: Arc::new(AtomicUsize::new(0)),
             authed_user: Arc::new(RwLock::new(None)),
+            fail_next_social_push: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -198,6 +202,9 @@ impl SyncTransport for MockTransport {
     ) -> Result<(), SyncError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let _ = self.require_auth()?;
+        if self.fail_next_social_push.swap(false, Ordering::SeqCst) {
+            return Err(SyncError::Network("simulated social push failure".into()));
+        }
         let mut st = self.state.write().unwrap();
         let list = st.social.entry(event.repo_id).or_default();
         let current = list.last().map(|e| e.seq).unwrap_or(0);
@@ -536,15 +543,12 @@ async fn strict_mode_blocks_push_when_approval_gate_denies() {
     assert!(matches!(err, CoreError::ApprovalDenied));
     assert_eq!(transport.call_count(), 0);
 
-    // Export backup using an AllowAllGate client, then verify strict-mode restore gate blocks it.
+    // Export backup (read-only), then verify strict-mode restore gate blocks it.
     let backup_dir = TempDir::new().unwrap();
     let backup_file = backup_dir.path().join("strict.ngbak");
     let kit = RecoveryKit::seal_with_params(&root, "pw", &fast_argon2()).unwrap();
     let dest = backup_dir.path().join("should-not-exist");
 
-    // Push once via a separate AllowAllGate client sharing the same mock state? We can just export
-    // the empty epoch-0 repo via restore gate check after an approved backup export — use repo's
-    // own vault? Actually export_cold_backup is read-only (not denied by strict gate).
     client
         .export_cold_backup(repo_dir.path(), &backup_file)
         .await
@@ -792,4 +796,630 @@ async fn chunk_epoch_mismatch_and_trailing_bytes_are_rejected() {
         "expected ChunkEpochMismatch, got {err:?}"
     );
     assert!(!bad_backup.exists());
+}
+
+#[tokio::test]
+async fn export_cold_backup_verifies_chunk_aead_and_does_not_desync_local_pin() {
+    let server = Arc::new(RwLock::new(MockServerState::default()));
+    let a_dir = TempDir::new().unwrap();
+    let b_dir = TempDir::new().unwrap();
+    let repo_a = TempDir::new().unwrap();
+    let repo_b = TempDir::new().unwrap();
+    let backup_dir = TempDir::new().unwrap();
+
+    let alice = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        a_dir.path(),
+    );
+    let bob = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        b_dir.path(),
+    );
+    alice.init_identity(None).await.unwrap();
+    bob.init_identity(None).await.unwrap();
+
+    let info = alice
+        .init_repo(repo_a.path(), "backup-sync", RepoPolicy::default())
+        .await
+        .unwrap();
+    let bob_inv = bob.export_member_invite_bundle().unwrap();
+    alice
+        .invite_member(repo_a.path(), &bob_inv, Role::Member)
+        .await
+        .unwrap();
+
+    let c1 = commit_files(
+        repo_a.path(),
+        "refs/heads/main",
+        &[("v.txt", b"v1")],
+        "commit 1",
+        None,
+    );
+    alice.push(repo_a.path(), None).await.unwrap();
+
+    // Bob clones commit 1.
+    bob.clone_repo(info.repo_id, repo_b.path()).await.unwrap();
+    assert_eq!(bob.repo_info(repo_b.path()).unwrap().manifest_seq, 1);
+
+    // Alice pushes commit 2 while Bob remains at commit 1.
+    commit_files(
+        repo_a.path(),
+        "refs/heads/main",
+        &[("v.txt", b"v2")],
+        "commit 2",
+        Some(c1),
+    );
+    alice.push(repo_a.path(), None).await.unwrap();
+
+    // Flip 1 byte in a server blob's ciphertext (keeping blob_id and epoch identical).
+    let (saved_key, saved_chunk) = {
+        let mut st = server.write().unwrap();
+        let (&key, chunk) = st.blobs.iter().next().unwrap();
+        let orig = chunk.clone();
+        st.blobs.get_mut(&key).unwrap().envelope.ciphertext[0] ^= 0x55;
+        (key, orig)
+    };
+    let bad_file = backup_dir.path().join("bad-aead.ngbak");
+    let err = bob
+        .export_cold_backup(repo_b.path(), &bad_file)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CoreError::Vcs(ng_vcs::VcsError::Crypto(CryptoError::AuthenticationFailed))
+        ),
+        "expected AuthenticationFailed, got {err:?}"
+    );
+    assert!(!bad_file.exists());
+
+    // Restore server blob; Bob exports cold backup while still behind commit 2.
+    server.write().unwrap().blobs.insert(saved_key, saved_chunk);
+    let ok_file = backup_dir.path().join("ok.ngbak");
+    bob.export_cold_backup(repo_b.path(), &ok_file)
+        .await
+        .unwrap();
+    assert!(ok_file.exists());
+
+    // Bob's local pin MUST remain at manifest_seq 1 (export is strictly non-mutating).
+    assert_eq!(bob.repo_info(repo_b.path()).unwrap().manifest_seq, 1);
+
+    // Subsequent fetch + pull must still import commit 2 cleanly.
+    bob.pull(repo_b.path()).await.unwrap();
+    assert_eq!(bob.repo_info(repo_b.path()).unwrap().manifest_seq, 2);
+    assert_eq!(
+        std::fs::read_to_string(repo_b.path().join("v.txt")).unwrap(),
+        "v2"
+    );
+}
+
+#[tokio::test]
+async fn readonly_member_cannot_forge_manifest_or_social_event() {
+    let server = Arc::new(RwLock::new(MockServerState::default()));
+    let a_dir = TempDir::new().unwrap();
+    let c_dir = TempDir::new().unwrap();
+    let repo_a = TempDir::new().unwrap();
+
+    let carol_vault = Arc::new(MemoryVault::default());
+    let alice = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        a_dir.path(),
+    );
+    let carol = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::clone(&carol_vault) as Arc<dyn SecretVault>,
+        Arc::new(AllowAllGate),
+        c_dir.path(),
+    );
+    alice.init_identity(None).await.unwrap();
+    let (carol_id, _carol_root) = carol.init_identity(None).await.unwrap();
+
+    let info = alice
+        .init_repo(repo_a.path(), "ro-repo", RepoPolicy::default())
+        .await
+        .unwrap();
+    let carol_inv = carol.export_member_invite_bundle().unwrap();
+    alice
+        .invite_member(repo_a.path(), &carol_inv, Role::ReadOnly)
+        .await
+        .unwrap();
+
+    let carol_dev = carol_vault.load_device_identity().unwrap().unwrap();
+    let e1 = server.read().unwrap().epochs[&info.repo_id][1].clone();
+    let (vcs1, soc1, _, _) = unwrap_epoch_keys_for_member(&e1, &carol_dev.kem).unwrap();
+
+    // Inject ReadOnly-signed manifest directly on server.
+    let forged_m = create_signed_manifest(
+        info.repo_id,
+        &vcs1,
+        1,
+        None,
+        &ManifestPayload {
+            repo_name: "evil".into(),
+            refs: Default::default(),
+            pack_manifest: Vec::new(),
+        },
+        &carol_dev.signing,
+        carol_id.pubkey_hash,
+    )
+    .unwrap();
+    server
+        .write()
+        .unwrap()
+        .manifests
+        .entry(info.repo_id)
+        .or_default()
+        .push(forged_m);
+    let err = alice.fetch(repo_a.path()).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Crypto(CryptoError::InvalidTransition(_))),
+        "expected InvalidTransition for ReadOnly manifest, got {err:?}"
+    );
+    server.write().unwrap().manifests.remove(&info.repo_id);
+
+    // Inject ReadOnly-signed social event directly on server.
+    let forged_s = create_signed_event(
+        info.repo_id,
+        &soc1,
+        1,
+        None,
+        &SocialEventPayload {
+            author_display_hint: "carol".into(),
+            created_at_unix: 1_766_580_000,
+            kind: SocialEventKind::ChatNote {
+                message: "forged".into(),
+                mentions: Vec::new(),
+            },
+        },
+        &carol_dev.signing,
+        carol_id.pubkey_hash,
+    )
+    .unwrap();
+    server
+        .write()
+        .unwrap()
+        .social
+        .entry(info.repo_id)
+        .or_default()
+        .push(forged_s);
+    let err = alice.fetch(repo_a.path()).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Crypto(CryptoError::InvalidTransition(_))),
+        "expected InvalidTransition for ReadOnly social event, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn social_event_epoch_rollback_is_rejected() {
+    let server = Arc::new(RwLock::new(MockServerState::default()));
+    let a_dir = TempDir::new().unwrap();
+    let b_dir = TempDir::new().unwrap();
+    let repo_a = TempDir::new().unwrap();
+    let repo_b = TempDir::new().unwrap();
+
+    let alice_vault = Arc::new(MemoryVault::default());
+    let alice = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::clone(&alice_vault) as Arc<dyn SecretVault>,
+        Arc::new(AllowAllGate),
+        a_dir.path(),
+    );
+    let bob = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        b_dir.path(),
+    );
+    let (alice_id, alice_root) = alice.init_identity(None).await.unwrap();
+    bob.init_identity(None).await.unwrap();
+
+    let info = alice
+        .init_repo(repo_a.path(), "mono-repo", RepoPolicy::default())
+        .await
+        .unwrap();
+    alice
+        .send_ping(repo_a.path(), "epoch 0 ping", None)
+        .await
+        .unwrap();
+    let bob_inv = bob.export_member_invite_bundle().unwrap();
+    alice
+        .invite_member(repo_a.path(), &bob_inv, Role::Member)
+        .await
+        .unwrap();
+    alice
+        .send_ping(repo_a.path(), "epoch 1 ping", None)
+        .await
+        .unwrap();
+
+    // Clone clean state for Bob at seq 2 (epoch 1).
+    bob.clone_repo(info.repo_id, repo_b.path()).await.unwrap();
+
+    // Inject seq 3 claiming older epoch 0 (chained properly from seq 2's event hash).
+    let alice_dev = alice_vault.load_device_identity().unwrap().unwrap();
+    let e0 = server.read().unwrap().epochs[&info.repo_id][0].clone();
+    let (_, soc0, _, _) = unwrap_epoch_keys_for_member(&e0, &alice_dev.kem).unwrap();
+    let prev_hash = server.read().unwrap().social[&info.repo_id]
+        .last()
+        .unwrap()
+        .event_hash();
+    let downgraded = create_signed_event(
+        info.repo_id,
+        &soc0,
+        3,
+        Some(prev_hash),
+        &SocialEventPayload {
+            author_display_hint: "alice".into(),
+            created_at_unix: 1_766_580_100,
+            kind: SocialEventKind::ChatNote {
+                message: "downgraded epoch".into(),
+                mentions: Vec::new(),
+            },
+        },
+        &alice_dev.signing,
+        alice_id.pubkey_hash,
+    )
+    .unwrap();
+    server
+        .write()
+        .unwrap()
+        .social
+        .get_mut(&info.repo_id)
+        .unwrap()
+        .push(downgraded.clone());
+
+    let err = bob.fetch(repo_b.path()).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Sync(SyncError::RollbackDetected { .. })),
+        "expected RollbackDetected, got {err:?}"
+    );
+
+    // Also verify read_feed rejects tampered local cache with epoch rollback.
+    let mut bad_state = load_repo_state(repo_b.path()).unwrap();
+    bad_state.social_events.push(downgraded.clone());
+    ng_core::save_repo_state(repo_b.path(), &bad_state).unwrap();
+    let err = bob.read_feed(repo_b.path()).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Sync(SyncError::RollbackDetected { .. })),
+        "expected RollbackDetected in read_feed, got {err:?}"
+    );
+
+    // And verify restore_cold_backup rejects a signed .ngbak carrying a social epoch rollback.
+    let backup_dir = TempDir::new().unwrap();
+    let kit = RecoveryKit::seal_with_params(&alice_root, "pw", &fast_argon2()).unwrap();
+    let epochs = server.read().unwrap().epochs[&info.repo_id].clone();
+    let social_events = server.read().unwrap().social[&info.repo_id].clone();
+    let signable = ng_core::ColdBackupArchive {
+        repo_id: info.repo_id,
+        epochs: epochs.clone(),
+        latest_manifest: None,
+        social_events: social_events.clone(),
+        chunks: Vec::new(),
+        exporter_pubkey_hash: alice_id.pubkey_hash,
+        archive_signature: alice_dev.signing.sign(ng_core::COLD_BACKUP_SIG_DOMAIN, b""),
+    };
+    #[derive(serde::Serialize)]
+    struct Signable<'a> {
+        repo_id: Uuid,
+        epochs: &'a [EpochBundle],
+        latest_manifest: &'a Option<SignedManifest>,
+        social_events: &'a [SignedSocialEvent],
+        chunks: &'a [EncryptedBlobChunk],
+        exporter_pubkey_hash: [u8; 32],
+    }
+    let signable_bytes = postcard::to_stdvec(&Signable {
+        repo_id: info.repo_id,
+        epochs: &epochs,
+        latest_manifest: &None,
+        social_events: &social_events,
+        chunks: &[],
+        exporter_pubkey_hash: alice_id.pubkey_hash,
+    })
+    .unwrap();
+    let mut archive = signable;
+    archive.archive_signature = alice_dev
+        .signing
+        .sign(ng_core::COLD_BACKUP_SIG_DOMAIN, &signable_bytes);
+    let mut raw = ng_core::COLD_BACKUP_MAGIC.to_vec();
+    raw.extend_from_slice(&postcard::to_stdvec(&archive).unwrap());
+    let bad_bak = backup_dir.path().join("rollback.ngbak");
+    std::fs::write(&bad_bak, &raw).unwrap();
+    let dest = backup_dir.path().join("should-not-exist");
+    let err = restore_cold_backup(&bad_bak, &kit, "pw", &dest).unwrap_err();
+    assert!(
+        matches!(err, CoreError::BackupIntegrityFailed(_)),
+        "expected BackupIntegrityFailed, got {err:?}"
+    );
+    assert!(!dest.exists());
+}
+
+#[tokio::test]
+async fn push_persists_manifest_even_when_ping_fails() {
+    let server = Arc::new(RwLock::new(MockServerState::default()));
+    let a_dir = TempDir::new().unwrap();
+    let repo_a = TempDir::new().unwrap();
+
+    let transport = MockTransport::new(Arc::clone(&server));
+    let client = NetgroundClient::new(
+        transport.clone(),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        a_dir.path(),
+    );
+    client.init_identity(None).await.unwrap();
+    client
+        .init_repo(repo_a.path(), "persist-test", RepoPolicy::default())
+        .await
+        .unwrap();
+    commit_files(
+        repo_a.path(),
+        "refs/heads/main",
+        &[("a.txt", b"hello")],
+        "c1",
+        None,
+    );
+
+    transport
+        .fail_next_social_push
+        .store(true, Ordering::SeqCst);
+    let err = client
+        .push(repo_a.path(), Some("ping will fail".into()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Sync(SyncError::Network(_))));
+
+    let info = client.repo_info(repo_a.path()).unwrap();
+    assert_eq!(info.manifest_seq, 1, "manifest must already be persisted");
+    assert_eq!(info.social_seq, 0);
+}
+
+#[tokio::test]
+async fn clone_populates_known_oids_local_branch_and_head_and_guards_empty_refs() {
+    let server = Arc::new(RwLock::new(MockServerState::default()));
+    let a_dir = TempDir::new().unwrap();
+    let b_dir = TempDir::new().unwrap();
+    let c_dir = TempDir::new().unwrap();
+    let repo_a = TempDir::new().unwrap();
+    let repo_b = TempDir::new().unwrap();
+    let repo_c = TempDir::new().unwrap();
+
+    let alice = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        a_dir.path(),
+    );
+    let bob = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        b_dir.path(),
+    );
+    let carol = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        c_dir.path(),
+    );
+    alice.init_identity(None).await.unwrap();
+    bob.init_identity(None).await.unwrap();
+    carol.init_identity(None).await.unwrap();
+
+    let info = alice
+        .init_repo(repo_a.path(), "clone-push", RepoPolicy::default())
+        .await
+        .unwrap();
+    let bob_inv = bob.export_member_invite_bundle().unwrap();
+    let carol_inv = carol.export_member_invite_bundle().unwrap();
+    alice
+        .invite_member(repo_a.path(), &bob_inv, Role::Member)
+        .await
+        .unwrap();
+    alice
+        .invite_member(repo_a.path(), &carol_inv, Role::Member)
+        .await
+        .unwrap();
+
+    let c1 = commit_files(
+        repo_a.path(),
+        "refs/heads/main",
+        &[("file1.txt", b"first")],
+        "c1",
+        None,
+    );
+    alice.push(repo_a.path(), None).await.unwrap();
+
+    // Bob clones and verifies HEAD, refs/heads/main, and populated known_oids.
+    bob.clone_repo(info.repo_id, repo_b.path()).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo_b.path().join(".git/HEAD"))
+            .unwrap()
+            .trim(),
+        "ref: refs/heads/main"
+    );
+    let bob_state = load_repo_state(repo_b.path()).unwrap();
+    assert!(bob_state.known_oids.contains(&c1.to_hex().to_string()));
+
+    // Bob commits on top of cloned main and pushes only delta objects.
+    let c2 = commit_files(
+        repo_b.path(),
+        "refs/heads/main",
+        &[("file2.txt", b"second")],
+        "c2",
+        Some(c1),
+    );
+    let bob_push = bob.push(repo_b.path(), None).await.unwrap();
+    assert_eq!(bob_push.manifest_seq, 2);
+    let bob_state_after = load_repo_state(repo_b.path()).unwrap();
+    assert!(bob_state_after
+        .known_oids
+        .contains(&c2.to_hex().to_string()));
+
+    // Carol clones, deletes local refs/heads/main, and attempts push -> MUST refuse wiping refs.
+    carol.clone_repo(info.repo_id, repo_c.path()).await.unwrap();
+    std::fs::remove_file(repo_c.path().join(".git/refs/heads/main")).unwrap();
+    let err = carol.push(repo_c.path(), None).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::InvalidArgument(_)),
+        "expected empty-refs guard error, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn fresh_baseline_emits_new_epoch_manifest_on_rollover_and_persists_epoch() {
+    let server = Arc::new(RwLock::new(MockServerState::default()));
+    let a_dir = TempDir::new().unwrap();
+    let b_dir = TempDir::new().unwrap();
+    let repo_a = TempDir::new().unwrap();
+    let repo_b = TempDir::new().unwrap();
+
+    let alice = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        a_dir.path(),
+    );
+    let bob = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        b_dir.path(),
+    );
+    alice.init_identity(None).await.unwrap();
+    bob.init_identity(None).await.unwrap();
+
+    // Case 1: Empty repo with manifest at epoch 0 -> rotate to FreshBaseline emits epoch-1 manifest.
+    let info = alice
+        .init_repo(repo_a.path(), "empty-baseline", RepoPolicy::default())
+        .await
+        .unwrap();
+    alice.push(repo_a.path(), None).await.unwrap();
+    assert_eq!(
+        load_repo_state(repo_a.path())
+            .unwrap()
+            .latest_manifest
+            .unwrap()
+            .epoch,
+        0
+    );
+
+    let fresh_policy = RepoPolicy {
+        code_history: CodeHistoryPolicy::FreshBaseline,
+        social_history: SocialHistoryPolicy::FromJoin,
+        strict_human_presence: false,
+    };
+    let e1 = alice
+        .update_repo_policy(repo_a.path(), fresh_policy)
+        .await
+        .unwrap();
+    assert_eq!(e1, 1);
+    let state_after = load_repo_state(repo_a.path()).unwrap();
+    assert_eq!(state_after.current_epoch().unwrap().epoch, 1);
+    assert_eq!(state_after.latest_manifest.unwrap().epoch, 1);
+
+    // Case 2: Simulate stale epoch-0 manifest under FreshBaseline epoch 1, then push -> re-exports under epoch 1.
+    let repo2_dir = TempDir::new().unwrap();
+    let info2 = alice
+        .init_repo(repo2_dir.path(), "rollover-push", RepoPolicy::default())
+        .await
+        .unwrap();
+    commit_files(
+        repo2_dir.path(),
+        "refs/heads/main",
+        &[("x.rs", b"pub fn x() {}\n")],
+        "c1",
+        None,
+    );
+    alice.push(repo2_dir.path(), None).await.unwrap();
+    let bob_inv = bob.export_member_invite_bundle().unwrap();
+    // Save epoch-0 manifest before rotating to FreshBaseline so we can simulate interrupted baseline push.
+    let m0 = server.read().unwrap().manifests[&info2.repo_id][0].clone();
+    let mut pre_rollover = load_repo_state(repo2_dir.path()).unwrap();
+    alice
+        .update_repo_policy(repo2_dir.path(), fresh_policy)
+        .await
+        .unwrap();
+    alice
+        .invite_member(repo2_dir.path(), &bob_inv, Role::Member)
+        .await
+        .unwrap();
+    // Restore local manifest pointer to stale epoch-0 manifest matching pre-rollover state.
+    pre_rollover.epochs = load_repo_state(repo2_dir.path()).unwrap().epochs;
+    pre_rollover.latest_manifest = Some(m0.clone());
+    pre_rollover.pin.manifest_epoch = m0.epoch;
+    pre_rollover.pin.manifest_seq = m0.seq;
+    pre_rollover.pin.manifest_hash = m0.state_hash();
+    ng_core::save_repo_state(repo2_dir.path(), &pre_rollover).unwrap();
+    {
+        let mut st = server.write().unwrap();
+        st.manifests.insert(info2.repo_id, vec![m0]);
+    }
+    let receipt = alice.push(repo2_dir.path(), None).await.unwrap();
+    assert_eq!(receipt.epoch, 2);
+    bob.clone_repo(info2.repo_id, repo_b.path()).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo_b.path().join("x.rs")).unwrap(),
+        "pub fn x() {}\n"
+    );
+    let _ = info;
+}
+
+#[derive(Default)]
+struct MinimalFourMethodVault {
+    dev: RwLock<Option<DeviceIdentity>>,
+    root_pub: RwLock<Option<UserPublicBundle>>,
+}
+
+impl SecretVault for MinimalFourMethodVault {
+    fn store_device_identity(&self, identity: &DeviceIdentity) -> Result<(), CoreError> {
+        *self.dev.write().unwrap() = Some(identity.clone());
+        Ok(())
+    }
+
+    fn load_device_identity(&self) -> Result<Option<DeviceIdentity>, CoreError> {
+        Ok(self.dev.read().unwrap().clone())
+    }
+
+    fn store_root_public(&self, bundle: &UserPublicBundle) -> Result<(), CoreError> {
+        *self.root_pub.write().unwrap() = Some(bundle.clone());
+        Ok(())
+    }
+
+    fn load_root_public(&self) -> Result<Option<UserPublicBundle>, CoreError> {
+        Ok(self.root_pub.read().unwrap().clone())
+    }
+}
+
+#[tokio::test]
+async fn minimal_four_method_vault_works_with_init_identity_and_with_root_helpers() {
+    let server = Arc::new(RwLock::new(MockServerState::default()));
+    let state_dir = TempDir::new().unwrap();
+    let repo_dir = TempDir::new().unwrap();
+
+    let client = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MinimalFourMethodVault::default()),
+        Arc::new(AllowAllGate),
+        state_dir.path(),
+    );
+    let (_id, root) = client.init_identity(None).await.unwrap();
+    let kit = client
+        .export_recovery_kit_with_root(&root, "strong-pass")
+        .unwrap();
+    assert!(!kit.is_empty());
+    let info = client
+        .init_repo_with_root(
+            repo_dir.path(),
+            "min-vault-repo",
+            RepoPolicy::default(),
+            &root,
+        )
+        .await
+        .unwrap();
+    assert_eq!(info.epoch, 0);
 }

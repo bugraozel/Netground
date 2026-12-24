@@ -63,6 +63,8 @@ pub enum CoreError {
     Sync(#[from] SyncError),
     #[error("vault error: {0}")]
     Vault(String),
+    #[error("vault operation unsupported: {0}")]
+    VaultUnsupported(String),
     #[error("store error: {0}")]
     Store(String),
     #[error("identity not initialized")]
@@ -218,7 +220,10 @@ impl<T: SyncTransport> NetgroundClient<T> {
 
         self.vault.store_device_identity(&device)?;
         self.vault.store_root_public(&user_public)?;
-        self.vault.store_root_identity(&root)?;
+        match self.vault.store_root_identity(&root) {
+            Ok(()) | Err(CoreError::VaultUnsupported(_)) => {}
+            Err(err) => return Err(err),
+        }
         self.store.save_identity_public(&MemberInviteBundle {
             user_public: user_public.clone(),
             device_public: device_public.clone(),
@@ -533,7 +538,10 @@ impl<T: SyncTransport> NetgroundClient<T> {
         }
 
         let mut state = LocalRepoState::new(repo_id, repo_id.to_string(), epochs);
-        let summary = self.pull_into_state(dest_path, &mut state).await?;
+        let (summary, remote_refs) = self.pull_into_state(dest_path, &mut state).await?;
+        if let Some(refs_map) = &remote_refs {
+            backup::setup_local_branch_refs_and_head(dest_path, refs_map)?;
+        }
         save_repo_state(dest_path, &state)?;
         self.store.register_repo(RepoRegistryEntry {
             repo_id,
@@ -584,6 +592,13 @@ impl<T: SyncTransport> NetgroundClient<T> {
             .get(&current_epoch)
             .ok_or(VcsError::MissingEpochKey(current_epoch))?;
 
+        let fresh_baseline_rollover = synced_policy.code_history
+            == CodeHistoryPolicy::FreshBaseline
+            && state
+                .latest_manifest
+                .as_ref()
+                .is_some_and(|m| m.epoch < current_epoch);
+
         let (prev_refs, mut cumulative_packs) = match &state.latest_manifest {
             Some(prev_m) => {
                 let prev_epoch_bundle = find_epoch(&state.epochs, prev_m.epoch)?;
@@ -592,7 +607,14 @@ impl<T: SyncTransport> NetgroundClient<T> {
                     &vcs_keys,
                     prev_epoch_bundle,
                 ) {
-                    Ok(payload) => (Some(payload.refs), payload.pack_manifest),
+                    Ok(payload) => {
+                        let packs = if fresh_baseline_rollover {
+                            Vec::new()
+                        } else {
+                            payload.pack_manifest
+                        };
+                        (Some(payload.refs), packs)
+                    }
                     Err(CoreError::Vcs(VcsError::MissingEpochKey(_))) => (None, Vec::new()),
                     Err(err) => return Err(err),
                 }
@@ -600,10 +622,21 @@ impl<T: SyncTransport> NetgroundClient<T> {
             None => (None, Vec::new()),
         };
 
-        let (bundle, refs_map, exported_oids) = export_git_objects_bundle(path, &state.known_oids)?;
+        let export_known = if fresh_baseline_rollover {
+            HashSet::new()
+        } else {
+            state.known_oids.clone()
+        };
+        let (bundle, refs_map, exported_oids) = export_git_objects_bundle(path, &export_known)?;
+        if refs_map.is_empty() && prev_refs.as_ref().is_some_and(|r| !r.is_empty()) {
+            return Err(CoreError::InvalidArgument(
+                "refusing to overwrite non-empty remote refs with empty local refs".into(),
+            ));
+        }
 
         let mut uploaded_chunks = 0usize;
-        let need_manifest_push = !bundle.is_empty()
+        let need_manifest_push = fresh_baseline_rollover
+            || !bundle.is_empty()
             || prev_refs.as_ref() != Some(&refs_map)
             || state.latest_manifest.is_none();
 
@@ -651,7 +684,13 @@ impl<T: SyncTransport> NetgroundClient<T> {
             state.pin.verify_and_advance_manifest(&manifest)?;
             let fp = manifest.state_root_fingerprint();
             state.latest_manifest = Some(manifest);
-            state.known_oids.extend(exported_oids);
+            if fresh_baseline_rollover {
+                state.known_oids = exported_oids;
+            } else {
+                state.known_oids.extend(exported_oids);
+            }
+            // Persist committed manifest before attempting optional ping sync/push.
+            save_repo_state(path, &state)?;
             (next_seq, fp)
         } else {
             let m = state
@@ -713,7 +752,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
     /// Fetch remote updates and check out the default remote branch into the local working tree.
     pub async fn pull(&self, path: &Path) -> Result<PullSummary, CoreError> {
         let mut state = load_repo_state(path)?;
-        let summary = self.pull_into_state(path, &mut state).await?;
+        let (summary, _refs) = self.pull_into_state(path, &mut state).await?;
         save_repo_state(path, &state)?;
         Ok(summary)
     }
@@ -794,7 +833,17 @@ impl<T: SyncTransport> NetgroundClient<T> {
 
         let mut items = Vec::new();
         let mut expected_prev_hash: Option<[u8; 32]> = None;
+        let mut last_social_epoch: Option<u64> = None;
+        let mut last_social_seq: u64 = 0;
         for event in &state.social_events {
+            if let Some(prev_epoch) = last_social_epoch {
+                if event.epoch < prev_epoch {
+                    return Err(CoreError::Sync(SyncError::RollbackDetected {
+                        pinned_seq: last_social_seq,
+                        received_seq: event.seq,
+                    }));
+                }
+            }
             let author_epoch = find_epoch(&state.epochs, event.epoch)?;
             let decrypted = backup::verify_and_decrypt_event_for_epoch(
                 event,
@@ -803,6 +852,8 @@ impl<T: SyncTransport> NetgroundClient<T> {
                 expected_prev_hash,
             )?;
             expected_prev_hash = Some(event.event_hash());
+            last_social_epoch = Some(event.epoch);
+            last_social_seq = event.seq;
             if let Some(payload) = decrypted {
                 items.push(DecryptedFeedItem {
                     seq: event.seq,
@@ -861,50 +912,66 @@ impl<T: SyncTransport> NetgroundClient<T> {
     }
 
     /// Export a self-contained, PQC-signed `.ngbak` cold backup archive to `out_file`.
+    ///
+    /// Strictly non-mutating on local `.git` and `LocalStatePin`: verifies epoch chain, social
+    /// event chain + epoch monotonicity, manifest signature + AAD, chunk epoch bindings, and AEAD
+    /// integrity of every downloaded pack before writing `out_file`.
     pub async fn export_cold_backup(
         &self,
         path: &Path,
         out_file: &Path,
     ) -> Result<BackupSummary, CoreError> {
-        let mut state = load_repo_state(path)?;
+        let mut snapshot_state = load_repo_state(path)?;
         let (root_public, device) = self.load_identity_keys()?;
-        self.sync_epochs(&mut state).await?;
+        self.sync_epochs(&mut snapshot_state).await?;
         let (vcs_keys, social_keys) =
-            backup::unwrap_all_epoch_keys_for_kem(&state.epochs, &device.kem)?;
+            backup::unwrap_all_epoch_keys_for_kem(&snapshot_state.epochs, &device.kem)?;
 
-        self.sync_social_events(&mut state, &social_keys).await?;
+        self.sync_social_events(&mut snapshot_state, &social_keys)
+            .await?;
 
-        let latest_manifest = self.transport.fetch_latest_manifest(state.repo_id).await?;
+        let latest_manifest = self
+            .transport
+            .fetch_latest_manifest(snapshot_state.repo_id)
+            .await?;
         let mut chunks = Vec::new();
         if let Some(manifest) = &latest_manifest {
-            if manifest.repo_id != state.repo_id {
+            if manifest.repo_id != snapshot_state.repo_id {
                 return Err(CoreError::Sync(SyncError::Protocol(
                     "manifest repo_id mismatch during backup export".into(),
                 )));
             }
-            let author_epoch = find_epoch(&state.epochs, manifest.epoch)?;
+            let author_epoch = find_epoch(&snapshot_state.epochs, manifest.epoch)?;
             let payload =
                 backup::verify_and_decrypt_manifest_for_epoch(manifest, &vcs_keys, author_epoch)?;
-            state.pin.verify_and_advance_manifest(manifest)?;
+            let mut candidate_pin = snapshot_state.pin.clone();
+            candidate_pin.verify_and_advance_manifest(manifest)?;
 
             let unique_ids = collect_unique_chunk_ids(&payload.pack_manifest);
             if !unique_ids.is_empty() {
                 chunks =
-                    download_blobs_batched(&self.transport, state.repo_id, &unique_ids).await?;
+                    download_blobs_batched(&self.transport, snapshot_state.repo_id, &unique_ids)
+                        .await?;
                 let chunk_map: HashMap<[u8; 32], EncryptedBlobChunk> =
                     chunks.iter().map(|c| (c.blob_id, c.clone())).collect();
                 backup::verify_pack_chunk_epochs(&payload.pack_manifest, &chunk_map)?;
+                // Verify AEAD and keyed blob_id integrity of every pack before signing .ngbak.
+                for pack in &payload.pack_manifest {
+                    let _ = decrypt_and_join_pack(
+                        snapshot_state.repo_id,
+                        &vcs_keys,
+                        &pack.chunk_ids,
+                        &chunk_map,
+                    )?;
+                }
             }
-            state.latest_manifest = Some(manifest.clone());
         }
 
-        save_repo_state(path, &state)?;
-
         backup::build_and_write_cold_backup(
-            state.repo_id,
-            state.epochs,
+            snapshot_state.repo_id,
+            snapshot_state.epochs,
             latest_manifest,
-            state.social_events,
+            snapshot_state.social_events,
             chunks,
             &device.signing,
             root_public.pubkey_hash(),
@@ -1050,13 +1117,15 @@ impl<T: SyncTransport> NetgroundClient<T> {
             == CodeHistoryPolicy::FreshBaseline
             && next_epoch.encrypted_vcs_history_bag.is_none();
         state.epochs.push(next_epoch);
+        // Persist the rotated epoch immediately so a later fresh-baseline failure never desyncs state.
+        save_repo_state(path, state)?;
 
         if needs_fresh_baseline {
             self.push_fresh_baseline_pack(path, state, &next_vcs_key, device, root_public)
                 .await?;
+            save_repo_state(path, state)?;
         }
 
-        save_repo_state(path, state)?;
         Ok(epoch_num)
     }
 
@@ -1069,13 +1138,26 @@ impl<T: SyncTransport> NetgroundClient<T> {
         root_public: &UserPublicBundle,
     ) -> Result<(), CoreError> {
         let (bundle, refs_map, exported_oids) = export_git_objects_bundle(path, &HashSet::new())?;
-        if bundle.is_empty() {
+        let prior_manifest_older_epoch = state
+            .latest_manifest
+            .as_ref()
+            .is_some_and(|m| m.epoch < next_vcs_key.epoch);
+        if bundle.is_empty() && !prior_manifest_older_epoch {
             return Ok(());
         }
 
-        let (chunk_ids, chunks) = split_and_encrypt_pack(state.repo_id, next_vcs_key, &bundle)?;
-        upload_blobs_batched(&self.transport, state.repo_id, &chunks).await?;
-        let pack_id = *blake3::hash(&bundle).as_bytes();
+        let pack_manifest = if !bundle.is_empty() {
+            let (chunk_ids, chunks) = split_and_encrypt_pack(state.repo_id, next_vcs_key, &bundle)?;
+            upload_blobs_batched(&self.transport, state.repo_id, &chunks).await?;
+            let pack_id = *blake3::hash(&bundle).as_bytes();
+            vec![PackRecord {
+                pack_id,
+                epoch: next_vcs_key.epoch,
+                chunk_ids,
+            }]
+        } else {
+            Vec::new()
+        };
 
         let expected_seq = state.pin.manifest_seq;
         let next_seq = expected_seq
@@ -1096,11 +1178,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
             &ManifestPayload {
                 repo_name: state.repo_name.clone(),
                 refs: refs_map,
-                pack_manifest: vec![PackRecord {
-                    pack_id,
-                    epoch: next_vcs_key.epoch,
-                    chunk_ids,
-                }],
+                pack_manifest,
             },
             &device.signing,
             root_public.pubkey_hash(),
@@ -1124,11 +1202,20 @@ impl<T: SyncTransport> NetgroundClient<T> {
             .fetch_social_events(state.repo_id, state.pin.social_seq)
             .await?;
         let mut added = 0usize;
+        let mut last_social_epoch = state.social_events.last().map(|e| e.epoch);
         for event in incoming {
             if event.repo_id != state.repo_id {
                 return Err(CoreError::Sync(SyncError::Protocol(
                     "social event repo_id mismatch".into(),
                 )));
+            }
+            if let Some(prev_epoch) = last_social_epoch {
+                if event.epoch < prev_epoch {
+                    return Err(CoreError::Sync(SyncError::RollbackDetected {
+                        pinned_seq: state.pin.social_seq,
+                        received_seq: event.seq,
+                    }));
+                }
             }
             let author_epoch = find_epoch(&state.epochs, event.epoch)?;
             // ALWAYS verify chain linkage, AAD, and Hybrid PQC signature before advancing LocalStatePin.
@@ -1139,6 +1226,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
                 state.pin.social_hash,
             )?;
             state.pin.verify_and_advance_social(&event)?;
+            last_social_epoch = Some(event.epoch);
             state.social_events.push(event);
             added += 1;
         }
@@ -1240,6 +1328,9 @@ impl<T: SyncTransport> NetgroundClient<T> {
                             &BTreeMap::new()
                         };
                         import_git_objects_bundle(path, pack_bytes, refs)?;
+                        state
+                            .known_oids
+                            .extend(backup::extract_bundle_oids(pack_bytes));
                     }
                 }
             }
@@ -1265,7 +1356,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
         &self,
         path: &Path,
         state: &mut LocalRepoState,
-    ) -> Result<PullSummary, CoreError> {
+    ) -> Result<(PullSummary, Option<BTreeMap<String, String>>), CoreError> {
         let (fetch, refs) = self.fetch_into_state(path, state).await?;
         let (checked_out_ref, checked_out_commit) = if let Some(ref refs_map) = refs {
             if let Some(target_ref) = backup::select_default_checkout_ref(refs_map) {
@@ -1277,11 +1368,14 @@ impl<T: SyncTransport> NetgroundClient<T> {
         } else {
             (None, None)
         };
-        Ok(PullSummary {
-            fetch,
-            checked_out_ref,
-            checked_out_commit,
-        })
+        Ok((
+            PullSummary {
+                fetch,
+                checked_out_ref,
+                checked_out_commit,
+            },
+            refs,
+        ))
     }
 }
 
