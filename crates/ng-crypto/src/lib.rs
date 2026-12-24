@@ -2,9 +2,8 @@
 
 use thiserror::Error;
 
-// Retained until Tasks 2-3 consume these dependencies in library modules.
+// Retained until downstream tasks consume these dependencies in library modules.
 use chrono as _;
-use postcard as _;
 use serde_json as _;
 
 pub mod envelope;
@@ -12,6 +11,7 @@ pub mod epoch;
 pub mod hybrid_kem;
 pub mod hybrid_sig;
 pub mod identity;
+pub mod membership;
 
 pub use envelope::{
     open_envelope, seal_envelope, unwrap_secret, wrap_secret_for_recipient, AadContext,
@@ -23,6 +23,10 @@ pub use hybrid_sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
 pub use identity::{
     format_safety_number, Argon2Params, DeviceIdentity, DevicePublicBundle, RecoveryKit,
     UserPublicBundle, UserRootIdentity,
+};
+pub use membership::{
+    create_initial_epoch, rotate_epoch, unwrap_epoch_keys_for_member, verify_epoch_bundle,
+    EpochBundle, MemberEntry, RepoPolicy, Role, EPOCH_TRANSITION_SIG_DOMAIN,
 };
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -44,4 +48,6 @@ pub enum CryptoError {
     RecoveryDecryptFailed,
     #[error("serialization error: {0}")]
     Serialization(String),
+    #[error("invalid epoch transition: {0}")]
+    InvalidTransition(String),
 }

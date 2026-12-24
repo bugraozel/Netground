@@ -1,7 +1,9 @@
 use ng_crypto::{
-    open_envelope, seal_envelope, unwrap_secret, wrap_secret_for_recipient, AadContext,
-    CodeHistoryPolicy, CryptoError, EncryptedEnvelope, HybridKemKeypair, HybridKemPublicKey,
-    ObjectType, SocialEpochKey, SocialHistoryPolicy, VcsEpochKey, WrappedKeySlot, PROTOCOL_VERSION,
+    create_initial_epoch, open_envelope, rotate_epoch, seal_envelope, unwrap_epoch_keys_for_member,
+    unwrap_secret, verify_epoch_bundle, wrap_secret_for_recipient, AadContext, CodeHistoryPolicy,
+    CryptoError, DeviceIdentity, EncryptedEnvelope, EpochBundle, HybridKemKeypair,
+    HybridKemPublicKey, MemberEntry, ObjectType, RepoPolicy, Role, SocialEpochKey,
+    SocialHistoryPolicy, UserRootIdentity, VcsEpochKey, WrappedKeySlot, PROTOCOL_VERSION,
 };
 use uuid::Uuid;
 use zeroize::Zeroize;
@@ -315,4 +317,465 @@ fn wrapped_key_slot_roundtrip_and_context_binding() {
         unwrap_secret(repo_a, 3, &alice, &bad_ct),
         Err(CryptoError::AuthenticationFailed)
     ));
+}
+
+#[test]
+fn revoked_member_cannot_unwrap_next_epoch_and_new_member_respects_social_history_policy() {
+    let admin = UserRootIdentity::generate();
+    let admin_dev = DeviceIdentity::generate();
+    let bob = UserRootIdentity::generate();
+    let bob_dev = DeviceIdentity::generate();
+    let carol = UserRootIdentity::generate();
+    let carol_dev = DeviceIdentity::generate();
+    let repo_id = Uuid::new_v4();
+
+    // Epoch 0: admin + bob
+    let policy = RepoPolicy {
+        social_history: SocialHistoryPolicy::FromJoin,
+        code_history: CodeHistoryPolicy::Full,
+        strict_human_presence: false,
+    };
+    let (e0, vcs0, soc0) =
+        create_initial_epoch(repo_id, &admin, &admin_dev, policy.clone()).unwrap();
+    assert!(verify_epoch_bundle(&e0, None).is_ok());
+
+    let members_e1 = vec![
+        MemberEntry::from_identities(&admin, &admin_dev, Role::Admin),
+        MemberEntry::from_identities(&bob, &bob_dev, Role::Member),
+    ];
+    let (e1, vcs1, soc1) = rotate_epoch(
+        &e0,
+        &[vcs0.clone()],
+        &[soc0.clone()],
+        members_e1,
+        policy.clone(),
+        &admin.signing,
+        admin.pubkey_hash(),
+        &[],
+    )
+    .unwrap();
+    assert!(verify_epoch_bundle(&e1, Some(&e0)).is_ok());
+
+    // Epoch 2: revoke bob, invite carol with FromJoin (carol gets full VCS history, NO prior social history)
+    let members_e2 = vec![
+        MemberEntry::from_identities(&admin, &admin_dev, Role::Admin),
+        MemberEntry::from_identities(&carol, &carol_dev, Role::Member),
+    ];
+    let (e2, vcs2, soc2) = rotate_epoch(
+        &e1,
+        &[vcs0.clone(), vcs1.clone()],
+        &[soc0.clone(), soc1.clone()],
+        members_e2,
+        policy,
+        &admin.signing,
+        admin.pubkey_hash(),
+        &[admin.pubkey_hash(), bob.pubkey_hash()], // bob is revoked; must NOT receive a slot
+    )
+    .unwrap();
+    assert!(verify_epoch_bundle(&e2, Some(&e1)).is_ok());
+
+    // Bob (revoked) cannot unwrap epoch 2 with either device or recovery KEM
+    assert!(unwrap_epoch_keys_for_member(&e2, &bob_dev.kem).is_err());
+    assert!(unwrap_epoch_keys_for_member(&e2, &bob.recovery_kem).is_err());
+    assert!(e2
+        .social_history_key_slots
+        .iter()
+        .all(
+            |s| s.recipient_key_hash != bob_dev.kem.public_key().key_hash()
+                && s.recipient_key_hash != bob.recovery_kem.public_key().key_hash()
+        ));
+
+    // Carol gets VCS epoch 2 + prior VCS epochs (0, 1), gets Social epoch 2, but 0 prior social epochs
+    let (c_vcs, c_soc, c_vcs_hist, c_soc_hist) =
+        unwrap_epoch_keys_for_member(&e2, &carol_dev.kem).unwrap();
+    assert_eq!(c_vcs.epoch, 2);
+    assert_eq!(c_vcs.secret_bytes(), vcs2.secret_bytes());
+    assert_eq!(c_soc.epoch, 2);
+    assert_eq!(c_soc.secret_bytes(), soc2.secret_bytes());
+    assert_eq!(c_vcs_hist.len(), 2);
+    assert_eq!(c_vcs_hist[0].secret_bytes(), vcs0.secret_bytes());
+    assert_eq!(c_vcs_hist[1].secret_bytes(), vcs1.secret_bytes());
+    assert!(c_soc_hist.is_empty());
+
+    // Admin's Recovery Kit KEM can also unwrap epoch 2 + full history
+    let (a_vcs, a_soc, a_vcs_hist, a_soc_hist) =
+        unwrap_epoch_keys_for_member(&e2, &admin.recovery_kem).unwrap();
+    assert_eq!(a_vcs.epoch, 2);
+    assert_eq!(a_soc.secret_bytes(), soc2.secret_bytes());
+    assert_eq!(a_vcs_hist.len(), 2);
+    assert_eq!(a_soc_hist.len(), 2);
+    assert_eq!(a_soc_hist[0].secret_bytes(), soc0.secret_bytes());
+    assert_eq!(a_soc_hist[1].secret_bytes(), soc1.secret_bytes());
+
+    // Postcard round-trip preserves EpochBundle verification and transition hash
+    let e2_bytes = postcard::to_stdvec(&e2).unwrap();
+    let e2_rt: EpochBundle = postcard::from_bytes(&e2_bytes).unwrap();
+    assert_eq!(e2_rt, e2);
+    assert_eq!(e2_rt.transition_hash(), e2.transition_hash());
+    assert!(verify_epoch_bundle(&e2_rt, Some(&e1)).is_ok());
+
+    // Member lookup helpers
+    assert_eq!(e2.member_role(&admin.pubkey_hash()), Some(Role::Admin));
+    assert_eq!(e2.member_role(&carol.pubkey_hash()), Some(Role::Member));
+    assert_eq!(e2.member_role(&bob.pubkey_hash()), None);
+    assert_eq!(
+        e2.find_verifying_key(&admin.pubkey_hash()),
+        Some(admin.signing.verifying_key())
+    );
+    assert_eq!(
+        e2.find_verifying_key(&carol.pubkey_hash()),
+        Some(carol.signing.verifying_key())
+    );
+    assert_eq!(e2.find_verifying_key(&bob.pubkey_hash()), None);
+}
+
+#[test]
+fn full_social_history_and_fresh_baseline_code_history_policies() {
+    let admin = UserRootIdentity::generate();
+    let admin_dev = DeviceIdentity::generate();
+    let carol = UserRootIdentity::generate();
+    let carol_dev = DeviceIdentity::generate();
+    let repo_id = Uuid::new_v4();
+
+    let init_policy = RepoPolicy {
+        social_history: SocialHistoryPolicy::Full,
+        code_history: CodeHistoryPolicy::FreshBaseline,
+        strict_human_presence: true,
+    };
+    let (e0, vcs0, soc0) = create_initial_epoch(repo_id, &admin, &admin_dev, init_policy).unwrap();
+    assert!(e0.encrypted_vcs_history_bag.is_none());
+    assert!(e0.encrypted_social_history_bag.is_none());
+    assert!(e0.social_history_key_slots.is_empty());
+
+    // Rotate with Full social history + FreshBaseline code history, signed by admin's device key!
+    let members_e1 = vec![
+        MemberEntry::from_identities(&admin, &admin_dev, Role::Admin),
+        MemberEntry::from_identities(&carol, &carol_dev, Role::ReadOnly),
+    ];
+    let (e1, _vcs1, _soc1) = rotate_epoch(
+        &e0,
+        &[vcs0],
+        &[soc0.clone()],
+        members_e1,
+        init_policy,
+        &admin_dev.signing,
+        admin.pubkey_hash(),
+        &[], // Full policy grants social history to ALL members even if grant list is empty
+    )
+    .unwrap();
+    assert!(verify_epoch_bundle(&e1, Some(&e0)).is_ok());
+    assert!(e1.encrypted_vcs_history_bag.is_none());
+    assert!(e1.encrypted_social_history_bag.is_some());
+    assert_eq!(e1.member_role(&carol.pubkey_hash()), Some(Role::ReadOnly));
+
+    let (c_vcs, c_soc, c_vcs_hist, c_soc_hist) =
+        unwrap_epoch_keys_for_member(&e1, &carol_dev.kem).unwrap();
+    assert_eq!(c_vcs.epoch, 1);
+    assert_eq!(c_soc.epoch, 1);
+    assert!(c_vcs_hist.is_empty());
+    assert_eq!(c_soc_hist.len(), 1);
+    assert_eq!(c_soc_hist[0].secret_bytes(), soc0.secret_bytes());
+}
+
+#[test]
+fn epoch_bundle_rejects_non_admin_tampering_and_invalid_transitions() {
+    let admin = UserRootIdentity::generate();
+    let admin_dev = DeviceIdentity::generate();
+    let member = UserRootIdentity::generate();
+    let member_dev = DeviceIdentity::generate();
+    let reader = UserRootIdentity::generate();
+    let reader_dev = DeviceIdentity::generate();
+    let outsider = UserRootIdentity::generate();
+    let outsider_dev = DeviceIdentity::generate();
+    let repo_id = Uuid::new_v4();
+    let policy = RepoPolicy {
+        social_history: SocialHistoryPolicy::FromJoin,
+        code_history: CodeHistoryPolicy::Full,
+        strict_human_presence: false,
+    };
+
+    let (e0, vcs0, soc0) = create_initial_epoch(repo_id, &admin, &admin_dev, policy).unwrap();
+
+    // epoch 0 verification rejects unexpected prev or prev_transition_hash
+    assert!(verify_epoch_bundle(&e0, Some(&e0)).is_err());
+    let mut e0_with_prev = e0.clone();
+    e0_with_prev.prev_transition_hash = Some([0xAAu8; 32]);
+    assert!(verify_epoch_bundle(&e0_with_prev, None).is_err());
+
+    let members_e1 = vec![
+        MemberEntry::from_identities(&admin, &admin_dev, Role::Admin),
+        MemberEntry::from_identities(&member, &member_dev, Role::Member),
+        MemberEntry::from_identities(&reader, &reader_dev, Role::ReadOnly),
+    ];
+    let (e1, vcs1, soc1) = rotate_epoch(
+        &e0,
+        &[vcs0.clone()],
+        &[soc0.clone()],
+        members_e1.clone(),
+        policy,
+        &admin.signing,
+        admin.pubkey_hash(),
+        &[admin.pubkey_hash()],
+    )
+    .unwrap();
+
+    // Non-admin (Member, ReadOnly, Outsider) cannot rotate epoch
+    assert!(rotate_epoch(
+        &e1,
+        &[vcs0.clone(), vcs1.clone()],
+        &[soc0.clone(), soc1.clone()],
+        members_e1.clone(),
+        policy,
+        &member.signing,
+        member.pubkey_hash(),
+        &[],
+    )
+    .is_err());
+    assert!(rotate_epoch(
+        &e1,
+        &[vcs0.clone(), vcs1.clone()],
+        &[soc0.clone(), soc1.clone()],
+        members_e1.clone(),
+        policy,
+        &reader.signing,
+        reader.pubkey_hash(),
+        &[],
+    )
+    .is_err());
+    assert!(rotate_epoch(
+        &e1,
+        &[vcs0.clone(), vcs1.clone()],
+        &[soc0.clone(), soc1.clone()],
+        members_e1.clone(),
+        policy,
+        &outsider.signing,
+        outsider.pubkey_hash(),
+        &[],
+    )
+    .is_err());
+
+    // Wrong signer key claiming to be admin
+    assert!(rotate_epoch(
+        &e1,
+        &[vcs0.clone(), vcs1.clone()],
+        &[soc0.clone(), soc1.clone()],
+        members_e1.clone(),
+        policy,
+        &member.signing,
+        admin.pubkey_hash(),
+        &[],
+    )
+    .is_err());
+
+    // Zero admins must be rejected to prevent bricking the repo
+    let no_admins = vec![MemberEntry::from_identities(
+        &member,
+        &member_dev,
+        Role::Member,
+    )];
+    assert!(rotate_epoch(
+        &e1,
+        &[vcs0.clone(), vcs1.clone()],
+        &[soc0.clone(), soc1.clone()],
+        no_admins,
+        policy,
+        &admin.signing,
+        admin.pubkey_hash(),
+        &[],
+    )
+    .is_err());
+
+    // Duplicate user_pubkey_hash must be rejected
+    let dup_members = vec![
+        MemberEntry::from_identities(&admin, &admin_dev, Role::Admin),
+        MemberEntry::from_identities(&member, &member_dev, Role::Member),
+        MemberEntry::from_identities(&member, &outsider_dev, Role::ReadOnly),
+    ];
+    assert!(rotate_epoch(
+        &e1,
+        &[vcs0.clone(), vcs1.clone()],
+        &[soc0.clone(), soc1.clone()],
+        dup_members,
+        policy,
+        &admin.signing,
+        admin.pubkey_hash(),
+        &[],
+    )
+    .is_err());
+
+    // Spoofed user_public whose pubkey_hash doesn't match user_pubkey_hash must be rejected
+    let mut spoofed = MemberEntry::from_identities(&admin, &admin_dev, Role::Admin);
+    spoofed.user_public = outsider.public_bundle();
+    assert!(rotate_epoch(
+        &e1,
+        &[vcs0.clone(), vcs1.clone()],
+        &[soc0.clone(), soc1.clone()],
+        vec![spoofed],
+        policy,
+        &admin.signing,
+        admin.pubkey_hash(),
+        &[],
+    )
+    .is_err());
+
+    // Verification rejects missing prev, wrong repo_id, skipped epoch, wrong prev_transition_hash
+    assert!(verify_epoch_bundle(&e1, None).is_err());
+    let (other_e0, _, _) =
+        create_initial_epoch(Uuid::new_v4(), &admin, &admin_dev, policy).unwrap();
+    assert!(verify_epoch_bundle(&e1, Some(&other_e0)).is_err());
+
+    let mut skipped_epoch = e1.clone();
+    skipped_epoch.epoch = 2;
+    assert!(verify_epoch_bundle(&skipped_epoch, Some(&e0)).is_err());
+
+    let mut bad_prev_hash = e1.clone();
+    bad_prev_hash.prev_transition_hash = Some([0xFFu8; 32]);
+    assert!(verify_epoch_bundle(&bad_prev_hash, Some(&e0)).is_err());
+
+    // Tampered policy, swapped VCS/SOCIAL slots, and tampered member role must fail verification
+    let mut bad_policy = e1.clone();
+    bad_policy.policy.strict_human_presence = true;
+    assert!(verify_epoch_bundle(&bad_policy, Some(&e0)).is_err());
+
+    let mut swapped_slots = e1.clone();
+    std::mem::swap(
+        &mut swapped_slots.vcs_key_slots,
+        &mut swapped_slots.social_key_slots,
+    );
+    assert!(verify_epoch_bundle(&swapped_slots, Some(&e0)).is_err());
+
+    let mut escalated_role = e1.clone();
+    escalated_role.members[1].role = Role::Admin;
+    assert!(verify_epoch_bundle(&escalated_role, Some(&e0)).is_err());
+
+    // Forged non-admin author claim fails verification even if e1 was otherwise valid
+    let mut forged_author = e1.clone();
+    forged_author.author_pubkey_hash = member.pubkey_hash();
+    assert!(verify_epoch_bundle(&forged_author, Some(&e0)).is_err());
+
+    // Admin handoff (old admin promotes member to Admin and removes self) succeeds cleanly
+    let handoff_members = vec![MemberEntry::from_identities(
+        &member,
+        &member_dev,
+        Role::Admin,
+    )];
+    let (e2, _vcs2, _soc2) = rotate_epoch(
+        &e1,
+        &[vcs0, vcs1],
+        &[soc0, soc1],
+        handoff_members,
+        policy,
+        &admin.signing,
+        admin.pubkey_hash(),
+        &[member.pubkey_hash()],
+    )
+    .unwrap();
+    assert!(verify_epoch_bundle(&e2, Some(&e1)).is_ok());
+    assert_eq!(e2.member_role(&admin.pubkey_hash()), None);
+    assert_eq!(e2.member_role(&member.pubkey_hash()), Some(Role::Admin));
+    assert!(unwrap_epoch_keys_for_member(&e2, &admin.recovery_kem).is_err());
+    assert!(unwrap_epoch_keys_for_member(&e2, &member_dev.kem).is_ok());
+    let _ = outsider_dev;
+}
+
+#[test]
+fn forged_signed_bundle_cannot_bypass_membership_invariants() {
+    let admin = UserRootIdentity::generate();
+    let admin_dev = DeviceIdentity::generate();
+    let member = UserRootIdentity::generate();
+    let member_dev = DeviceIdentity::generate();
+    let outsider = UserRootIdentity::generate();
+    let repo_id = Uuid::new_v4();
+    let policy = RepoPolicy {
+        social_history: SocialHistoryPolicy::FromJoin,
+        code_history: CodeHistoryPolicy::FreshBaseline,
+        strict_human_presence: false,
+    };
+
+    let (e0, vcs0, soc0) = create_initial_epoch(repo_id, &admin, &admin_dev, policy).unwrap();
+    let (e1, _vcs1, _soc1) = rotate_epoch(
+        &e0,
+        &[vcs0.clone()],
+        &[soc0],
+        vec![
+            MemberEntry::from_identities(&admin, &admin_dev, Role::Admin),
+            MemberEntry::from_identities(&member, &member_dev, Role::Member),
+        ],
+        policy,
+        &admin.signing,
+        admin.pubkey_hash(),
+        &[],
+    )
+    .unwrap();
+
+    // Helper closure to re-sign a mutated bundle with a chosen signer over canonical signable bytes.
+    let resign = |mut b: EpochBundle, signer: &ng_crypto::HybridSigningKeypair| -> EpochBundle {
+        #[derive(serde::Serialize)]
+        struct Signable<'a> {
+            repo_id: Uuid,
+            epoch: u64,
+            prev_transition_hash: Option<[u8; 32]>,
+            policy: RepoPolicy,
+            members: &'a [MemberEntry],
+            vcs_key_slots: &'a [WrappedKeySlot],
+            social_key_slots: &'a [WrappedKeySlot],
+            social_history_key_slots: &'a [WrappedKeySlot],
+            encrypted_vcs_history_bag: &'a Option<EncryptedEnvelope>,
+            encrypted_social_history_bag: &'a Option<EncryptedEnvelope>,
+            author_pubkey_hash: [u8; 32],
+        }
+        let signable = Signable {
+            repo_id: b.repo_id,
+            epoch: b.epoch,
+            prev_transition_hash: b.prev_transition_hash,
+            policy: b.policy,
+            members: &b.members,
+            vcs_key_slots: &b.vcs_key_slots,
+            social_key_slots: &b.social_key_slots,
+            social_history_key_slots: &b.social_history_key_slots,
+            encrypted_vcs_history_bag: &b.encrypted_vcs_history_bag,
+            encrypted_social_history_bag: &b.encrypted_social_history_bag,
+            author_pubkey_hash: b.author_pubkey_hash,
+        };
+        let bytes = postcard::to_stdvec(&signable).unwrap();
+        b.signature = signer.sign("netground-v1-epoch-transition", &bytes);
+        b
+    };
+
+    // Properly signed by Member (not Admin) must be rejected by verify_epoch_bundle
+    let mut by_member = e1.clone();
+    by_member.author_pubkey_hash = member.pubkey_hash();
+    let by_member = resign(by_member, &member.signing);
+    assert!(verify_epoch_bundle(&by_member, Some(&e0)).is_err());
+
+    // Properly signed by Admin, but carries a rogue VCS key slot for an outsider
+    let mut rogue_slot = e1.clone();
+    rogue_slot.vcs_key_slots.push(
+        wrap_secret_for_recipient(
+            repo_id,
+            1,
+            outsider.recovery_kem.public_key(),
+            vcs0.secret_bytes(),
+        )
+        .unwrap(),
+    );
+    let rogue_slot = resign(rogue_slot, &admin.signing);
+    assert!(verify_epoch_bundle(&rogue_slot, Some(&e0)).is_err());
+
+    // Properly signed by Admin, but FreshBaseline illegally carries a VCS history bag
+    let mut bad_baseline = e1;
+    let dummy_env = seal_envelope(
+        &[0x42u8; 32],
+        AadContext {
+            protocol_version: PROTOCOL_VERSION,
+            repo_id,
+            epoch: 1,
+            object_type: ObjectType::KeyBag,
+        },
+        b"history",
+    )
+    .unwrap();
+    bad_baseline.encrypted_vcs_history_bag = Some(dummy_env);
+    let bad_baseline = resign(bad_baseline, &admin.signing);
+    assert!(verify_epoch_bundle(&bad_baseline, Some(&e0)).is_err());
 }
