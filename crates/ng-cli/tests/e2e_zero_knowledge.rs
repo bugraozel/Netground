@@ -598,3 +598,52 @@ async fn two_developers_collaborate_and_server_stores_zero_plaintext() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn non_feed_cli_outputs_sanitize_terminal_control_sequences() {
+    let (addr, _server_tmp, server_handle) = spawn_server().await;
+    let base_url = format!("http://{addr}");
+    let work_tmp = TempDir::new().unwrap();
+    let ctx = CliContext {
+        default_data_dir: work_tmp.path().join("data"),
+        vault: Arc::new(MemoryVault::new()),
+        approval_gate: Arc::new(AllowAllGate),
+        passphrase_provider: None,
+    };
+    let repo_dir = work_tmp.path().join("repo");
+
+    run_cli(&ctx, &["ng", "identity", "init", "--server", &base_url]).await;
+    let init_out = run_cli(
+        &ctx,
+        &[
+            "ng",
+            "repo",
+            "init",
+            "safe\x1b[2J\rname",
+            "--path",
+            repo_dir.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(!init_out.contains('\x1b'));
+    assert!(!init_out.contains('\r'));
+    assert!(init_out.contains("safe name"));
+
+    let ping_out = run_cli(
+        &ctx,
+        &[
+            "ng",
+            "ping",
+            "hi\x1b]0;spoof\x07\nthere",
+            "--path",
+            repo_dir.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(!ping_out.contains('\x1b'));
+    assert!(!ping_out.contains('\x07'));
+    assert!(!ping_out.contains("spoof"));
+    assert!(ping_out.contains("hi there"));
+
+    server_handle.abort();
+}

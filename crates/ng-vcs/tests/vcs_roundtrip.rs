@@ -616,14 +616,25 @@ fn checkout_rejects_windows_git_aliases_and_reserved_names() {
         ".git ",
         ".GIT.",
         ".git. ",
+        ".netground",
+        ".NETGROUND",
+        ".netground.",
+        ".netground ",
+        "netgro~1",
+        "NETGRO~2",
+        "netgro~1.txt",
+        "netgro~1 .txt",
         ". ",
         ".. ",
         "GIT~1",
         "git~2",
         "GIT~1.bak",
+        "git~1 .bak",
         "CON",
+        "CON .txt",
         "PRN",
         "AUX",
+        "AUX .rs",
         "NUL.txt",
         "COM1",
         "LPT9.rs",
@@ -876,4 +887,48 @@ fn import_rejects_incomplete_object_graph_without_mutating_repo() {
     assert!(!repo_c.has_object(c2));
     assert!(!repo_c.has_object(t2_id));
     assert!(!repo_c.has_object(b2_id));
+}
+
+#[test]
+fn checkout_rejects_excessively_nested_tree_without_stack_overflow() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_repo(dir.path());
+    let mut current_tree = repo.write_blob(b"leaf").unwrap().detach();
+    let mut is_first = true;
+
+    for _ in 0..260 {
+        let mut raw_tree = Vec::new();
+        if is_first {
+            raw_tree.extend_from_slice(b"100644 leaf.txt\0");
+            is_first = false;
+        } else {
+            raw_tree.extend_from_slice(b"40000 d\0");
+        }
+        raw_tree.extend_from_slice(current_tree.as_bytes());
+        let tree_id =
+            gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Tree, &raw_tree).unwrap();
+        repo.objects
+            .write_buf_with_known_id(gix::objs::Kind::Tree, &raw_tree, tree_id)
+            .unwrap();
+        current_tree = tree_id;
+    }
+
+    let sig = test_sig();
+    let mut time_buf = Default::default();
+    let sig_ref = sig.to_ref(&mut time_buf);
+    repo.commit_as(
+        sig_ref,
+        sig_ref,
+        "refs/remotes/netground/deep",
+        "deep tree",
+        current_tree,
+        Vec::<gix::ObjectId>::new(),
+    )
+    .unwrap();
+
+    let err = checkout_ref_to_worktree(dir.path(), "refs/remotes/netground/deep").unwrap_err();
+    assert!(
+        matches!(err, VcsError::InvalidPath(ref msg) if msg.contains("depth")),
+        "expected InvalidPath depth error, got {err:?}"
+    );
 }

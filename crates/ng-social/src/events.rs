@@ -135,6 +135,23 @@ pub fn create_signed_event(
     })
 }
 
+/// Verify the hybrid Ed25519 + ML-DSA-65 signature over `event`'s canonical signing bytes.
+pub fn verify_event_signature(
+    event: &SignedSocialEvent,
+    verifier: &HybridVerifyingKey,
+) -> Result<(), SocialError> {
+    let msg = canonical_signing_bytes(
+        event.repo_id,
+        event.epoch,
+        event.seq,
+        event.prev_event_hash,
+        &event.author_pubkey_hash,
+        &event.encrypted_payload,
+    );
+    verifier.verify(SOCIAL_EVENT_SIG_DOMAIN, &msg, &event.signature)?;
+    Ok(())
+}
+
 /// Verify causal chain linkage, AAD binding, and hybrid signature on `event`, then decrypt if
 /// `keys` contains the event's epoch key.
 ///
@@ -160,15 +177,7 @@ pub fn verify_and_decrypt_event(
         return Err(SocialError::Crypto(CryptoError::AuthenticationFailed));
     }
 
-    let msg = canonical_signing_bytes(
-        event.repo_id,
-        event.epoch,
-        event.seq,
-        event.prev_event_hash,
-        &event.author_pubkey_hash,
-        &event.encrypted_payload,
-    );
-    verifier.verify(SOCIAL_EVENT_SIG_DOMAIN, &msg, &event.signature)?;
+    verify_event_signature(event, verifier)?;
 
     let Some(key) = keys.get(&event.epoch) else {
         return Ok(None);

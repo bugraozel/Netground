@@ -39,6 +39,8 @@ const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const WS_MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const WS_MAX_FRAME_BYTES: usize = 64 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+const MAX_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BLOB_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Serialize)]
 struct UploadBlobsRequestRef<'a> {
@@ -328,10 +330,7 @@ impl SyncTransport for HttpWsTransport {
         if !resp.status().is_success() {
             return Err(map_error_response(resp).await);
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| SyncError::Network(e.to_string()))?;
+        let bytes = read_capped_success_bytes(resp, MAX_BLOB_RESPONSE_BYTES).await?;
         postcard::from_bytes::<Vec<EncryptedBlobChunk>>(&bytes)
             .map_err(|e| SyncError::Protocol(format!("invalid postcard blob response: {e}")))
     }
@@ -476,28 +475,43 @@ async fn check_empty_response(resp: Response) -> Result<(), SyncError> {
 
 async fn parse_json_response<T: DeserializeOwned>(resp: Response) -> Result<T, SyncError> {
     if resp.status().is_success() {
-        resp.json::<T>()
-            .await
+        let bytes = read_capped_success_bytes(resp, MAX_JSON_RESPONSE_BYTES).await?;
+        serde_json::from_slice::<T>(&bytes)
             .map_err(|e| SyncError::Protocol(format!("invalid JSON response: {e}")))
     } else {
         Err(map_error_response(resp).await)
     }
 }
 
+async fn read_capped_success_bytes(resp: Response, limit: usize) -> Result<Vec<u8>, SyncError> {
+    if resp.content_length().is_some_and(|len| len > limit as u64) {
+        return Err(SyncError::Protocol(format!(
+            "response body exceeds maximum permitted size of {limit} bytes"
+        )));
+    }
+    let bytes = read_bounded_bytes(resp, limit.saturating_add(1)).await?;
+    if bytes.len() > limit {
+        return Err(SyncError::Protocol(format!(
+            "response body exceeds maximum permitted size of {limit} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
 async fn read_bounded_bytes(mut resp: Response, limit: usize) -> Result<Vec<u8>, SyncError> {
     let mut out = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| SyncError::Network(e.to_string()))?
-    {
-        let remaining = limit.saturating_sub(out.len());
-        if remaining == 0 {
+    while out.len() < limit {
+        let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| SyncError::Network(e.to_string()))?
+        else {
             break;
-        }
+        };
+        let remaining = limit - out.len();
         let take = chunk.len().min(remaining);
         out.extend_from_slice(&chunk[..take]);
-        if take < chunk.len() {
+        if out.len() >= limit {
             break;
         }
     }
@@ -900,6 +914,80 @@ mod tests {
             client.subscribe_repo_signals(repo_id).await.unwrap_err(),
             SyncError::Forbidden
         );
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_json_and_blob_success_responses_are_rejected() {
+        let repo_id = Uuid::new_v4();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1. Oversized JSON Content-Length (> 16 MiB) rejected before buffering full body.
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s).await;
+            let cl = MAX_JSON_RESPONSE_BYTES + 1;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {cl}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(head.as_bytes()).await;
+
+            // 2. Chunked JSON response exceeding 16 MiB without Content-Length.
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s).await;
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let piece = vec![b' '; 1024 * 1024];
+            let chunk_hdr = format!("{:x}\r\n", piece.len());
+            for _ in 0..17 {
+                if s.write_all(chunk_hdr.as_bytes()).await.is_err()
+                    || s.write_all(&piece).await.is_err()
+                    || s.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+            }
+            let _ = s.write_all(b"0\r\n\r\n").await;
+
+            // 3. Oversized blob download response (> 32 MiB) via chunked transfer.
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s).await;
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            for _ in 0..33 {
+                if s.write_all(chunk_hdr.as_bytes()).await.is_err()
+                    || s.write_all(&piece).await.is_err()
+                    || s.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+            }
+            let _ = s.write_all(b"0\r\n\r\n").await;
+        });
+
+        let client = HttpWsTransport::new(format!("http://{addr}"));
+        client.set_token("tok".into()).await;
+
+        assert!(matches!(
+            client.list_snapshots(repo_id).await.unwrap_err(),
+            SyncError::Protocol(msg) if msg.contains("exceeds maximum")
+        ));
+        assert!(matches!(
+            client.list_snapshots(repo_id).await.unwrap_err(),
+            SyncError::Protocol(msg) if msg.contains("exceeds maximum")
+        ));
+        assert!(matches!(
+            client.download_blobs(repo_id, &[[1u8; 32]]).await.unwrap_err(),
+            SyncError::Protocol(msg) if msg.contains("exceeds maximum")
+        ));
 
         server.await.unwrap();
     }

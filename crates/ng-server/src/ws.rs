@@ -8,15 +8,18 @@ use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
+use ng_crypto::Role;
 use ng_sync::{RepoSignal, SignalKind};
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use crate::auth::{self, AuthenticatedUser};
-use crate::{ApiError, AppState};
+use crate::{routes, ApiError, AppState};
 
 const CHANNEL_CAPACITY: usize = 256;
+const WS_MAX_MESSAGE_BYTES: usize = 4096;
+const WS_MAX_FRAME_BYTES: usize = 4096;
 
 /// Per-repository broadcast hub for lightweight JSON notifications.
 #[derive(Clone, Default)]
@@ -89,7 +92,9 @@ pub async fn ws_handler(
         return err.into_response();
     }
 
-    ws.on_upgrade(move |socket| handle_socket(socket, state, repo_id, rx, user))
+    ws.max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, state, repo_id, rx, user))
 }
 
 async fn ensure_active_member(
@@ -102,26 +107,12 @@ async fn ensure_active_member(
         .load_repo_access(repo_id, &user.pubkey_hash)
         .await?
         .ok_or(ApiError::NotFound)?;
-    if access.role.is_none() {
-        return Err(ApiError::Forbidden(
-            "not an active repository member".into(),
-        ));
-    }
-    let Some(member) = access
-        .latest_epoch
-        .members
-        .iter()
-        .find(|m| m.user_pubkey_hash == user.pubkey_hash)
-    else {
-        return Err(ApiError::Forbidden(
-            "not an active repository member".into(),
-        ));
-    };
-    if !auth::user_key_matches_member(user, member) {
-        return Err(ApiError::Forbidden(
-            "registered key does not match repository member".into(),
-        ));
-    }
+    routes::require_role(
+        &access.latest_epoch,
+        access.role,
+        user,
+        &[Role::Admin, Role::Member, Role::ReadOnly],
+    )?;
     Ok(())
 }
 

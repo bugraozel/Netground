@@ -61,4 +61,5 @@ sqlx = { version = "0.9.1", features = ["sqlite", "runtime-tokio", "macros", "mi
 # OS Keyring & CLI & Testing
 keyring = "3.6.3"
 clap = { version = "4.6.10", features = ["derive"] }
+rpassword = "7"
 tempfile = "3.27.0"

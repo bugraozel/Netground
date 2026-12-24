@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use ng_crypto::{
-    create_initial_epoch, format_safety_number, rotate_epoch, seal_envelope, verify_epoch_bundle,
-    AadContext, CodeHistoryPolicy, CryptoError, DeviceIdentity, DevicePublicBundle, EpochBundle,
-    MemberEntry, ObjectType, RecoveryKit, RepoPolicy, Role, SocialEpochKey, SocialHistoryPolicy,
+    create_initial_epoch, format_safety_number, rotate_epoch, seal_envelope, AadContext,
+    CodeHistoryPolicy, CryptoError, DeviceIdentity, DevicePublicBundle, EpochBundle, MemberEntry,
+    ObjectType, RecoveryKit, RepoPolicy, Role, SocialEpochKey, SocialHistoryPolicy,
     UserPublicBundle, UserRootIdentity, VcsEpochKey, PROTOCOL_VERSION,
 };
 use ng_social::{create_signed_event, SocialError, SocialEventKind, SocialEventPayload};
@@ -35,6 +35,7 @@ pub use backup::{
     parse_and_verify_cold_backup, restore_cold_backup, BackupSummary, ColdBackupArchive,
     RestoredRepoSummary, COLD_BACKUP_MAGIC, COLD_BACKUP_SIG_DOMAIN,
 };
+use store::verify_epoch_chain;
 pub use store::{
     load_repo_state, repo_state_path, save_repo_state, LocalRepoState, LocalStore,
     RepoRegistryEntry,
@@ -112,6 +113,35 @@ impl MemberInviteBundle {
             user_public: self.user_public.clone(),
             devices: vec![self.device_public.clone()],
         }
+    }
+}
+
+/// Partial policy update applied on top of freshly synced remote epoch policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RepoPolicyPatch {
+    pub social_history: Option<SocialHistoryPolicy>,
+    pub code_history: Option<CodeHistoryPolicy>,
+    pub strict_human_presence: Option<bool>,
+}
+
+impl RepoPolicyPatch {
+    pub fn is_empty(&self) -> bool {
+        self.social_history.is_none()
+            && self.code_history.is_none()
+            && self.strict_human_presence.is_none()
+    }
+
+    pub fn apply(&self, mut base: RepoPolicy) -> RepoPolicy {
+        if let Some(social) = self.social_history {
+            base.social_history = social;
+        }
+        if let Some(code) = self.code_history {
+            base.code_history = code;
+        }
+        if let Some(strict) = self.strict_human_presence {
+            base.strict_human_presence = strict;
+        }
+        base
     }
 }
 
@@ -474,6 +504,22 @@ impl<T: SyncTransport> NetgroundClient<T> {
         path: &Path,
         new_policy: RepoPolicy,
     ) -> Result<u64, CoreError> {
+        let patch = RepoPolicyPatch {
+            social_history: Some(new_policy.social_history),
+            code_history: Some(new_policy.code_history),
+            strict_human_presence: Some(new_policy.strict_human_presence),
+        };
+        let (epoch, _applied) = self.update_repo_policy_patch(path, patch).await?;
+        Ok(epoch)
+    }
+
+    /// Sync remote epochs FIRST, apply only the explicitly provided fields of `patch` onto the
+    /// freshly synced policy, enforce strict mode if active, and push the next epoch.
+    pub async fn update_repo_policy_patch(
+        &self,
+        path: &Path,
+        patch: RepoPolicyPatch,
+    ) -> Result<(u64, RepoPolicy), CoreError> {
         let mut state = load_repo_state(path)?;
         let cached_policy = state.current_policy()?;
         enforce_strict_mode(
@@ -481,7 +527,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
             self.approval_gate.as_ref(),
             ApprovalAction::AdminEpochChange {
                 repo_name: state.repo_name.clone(),
-                summary: format!("update repo policy to {new_policy:?}"),
+                summary: format!("update repo policy ({patch:?})"),
             },
         )
         .await?;
@@ -489,6 +535,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
         let (root_public, device) = self.load_identity_keys()?;
         self.sync_epochs(&mut state).await?;
         let synced_policy = state.current_policy()?;
+        let new_policy = patch.apply(synced_policy);
         if !cached_policy.strict_human_presence && synced_policy.strict_human_presence {
             enforce_strict_mode(
                 &synced_policy,
@@ -518,7 +565,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
                 &root_public,
             )
             .await?;
-        Ok(next_epoch)
+        Ok((next_epoch, new_policy))
     }
 
     /// Clone a repository by `repo_id` into `dest_path`, verifying all epochs, manifest, packs, and feed.
@@ -1377,24 +1424,6 @@ impl<T: SyncTransport> NetgroundClient<T> {
             refs,
         ))
     }
-}
-
-fn verify_epoch_chain(
-    repo_id: Uuid,
-    existing: &[EpochBundle],
-    incoming: &[EpochBundle],
-) -> Result<(), CoreError> {
-    let mut prev: Option<&EpochBundle> = existing.last();
-    for bundle in incoming {
-        if bundle.repo_id != repo_id {
-            return Err(CoreError::Crypto(CryptoError::InvalidTransition(
-                "epoch bundle repo_id mismatch".into(),
-            )));
-        }
-        verify_epoch_bundle(bundle, prev)?;
-        prev = Some(bundle);
-    }
-    Ok(())
 }
 
 fn find_epoch(epochs: &[EpochBundle], epoch: u64) -> Result<&EpochBundle, CoreError> {

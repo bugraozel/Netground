@@ -335,8 +335,7 @@ fn revoked_member_cannot_unwrap_next_epoch_and_new_member_respects_social_histor
         code_history: CodeHistoryPolicy::Full,
         strict_human_presence: false,
     };
-    let (e0, vcs0, soc0) =
-        create_initial_epoch(repo_id, &admin, &admin_dev, policy.clone()).unwrap();
+    let (e0, vcs0, soc0) = create_initial_epoch(repo_id, &admin, &admin_dev, policy).unwrap();
     assert!(verify_epoch_bundle(&e0, None).is_ok());
 
     let members_e1 = vec![
@@ -345,10 +344,10 @@ fn revoked_member_cannot_unwrap_next_epoch_and_new_member_respects_social_histor
     ];
     let (e1, vcs1, soc1) = rotate_epoch(
         &e0,
-        &[vcs0.clone()],
-        &[soc0.clone()],
+        std::slice::from_ref(&vcs0),
+        std::slice::from_ref(&soc0),
         members_e1,
-        policy.clone(),
+        policy,
         &admin.signing,
         admin.pubkey_hash(),
         &[],
@@ -455,7 +454,7 @@ fn full_social_history_and_fresh_baseline_code_history_policies() {
     let (e1, _vcs1, _soc1) = rotate_epoch(
         &e0,
         &[vcs0],
-        &[soc0.clone()],
+        std::slice::from_ref(&soc0),
         members_e1,
         init_policy,
         &admin_dev.signing,
@@ -509,8 +508,8 @@ fn epoch_bundle_rejects_non_admin_tampering_and_invalid_transitions() {
     ];
     let (e1, vcs1, soc1) = rotate_epoch(
         &e0,
-        &[vcs0.clone()],
-        &[soc0.clone()],
+        std::slice::from_ref(&vcs0),
+        std::slice::from_ref(&soc0),
         members_e1.clone(),
         policy,
         &admin.signing,
@@ -695,7 +694,7 @@ fn forged_signed_bundle_cannot_bypass_membership_invariants() {
     let (e0, vcs0, soc0) = create_initial_epoch(repo_id, &admin, &admin_dev, policy).unwrap();
     let (e1, _vcs1, _soc1) = rotate_epoch(
         &e0,
-        &[vcs0.clone()],
+        std::slice::from_ref(&vcs0),
         &[soc0],
         vec![
             MemberEntry::from_identities(&admin, &admin_dev, Role::Admin),
@@ -904,8 +903,8 @@ fn demoted_admin_and_removed_admin_device_cannot_sign_next_epoch() {
     // Epoch 1: demote `admin` to Member, promote `co_admin` to Admin with only `co_admin_dev`
     let (e1_demoted, vcs1, soc1) = rotate_epoch(
         &e0,
-        &[vcs0.clone()],
-        &[soc0.clone()],
+        std::slice::from_ref(&vcs0),
+        std::slice::from_ref(&soc0),
         vec![
             MemberEntry::from_identities(&admin, &admin_dev1, Role::Member),
             MemberEntry::from_identities(&co_admin, &co_admin_dev, Role::Admin),
@@ -959,8 +958,8 @@ fn demoted_admin_and_removed_admin_device_cannot_sign_next_epoch() {
     // Epoch 1 (alternate branch): keep `admin` as Admin, replace `admin_dev1` with `admin_dev2`
     let (e1_dev_replaced, vcs1b, soc1b) = rotate_epoch(
         &e0,
-        &[vcs0.clone()],
-        &[soc0.clone()],
+        std::slice::from_ref(&vcs0),
+        std::slice::from_ref(&soc0),
         vec![MemberEntry::from_identities(
             &admin,
             &admin_dev2,

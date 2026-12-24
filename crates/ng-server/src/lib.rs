@@ -87,7 +87,10 @@ impl IntoResponse for ApiError {
             Self::UnsupportedMediaType(msg) => {
                 (StatusCode::UNSUPPORTED_MEDIA_TYPE, msg).into_response()
             }
-            Self::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
+            Self::Internal(msg) => {
+                eprintln!("ng-server internal error: {msg}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+            }
         }
     }
 }
@@ -168,4 +171,18 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 
 pub(crate) fn now_unix() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn api_error_internal_hides_raw_error_details() {
+        let resp =
+            ApiError::Internal("sqlite secret constraint path /tmp/db".into()).into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"internal server error");
+    }
 }

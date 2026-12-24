@@ -1,6 +1,6 @@
 //! `clap` command definitions and handlers delegating to [`NetgroundClient`].
 
-use std::io::{self, Write as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -8,7 +8,7 @@ use chrono::Utc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ng_core::{
     CoreError, DecryptedFeedItem, HumanApprovalGate, MemberInviteBundle, NetgroundClient,
-    SecretVault,
+    RepoPolicyPatch, SecretVault,
 };
 use ng_crypto::{CodeHistoryPolicy, RepoPolicy, Role, SocialHistoryPolicy};
 use ng_social::SocialEventKind;
@@ -398,10 +398,10 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
                 ))
             }
             IdentityCommand::ExportRecovery(args) => {
-                let passphrase = read_passphrase(ctx.passphrase_provider.as_ref())?;
+                let passphrase = read_passphrase(ctx.passphrase_provider.as_ref()).await?;
                 let client = build_offline_client(ctx, &data_dir);
                 let kit_bytes = client.export_recovery_kit(&passphrase)?;
-                write_file_atomic(&args.out, &kit_bytes)?;
+                write_file_atomic_with_mode(&args.out, &kit_bytes, Some(0o600))?;
                 Ok(format!(
                     "recovery kit exported\nout: {}\nbytes: {}",
                     args.out.display(),
@@ -411,6 +411,7 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
         },
         Command::Repo { command } => match command {
             RepoCommand::Init(args) => {
+                let sanitize = crate::tty_gate::sanitize_terminal_text;
                 let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
                 let policy = RepoPolicy {
                     social_history: args.social_history.into(),
@@ -421,19 +422,21 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
                 Ok(format!(
                     "repository initialized\nrepo_id: {}\nrepo_name: {}\npath: {}\nepoch: {}\npolicy: {}",
                     info.repo_id,
-                    info.repo_name,
+                    sanitize(&info.repo_name),
                     info.local_path.display(),
                     info.epoch,
                     format_policy(&info.policy)
                 ))
             }
             RepoCommand::Policy(args) => {
-                let client = build_offline_client(ctx, &data_dir);
-                let current = client.repo_info(&args.path)?;
-                if args.social_history.is_none()
-                    && args.code_history.is_none()
-                    && args.strict.is_none()
-                {
+                let patch = RepoPolicyPatch {
+                    social_history: args.social_history.map(Into::into),
+                    code_history: args.code_history.map(Into::into),
+                    strict_human_presence: args.strict.map(|s| matches!(s, OnOff::On)),
+                };
+                if patch.is_empty() {
+                    let client = build_offline_client(ctx, &data_dir);
+                    let current = client.repo_info(&args.path)?;
                     return Ok(format!(
                         "repo_id: {}\nepoch: {}\npolicy: {}",
                         current.repo_id,
@@ -442,23 +445,15 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
                     ));
                 }
 
-                let mut next_policy = current.policy;
-                if let Some(social) = args.social_history {
-                    next_policy.social_history = social.into();
-                }
-                if let Some(code) = args.code_history {
-                    next_policy.code_history = code.into();
-                }
-                if let Some(strict) = args.strict {
-                    next_policy.strict_human_presence = matches!(strict, OnOff::On);
-                }
-
+                let offline = build_offline_client(ctx, &data_dir);
+                let repo_id = offline.repo_info(&args.path)?.repo_id;
                 let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
-                let new_epoch = client.update_repo_policy(&args.path, next_policy).await?;
+                let (new_epoch, applied_policy) =
+                    client.update_repo_policy_patch(&args.path, patch).await?;
                 Ok(format!(
                     "repository policy updated\nrepo_id: {}\nepoch: {new_epoch}\npolicy: {}",
-                    current.repo_id,
-                    format_policy(&next_policy)
+                    repo_id,
+                    format_policy(&applied_policy)
                 ))
             }
         },
@@ -493,8 +488,25 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
             ))
         }
         Command::Clone(args) => {
+            let sanitize = crate::tty_gate::sanitize_terminal_text;
             let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
             let summary = client.clone_repo(args.repo_id, &args.dir).await?;
+            let checked_out_ref = summary
+                .checked_out_ref
+                .as_deref()
+                .map(sanitize)
+                .unwrap_or_else(|| "(none)".into());
+            let checked_out_commit = summary
+                .checked_out_commit
+                .as_deref()
+                .map(|c| short_oid(&sanitize(c)).to_owned())
+                .unwrap_or_else(|| "(none)".into());
+            let fingerprint = summary
+                .fetch
+                .state_root_fingerprint
+                .as_deref()
+                .map(sanitize)
+                .unwrap_or_else(|| "(none)".into());
             Ok(format!(
                 "repository cloned\nrepo_id: {}\npath: {}\nepoch: {}\nmanifest_seq: {}\nnew_social_events: {}\nchecked_out_ref: {}\nchecked_out_commit: {}\nstate_root_fingerprint: {}",
                 summary.fetch.repo_id,
@@ -505,20 +517,13 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
                     .manifest_seq
                     .map_or_else(|| "(none)".into(), |s| s.to_string()),
                 summary.fetch.new_social_events,
-                summary.checked_out_ref.as_deref().unwrap_or("(none)"),
-                summary
-                    .checked_out_commit
-                    .as_deref()
-                    .map(short_oid)
-                    .unwrap_or("(none)"),
-                summary
-                    .fetch
-                    .state_root_fingerprint
-                    .as_deref()
-                    .unwrap_or("(none)"),
+                checked_out_ref,
+                checked_out_commit,
+                fingerprint,
             ))
         }
         Command::Push(args) => {
+            let sanitize = crate::tty_gate::sanitize_terminal_text;
             let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
             let receipt = client.push(&args.path, args.message).await?;
             let mut out = format!(
@@ -527,7 +532,7 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
                 receipt.epoch,
                 receipt.manifest_seq,
                 receipt.uploaded_chunks,
-                receipt.state_root_fingerprint
+                sanitize(&receipt.state_root_fingerprint)
             );
             if let Some(ping_seq) = receipt.ping_seq {
                 out.push_str(&format!("\nping_seq: {ping_seq}"));
@@ -535,8 +540,14 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
             Ok(out)
         }
         Command::Fetch(args) => {
+            let sanitize = crate::tty_gate::sanitize_terminal_text;
             let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
             let summary = client.fetch(&args.path).await?;
+            let fingerprint = summary
+                .state_root_fingerprint
+                .as_deref()
+                .map(sanitize)
+                .unwrap_or_else(|| "(none)".into());
             Ok(format!(
                 "fetch complete\nrepo_id: {}\nepoch: {}\nmanifest_seq: {}\nnew_social_events: {}\nstate_root_fingerprint: {}",
                 summary.repo_id,
@@ -545,12 +556,29 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
                     .manifest_seq
                     .map_or_else(|| "(none)".into(), |s| s.to_string()),
                 summary.new_social_events,
-                summary.state_root_fingerprint.as_deref().unwrap_or("(none)")
+                fingerprint
             ))
         }
         Command::Pull(args) => {
+            let sanitize = crate::tty_gate::sanitize_terminal_text;
             let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
             let summary = client.pull(&args.path).await?;
+            let checked_out_ref = summary
+                .checked_out_ref
+                .as_deref()
+                .map(sanitize)
+                .unwrap_or_else(|| "(none)".into());
+            let checked_out_commit = summary
+                .checked_out_commit
+                .as_deref()
+                .map(|c| short_oid(&sanitize(c)).to_owned())
+                .unwrap_or_else(|| "(none)".into());
+            let fingerprint = summary
+                .fetch
+                .state_root_fingerprint
+                .as_deref()
+                .map(sanitize)
+                .unwrap_or_else(|| "(none)".into());
             Ok(format!(
                 "pull complete\nrepo_id: {}\nepoch: {}\nmanifest_seq: {}\nnew_social_events: {}\nchecked_out_ref: {}\nchecked_out_commit: {}\nstate_root_fingerprint: {}",
                 summary.fetch.repo_id,
@@ -560,25 +588,21 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
                     .manifest_seq
                     .map_or_else(|| "(none)".into(), |s| s.to_string()),
                 summary.fetch.new_social_events,
-                summary.checked_out_ref.as_deref().unwrap_or("(none)"),
-                summary
-                    .checked_out_commit
-                    .as_deref()
-                    .map(short_oid)
-                    .unwrap_or("(none)"),
-                summary
-                    .fetch
-                    .state_root_fingerprint
-                    .as_deref()
-                    .unwrap_or("(none)"),
+                checked_out_ref,
+                checked_out_commit,
+                fingerprint,
             ))
         }
         Command::Ping(args) => {
+            let sanitize = crate::tty_gate::sanitize_terminal_text;
             let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
             let seq = client
                 .send_ping(&args.path, &args.message, args.commit)
                 .await?;
-            Ok(format!("ping sent\nseq: {seq}\nmessage: {}", args.message))
+            Ok(format!(
+                "ping sent\nseq: {seq}\nmessage: {}",
+                sanitize(&args.message)
+            ))
         }
         Command::Feed(args) => {
             let client = build_offline_client(ctx, &data_dir);
@@ -632,7 +656,8 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
                 ))
             }
             BackupCommand::Restore(args) => {
-                let passphrase = read_passphrase(ctx.passphrase_provider.as_ref())?;
+                let sanitize = crate::tty_gate::sanitize_terminal_text;
+                let passphrase = read_passphrase(ctx.passphrase_provider.as_ref()).await?;
                 let recovery_bytes = std::fs::read(&args.recovery)?;
                 let client = build_offline_client(ctx, &data_dir);
                 let restored = client
@@ -643,21 +668,27 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
                         &args.to,
                     )
                     .await?;
+                let checked_out_ref = restored
+                    .checked_out_ref
+                    .as_deref()
+                    .map(sanitize)
+                    .unwrap_or_else(|| "(none)".into());
+                let checked_out_commit = restored
+                    .checked_out_commit
+                    .as_deref()
+                    .map(|c| short_oid(&sanitize(c)).to_owned())
+                    .unwrap_or_else(|| "(none)".into());
                 Ok(format!(
                     "cold backup restored\nrepo_id: {}\nrepo_name: {}\nto: {}\nepoch: {}\nmanifest_seq: {}\nchecked_out_ref: {}\nchecked_out_commit: {}\nrestored_feed_items: {}",
                     restored.repo_id,
-                    restored.repo_name,
+                    sanitize(&restored.repo_name),
                     args.to.display(),
                     restored.epoch,
                     restored
                         .manifest_seq
                         .map_or_else(|| "(none)".into(), |s| s.to_string()),
-                    restored.checked_out_ref.as_deref().unwrap_or("(none)"),
-                    restored
-                        .checked_out_commit
-                        .as_deref()
-                        .map(short_oid)
-                        .unwrap_or("(none)"),
+                    checked_out_ref,
+                    checked_out_commit,
                     restored.restored_feed_items.len()
                 ))
             }
@@ -740,21 +771,32 @@ fn load_invite_bundle(path: &Path) -> Result<MemberInviteBundle, CliError> {
     serde_json::from_slice(&bytes).map_err(CliError::from)
 }
 
-fn read_passphrase(provider: Option<&PassphraseProvider>) -> Result<Zeroizing<String>, CliError> {
+async fn read_passphrase(
+    provider: Option<&PassphraseProvider>,
+) -> Result<Zeroizing<String>, CliError> {
     let pass = if let Some(supply) = provider {
         supply()?
     } else if let Ok(p) = std::env::var(RECOVERY_PASSPHRASE_ENV) {
         Zeroizing::new(p)
     } else {
-        let mut stderr = io::stderr();
-        stderr.write_all(b"Recovery passphrase: ")?;
-        stderr.flush()?;
-        let mut line = Zeroizing::new(String::new());
-        io::stdin().read_line(&mut line)?;
-        while line.ends_with(['\r', '\n']) {
-            line.pop();
-        }
-        line
+        tokio::task::spawn_blocking(|| -> Result<Zeroizing<String>, CliError> {
+            let mut line = if io::stdin().is_terminal() {
+                Zeroizing::new(rpassword::prompt_password("Recovery passphrase: ")?)
+            } else {
+                let mut stderr = io::stderr();
+                stderr.write_all(b"Recovery passphrase: ")?;
+                stderr.flush()?;
+                let mut buf = Zeroizing::new(String::new());
+                io::stdin().read_line(&mut buf)?;
+                buf
+            };
+            while line.ends_with(['\r', '\n']) {
+                line.pop();
+            }
+            Ok(line)
+        })
+        .await
+        .map_err(|e| CliError::Io(io::Error::other(format!("passphrase task failed: {e}"))))??
     };
     if pass.is_empty() {
         return Err(CliError::InvalidArgument(
@@ -942,6 +984,14 @@ pub fn format_feed_output(
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    write_file_atomic_with_mode(path, bytes, None)
+}
+
+fn write_file_atomic_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> Result<(), CliError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -955,10 +1005,16 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
     let tmp_path = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
 
     let res = (|| -> Result<(), CliError> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = unix_mode;
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(bytes)?;
         file.flush()?;
         file.sync_all()?;
@@ -1237,12 +1293,26 @@ mod tests {
         assert!(rendered.contains("NEXT"));
     }
 
-    #[test]
-    fn read_passphrase_uses_provider_and_rejects_empty() {
+    #[tokio::test]
+    async fn read_passphrase_uses_provider_and_rejects_empty() {
         let empty: PassphraseProvider = Arc::new(|| Ok(Zeroizing::new(String::new())));
-        assert!(read_passphrase(Some(&empty)).is_err());
+        assert!(read_passphrase(Some(&empty)).await.is_err());
 
         let valid: PassphraseProvider = Arc::new(|| Ok(Zeroizing::new("secret".into())));
-        assert_eq!(read_passphrase(Some(&valid)).unwrap().as_str(), "secret");
+        assert_eq!(
+            read_passphrase(Some(&valid)).await.unwrap().as_str(),
+            "secret"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_with_mode_sets_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("recovery.ngkit");
+        write_file_atomic_with_mode(&out, b"secret-kit", Some(0o600)).unwrap();
+        let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

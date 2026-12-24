@@ -14,6 +14,8 @@ use crate::VcsError;
 
 const BUNDLE_MAGIC: &[u8; 8] = b"NGOBJ01\0";
 const MIN_OBJECT_RECORD_BYTES: usize = 1 + 20 + 1 + 8;
+const MAX_TREE_DEPTH: usize = 256;
+const MAX_TREE_ENTRIES: usize = 100_000;
 
 /// Walk all objects reachable from local branches (`refs/heads/*`) and tags (`refs/tags/*`)
 /// excluding `known_oids`, and encode them into a deterministic length-prefixed bundle.
@@ -226,7 +228,7 @@ pub fn checkout_ref_to_worktree(repo_path: &Path, ref_name: &str) -> Result<Stri
     let tree = commit.tree().map_err(|e| VcsError::Git(e.to_string()))?;
 
     let mut files = Vec::new();
-    collect_tree_entries(&repo, tree, &PathBuf::new(), &mut files)?;
+    collect_tree_entries(&repo, tree, &mut files)?;
 
     for (rel_path, _, _) in &files {
         ensure_no_symlink_components(&workdir, rel_path)?;
@@ -393,33 +395,57 @@ fn validate_and_map_refs(
 
 fn collect_tree_entries(
     repo: &gix::Repository,
-    tree: gix::Tree<'_>,
-    prefix: &Path,
+    root_tree: gix::Tree<'_>,
     out: &mut Vec<(PathBuf, EntryKind, ObjectId)>,
 ) -> Result<(), VcsError> {
-    let decoded = tree.decode().map_err(|e| VcsError::Git(e.to_string()))?;
-    for entry in decoded.entries {
-        let name = std::str::from_utf8(entry.filename.as_ref())
-            .map_err(|_| VcsError::InvalidPath("non-UTF-8 filename in tree".into()))?;
-        validate_entry_name(name)?;
-        let rel_path = prefix.join(name);
-        let kind = entry.mode.kind();
-        match kind {
-            EntryKind::Blob | EntryKind::BlobExecutable => {
-                out.push((rel_path, kind, entry.oid.to_owned()));
-            }
-            EntryKind::Tree => {
-                let subtree = repo
-                    .find_tree(entry.oid.to_owned())
-                    .map_err(|e| VcsError::Git(e.to_string()))?;
-                collect_tree_entries(repo, subtree, &rel_path, out)?;
-            }
-            EntryKind::Commit => {}
-            EntryKind::Link => {
+    let mut stack = vec![(root_tree.id, PathBuf::new(), 0usize)];
+    let mut entries_seen = 0usize;
+
+    while let Some((tree_id, prefix, depth)) = stack.pop() {
+        let tree = repo
+            .find_tree(tree_id)
+            .map_err(|e| VcsError::Git(e.to_string()))?;
+        let decoded = tree.decode().map_err(|e| VcsError::Git(e.to_string()))?;
+        let mut subtrees = Vec::new();
+
+        for entry in decoded.entries {
+            entries_seen = entries_seen
+                .checked_add(1)
+                .ok_or_else(|| VcsError::InvalidPath("tree entry count overflow".into()))?;
+            if entries_seen > MAX_TREE_ENTRIES {
                 return Err(VcsError::InvalidPath(format!(
-                    "symlink entries are not supported during checkout: {name}"
+                    "tree exceeds maximum entry count ({MAX_TREE_ENTRIES})"
                 )));
             }
+            let name = std::str::from_utf8(entry.filename.as_ref())
+                .map_err(|_| VcsError::InvalidPath("non-UTF-8 filename in tree".into()))?;
+            validate_entry_name(name)?;
+            let rel_path = prefix.join(name);
+            let kind = entry.mode.kind();
+            match kind {
+                EntryKind::Blob | EntryKind::BlobExecutable => {
+                    out.push((rel_path, kind, entry.oid.to_owned()));
+                }
+                EntryKind::Tree => {
+                    let next_depth = depth + 1;
+                    if next_depth > MAX_TREE_DEPTH {
+                        return Err(VcsError::InvalidPath(format!(
+                            "tree exceeds maximum nesting depth ({MAX_TREE_DEPTH})"
+                        )));
+                    }
+                    subtrees.push((entry.oid.to_owned(), rel_path, next_depth));
+                }
+                EntryKind::Commit => {}
+                EntryKind::Link => {
+                    return Err(VcsError::InvalidPath(format!(
+                        "symlink entries are not supported during checkout: {name}"
+                    )));
+                }
+            }
+        }
+
+        for sub in subtrees.into_iter().rev() {
+            stack.push(sub);
         }
     }
     Ok(())
@@ -526,7 +552,9 @@ fn validate_entry_name(name: &str) -> Result<(), VcsError> {
         || trimmed == "."
         || trimmed == ".."
         || trimmed.eq_ignore_ascii_case(".git")
+        || trimmed.eq_ignore_ascii_case(".netground")
         || is_git_short_name_alias(trimmed)
+        || is_netground_short_name_alias(trimmed)
         || is_windows_reserved_name(trimmed)
         || name.contains('/')
         || name.contains('\\')
@@ -540,17 +568,25 @@ fn validate_entry_name(name: &str) -> Result<(), VcsError> {
     Ok(())
 }
 
-fn is_git_short_name_alias(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
+fn is_short_name_alias(name: &str, prefix: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let lower = stem.to_ascii_lowercase();
-    match lower.strip_prefix("git~") {
+    match lower.strip_prefix(prefix) {
         Some(rest) => !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()),
         None => false,
     }
 }
 
+fn is_git_short_name_alias(name: &str) -> bool {
+    is_short_name_alias(name, "git~")
+}
+
+fn is_netground_short_name_alias(name: &str) -> bool {
+    is_short_name_alias(name, "netgro~")
+}
+
 fn is_windows_reserved_name(name: &str) -> bool {
-    let base = name.split('.').next().unwrap_or(name);
+    let base = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let upper = base.to_ascii_uppercase();
     matches!(
         upper.as_str(),

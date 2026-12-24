@@ -1084,3 +1084,37 @@ async fn server_supports_in_memory_sqlite() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn register_rejects_invalid_ed25519_and_mldsa_verifying_keys() {
+    let (addr, _tmp, handle) = spawn_server(None).await;
+    let base_url = format!("http://{addr}");
+    let anon = HttpWsTransport::new(&base_url);
+    let valid_root = UserRootIdentity::generate();
+
+    // Wrong ML-DSA-65 verifying key length must return 400 Bad Request.
+    let mut bad_mldsa = valid_root.signing.verifying_key().clone();
+    bad_mldsa.mldsa_vk = vec![0x42u8; 32];
+    assert!(matches!(
+        anon.register_identity([0x11; 32], &bad_mldsa, None)
+            .await
+            .unwrap_err(),
+        SyncError::Protocol(msg) if msg.contains("400")
+    ));
+
+    // Invalid (non-canonical / non-curve) Ed25519 point with valid ML-DSA-65 key length must return 400.
+    let mut bad_ed = valid_root.signing.verifying_key().clone();
+    // y = 2^255 - 18 (>= p = 2^255 - 19) is non-canonical in Curve25519/Ed25519.
+    let mut non_canonical = [0xFFu8; 32];
+    non_canonical[0] = 0xEE;
+    non_canonical[31] = 0x7F;
+    bad_ed.ed25519_vk = non_canonical;
+    assert!(matches!(
+        anon.register_identity([0x22; 32], &bad_ed, None)
+            .await
+            .unwrap_err(),
+        SyncError::Protocol(msg) if msg.contains("400")
+    ));
+
+    handle.abort();
+}

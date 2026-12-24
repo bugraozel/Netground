@@ -14,7 +14,6 @@ use crate::{hex_encode, now_unix, ApiError};
 
 const CHALLENGE_TTL_SECS: i64 = 60;
 const SESSION_TTL_SECS: i64 = 24 * 60 * 60;
-const MAX_MLDSA_VK_BYTES: usize = 4096;
 
 /// Verified identity resolved from an `Authorization: Bearer <token>` header.
 #[derive(Clone, Debug)]
@@ -39,13 +38,9 @@ pub async fn register_identity(
     if req.pubkey_hash == [0u8; 32] {
         return Err(ApiError::BadRequest("pubkey_hash must not be zero".into()));
     }
-    if req.verifying_key.mldsa_vk.is_empty()
-        || req.verifying_key.mldsa_vk.len() > MAX_MLDSA_VK_BYTES
-    {
-        return Err(ApiError::BadRequest(
-            "invalid mldsa verifying key length".into(),
-        ));
-    }
+    req.verifying_key
+        .validate()
+        .map_err(|_| ApiError::BadRequest("invalid hybrid verifying key".into()))?;
 
     let vk_bytes = postcard::to_stdvec(&req.verifying_key)
         .map_err(|e| ApiError::Internal(format!("failed to encode verifying key: {e}")))?;

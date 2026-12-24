@@ -9,13 +9,14 @@ pub mod manifest;
 
 pub use chunks::{
     decrypt_and_join_pack, split_and_encrypt_pack, EncryptedBlobChunk, MAX_CHUNK_BYTES,
+    MAX_PACK_EXPANDED_BYTES,
 };
 pub use git_bridge::{
     checkout_ref_to_worktree, export_git_objects_bundle, import_git_objects_bundle,
 };
 pub use manifest::{
-    create_signed_manifest, verify_and_decrypt_manifest, ManifestPayload, PackRecord,
-    SignedManifest, MANIFEST_SIG_DOMAIN,
+    create_signed_manifest, verify_and_decrypt_manifest, verify_manifest_signature,
+    ManifestPayload, PackRecord, SignedManifest, MANIFEST_SIG_DOMAIN,
 };
 
 /// Errors returned by Netground VCS chunking, manifest, and Git bridge operations.

@@ -1423,3 +1423,151 @@ async fn minimal_four_method_vault_works_with_init_identity_and_with_root_helper
         .unwrap();
     assert_eq!(info.epoch, 0);
 }
+
+#[tokio::test]
+async fn load_repo_state_rejects_tampered_epochs_in_repo_bin() {
+    let server = Arc::new(RwLock::new(MockServerState::default()));
+    let state_dir = TempDir::new().unwrap();
+    let repo_dir = TempDir::new().unwrap();
+    let client = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        state_dir.path(),
+    );
+    let _ = client.init_identity(None).await.unwrap();
+    let _info = client
+        .init_repo(repo_dir.path(), "tamper-test", RepoPolicy::default())
+        .await
+        .unwrap();
+
+    // Valid repo.bin loads cleanly.
+    let valid = load_repo_state(repo_dir.path()).unwrap();
+    assert_eq!(valid.epochs.len(), 1);
+
+    // Tampered policy in persisted epoch bundle must fail signature verification on load.
+    let mut tampered_policy = valid.clone();
+    tampered_policy.epochs[0].policy.strict_human_presence = true;
+    ng_core::save_repo_state(repo_dir.path(), &tampered_policy).unwrap();
+    assert!(matches!(
+        load_repo_state(repo_dir.path()).unwrap_err(),
+        CoreError::Crypto(CryptoError::InvalidSignature)
+    ));
+
+    // Mismatched repo_id on persisted epoch bundle must be rejected.
+    let mut wrong_repo = valid.clone();
+    wrong_repo.repo_id = Uuid::new_v4();
+    ng_core::save_repo_state(repo_dir.path(), &wrong_repo).unwrap();
+    assert!(matches!(
+        load_repo_state(repo_dir.path()).unwrap_err(),
+        CoreError::Crypto(CryptoError::InvalidTransition(_))
+    ));
+
+    // Empty epochs vector must be rejected.
+    let mut empty_epochs = valid;
+    empty_epochs.epochs.clear();
+    ng_core::save_repo_state(repo_dir.path(), &empty_epochs).unwrap();
+    assert!(matches!(
+        load_repo_state(repo_dir.path()).unwrap_err(),
+        CoreError::Store(_)
+    ));
+}
+
+#[tokio::test]
+async fn update_repo_policy_patch_syncs_remote_before_applying_and_preserves_strict_mode() {
+    let server = Arc::new(RwLock::new(MockServerState::default()));
+    let a_dir = TempDir::new().unwrap();
+    let b_dir = TempDir::new().unwrap();
+    let repo_a = TempDir::new().unwrap();
+    let repo_b = TempDir::new().unwrap();
+
+    let alice = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        a_dir.path(),
+    );
+    let bob_vault = Arc::new(MemoryVault::default());
+    let bob_allow = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::clone(&bob_vault) as Arc<dyn SecretVault>,
+        Arc::new(AllowAllGate),
+        b_dir.path(),
+    );
+    let bob_deny = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::clone(&bob_vault) as Arc<dyn SecretVault>,
+        Arc::new(DenyAllGate),
+        b_dir.path(),
+    );
+    alice.init_identity(None).await.unwrap();
+    bob_allow.init_identity(None).await.unwrap();
+
+    let info = alice
+        .init_repo(repo_a.path(), "policy-patch", RepoPolicy::default())
+        .await
+        .unwrap();
+    let bob_inv = bob_allow.export_member_invite_bundle().unwrap();
+    alice
+        .invite_member(repo_a.path(), &bob_inv, Role::Admin)
+        .await
+        .unwrap();
+    bob_allow
+        .clone_repo(info.repo_id, repo_b.path())
+        .await
+        .unwrap();
+    assert!(
+        !load_repo_state(repo_b.path())
+            .unwrap()
+            .current_policy()
+            .unwrap()
+            .strict_human_presence
+    );
+
+    // Alice remotely turns strict_human_presence ON while Bob's local cache is still stale (false).
+    alice
+        .update_repo_policy(
+            repo_a.path(),
+            RepoPolicy {
+                strict_human_presence: true,
+                ..RepoPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let patch = ng_core::RepoPolicyPatch {
+        social_history: Some(SocialHistoryPolicy::Full),
+        code_history: None,
+        strict_human_presence: None,
+    };
+
+    // With DenyAllGate, syncing the remote strict policy MUST block the patch update.
+    bob_deny.authenticate().await.unwrap();
+    let err = bob_deny
+        .update_repo_policy_patch(repo_b.path(), patch)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::ApprovalDenied),
+        "expected ApprovalDenied, got {err:?}"
+    );
+
+    let (epoch, applied) = bob_allow
+        .update_repo_policy_patch(repo_b.path(), patch)
+        .await
+        .unwrap();
+    assert_eq!(epoch, 3);
+    assert_eq!(applied.social_history, SocialHistoryPolicy::Full);
+    assert!(
+        applied.strict_human_presence,
+        "stale local cache must not disable remotely enabled strict_human_presence"
+    );
+    assert!(
+        load_repo_state(repo_b.path())
+            .unwrap()
+            .current_policy()
+            .unwrap()
+            .strict_human_presence
+    );
+}

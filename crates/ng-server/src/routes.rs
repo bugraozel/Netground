@@ -8,17 +8,19 @@ use axum::http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ng_crypto::{
-    verify_epoch_bundle, AadContext, EncryptedEnvelope, EpochBundle, MemberEntry, ObjectType, Role,
-    PROTOCOL_VERSION,
+    verify_epoch_bundle, AadContext, EpochBundle, MemberEntry, ObjectType, Role, PROTOCOL_VERSION,
 };
-use ng_social::{SignedSocialEvent, SOCIAL_EVENT_SIG_DOMAIN};
+use ng_social::{verify_event_signature as verify_social_event_sig, SignedSocialEvent};
 use ng_sync::{
     ChallengeRequest, ChallengeResponse, CreateRepoRequest, CreateSnapshotRequest,
     DownloadBlobsRequest, PushEpochRequest, PushManifestRequest, PushSocialRequest,
     RegisterRequest, RepoSignal, SignalKind, SnapshotRecord, UploadBlobsRequest, VerifyRequest,
     VerifyResponse, BLOB_CONTENT_TYPE,
 };
-use ng_vcs::{EncryptedBlobChunk, SignedManifest, MANIFEST_SIG_DOMAIN, MAX_CHUNK_BYTES};
+use ng_vcs::{
+    verify_manifest_signature as verify_vcs_manifest_sig, EncryptedBlobChunk, SignedManifest,
+    MAX_CHUNK_BYTES,
+};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -586,7 +588,7 @@ async fn authorize_read(
     Ok(())
 }
 
-fn require_role<'a>(
+pub(crate) fn require_role<'a>(
     latest_epoch: &'a EpochBundle,
     db_role: Option<Role>,
     user: &AuthenticatedUser,
@@ -651,35 +653,15 @@ fn validate_blob_chunk(
 }
 
 /// Verify a `SignedManifest` against the member's root verifying key or registered device keys.
-///
-/// Mirrors `ng_vcs::manifest::canonical_signing_bytes` (where `author_pubkey_hash` follows
-/// `encrypted_payload`).
 fn verify_manifest_signature(
     manifest: &SignedManifest,
     member: &MemberEntry,
 ) -> Result<(), ApiError> {
-    let msg = canonical_manifest_signing_bytes(
-        manifest.repo_id,
-        manifest.epoch,
-        manifest.seq,
-        manifest.prev_state_hash,
-        &manifest.encrypted_payload,
-        &manifest.author_pubkey_hash,
-    );
-    if member
-        .user_public
-        .signing_vk
-        .verify(MANIFEST_SIG_DOMAIN, &msg, &manifest.signature)
-        .is_ok()
-    {
+    if verify_vcs_manifest_sig(manifest, &member.user_public.signing_vk).is_ok() {
         return Ok(());
     }
     for dev in &member.devices {
-        if dev
-            .signing_vk
-            .verify(MANIFEST_SIG_DOMAIN, &msg, &manifest.signature)
-            .is_ok()
-        {
+        if verify_vcs_manifest_sig(manifest, &dev.signing_vk).is_ok() {
             return Ok(());
         }
     }
@@ -689,99 +671,19 @@ fn verify_manifest_signature(
 }
 
 /// Verify a `SignedSocialEvent` against the member's root verifying key or registered device keys.
-///
-/// Mirrors `ng_social::events::canonical_signing_bytes` (where `author_pubkey_hash` precedes
-/// `encrypted_payload`).
 fn verify_social_signature(
     event: &SignedSocialEvent,
     member: &MemberEntry,
 ) -> Result<(), ApiError> {
-    let msg = canonical_social_signing_bytes(
-        event.repo_id,
-        event.epoch,
-        event.seq,
-        event.prev_event_hash,
-        &event.author_pubkey_hash,
-        &event.encrypted_payload,
-    );
-    if member
-        .user_public
-        .signing_vk
-        .verify(SOCIAL_EVENT_SIG_DOMAIN, &msg, &event.signature)
-        .is_ok()
-    {
+    if verify_social_event_sig(event, &member.user_public.signing_vk).is_ok() {
         return Ok(());
     }
     for dev in &member.devices {
-        if dev
-            .signing_vk
-            .verify(SOCIAL_EVENT_SIG_DOMAIN, &msg, &event.signature)
-            .is_ok()
-        {
+        if verify_social_event_sig(event, &dev.signing_vk).is_ok() {
             return Ok(());
         }
     }
     Err(ApiError::BadRequest(
         "invalid social event hybrid signature".into(),
     ))
-}
-
-fn canonical_manifest_signing_bytes(
-    repo_id: Uuid,
-    epoch: u64,
-    seq: u64,
-    prev_state_hash: Option<[u8; 32]>,
-    encrypted_payload: &EncryptedEnvelope,
-    author_pubkey_hash: &[u8; 32],
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(
-        2 + 16 + 8 + 8 + 33 + 27 + 24 + 8 + encrypted_payload.ciphertext.len() + 32,
-    );
-    out.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
-    out.extend_from_slice(repo_id.as_bytes());
-    out.extend_from_slice(&epoch.to_be_bytes());
-    out.extend_from_slice(&seq.to_be_bytes());
-    match prev_state_hash {
-        None => out.push(0),
-        Some(prev) => {
-            out.push(1);
-            out.extend_from_slice(&prev);
-        }
-    }
-    out.extend_from_slice(&encrypted_payload.aad.to_bytes());
-    out.extend_from_slice(&encrypted_payload.nonce);
-    out.extend_from_slice(&(encrypted_payload.ciphertext.len() as u64).to_be_bytes());
-    out.extend_from_slice(&encrypted_payload.ciphertext);
-    out.extend_from_slice(author_pubkey_hash);
-    out
-}
-
-fn canonical_social_signing_bytes(
-    repo_id: Uuid,
-    epoch: u64,
-    seq: u64,
-    prev_event_hash: Option<[u8; 32]>,
-    author_pubkey_hash: &[u8; 32],
-    encrypted_payload: &EncryptedEnvelope,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(
-        2 + 16 + 8 + 8 + 33 + 32 + 27 + 24 + 8 + encrypted_payload.ciphertext.len(),
-    );
-    out.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
-    out.extend_from_slice(repo_id.as_bytes());
-    out.extend_from_slice(&epoch.to_be_bytes());
-    out.extend_from_slice(&seq.to_be_bytes());
-    match prev_event_hash {
-        None => out.push(0),
-        Some(prev) => {
-            out.push(1);
-            out.extend_from_slice(&prev);
-        }
-    }
-    out.extend_from_slice(author_pubkey_hash);
-    out.extend_from_slice(&encrypted_payload.aad.to_bytes());
-    out.extend_from_slice(&encrypted_payload.nonce);
-    out.extend_from_slice(&(encrypted_payload.ciphertext.len() as u64).to_be_bytes());
-    out.extend_from_slice(&encrypted_payload.ciphertext);
-    out
 }

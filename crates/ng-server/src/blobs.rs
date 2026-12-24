@@ -69,18 +69,25 @@ impl BlobStore {
             let _ = tokio::fs::remove_file(&tmp_path).await;
             return Err(io_err(err));
         }
+        if let Err(err) = file.sync_all().await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(io_err(err));
+        }
         drop(file);
 
-        // Preserve immutability if a concurrent writer created the destination first.
-        match tokio::fs::rename(&tmp_path, &full_path).await {
-            Ok(()) => Ok((rel_path, encoded_len)),
+        // Publish atomically and immutably across Unix and Windows without overwriting existing blobs.
+        match tokio::fs::hard_link(&tmp_path, &full_path).await {
+            Ok(()) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                Ok((rel_path, encoded_len))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                Ok((rel_path, encoded_len))
+            }
             Err(err) => {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
-                if tokio::fs::try_exists(&full_path).await.unwrap_or(false) {
-                    Ok((rel_path, encoded_len))
-                } else {
-                    Err(io_err(err))
-                }
+                Err(io_err(err))
             }
         }
     }

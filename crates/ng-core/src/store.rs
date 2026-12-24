@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use ng_crypto::{EpochBundle, RepoPolicy};
+use ng_crypto::{verify_epoch_bundle, CryptoError, EpochBundle, RepoPolicy};
 use ng_social::SignedSocialEvent;
 use ng_sync::LocalStatePin;
 use ng_vcs::SignedManifest;
@@ -144,15 +144,40 @@ pub fn save_repo_state(repo_path: &Path, state: &LocalRepoState) -> Result<(), C
     write_file_atomic(&repo_state_path(repo_path), &bytes)
 }
 
-/// Load [`LocalRepoState`] from `<repo_path>/.netground/repo.bin`.
+/// Load and cryptographically verify [`LocalRepoState`] from `<repo_path>/.netground/repo.bin`.
 pub fn load_repo_state(repo_path: &Path) -> Result<LocalRepoState, CoreError> {
     let path = repo_state_path(repo_path);
     if !path.exists() {
         return Err(CoreError::RepoNotTracked(repo_path.display().to_string()));
     }
     let bytes = std::fs::read(&path)?;
-    postcard::from_bytes::<LocalRepoState>(&bytes)
-        .map_err(|e| CoreError::Store(format!("corrupt repo.bin: {e}")))
+    let state = postcard::from_bytes::<LocalRepoState>(&bytes)
+        .map_err(|e| CoreError::Store(format!("corrupt repo.bin: {e}")))?;
+    if state.epochs.is_empty() {
+        return Err(CoreError::Store(
+            "corrupt repo.bin: repository has no epoch bundles".into(),
+        ));
+    }
+    verify_epoch_chain(state.repo_id, &[], &state.epochs)?;
+    Ok(state)
+}
+
+pub(crate) fn verify_epoch_chain(
+    repo_id: Uuid,
+    existing: &[EpochBundle],
+    incoming: &[EpochBundle],
+) -> Result<(), CoreError> {
+    let mut prev: Option<&EpochBundle> = existing.last();
+    for bundle in incoming {
+        if bundle.repo_id != repo_id {
+            return Err(CoreError::Crypto(CryptoError::InvalidTransition(
+                "epoch bundle repo_id mismatch".into(),
+            )));
+        }
+        verify_epoch_bundle(bundle, prev)?;
+        prev = Some(bundle);
+    }
+    Ok(())
 }
 
 /// Atomically write `bytes` to `path` via a same-directory temp file, fsync, and rename.

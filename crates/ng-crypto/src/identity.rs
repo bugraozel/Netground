@@ -23,9 +23,13 @@ const RECOVERY_HEADER_LEN: usize = 4 + 1 + 4 + 4 + 4 + RECOVERY_SALT_LEN + RECOV
 const RECOVERY_TAG_LEN: usize = 16;
 const RECOVERY_PLAINTEXT_LEN: usize = 64 + 96;
 
-const MAX_RECOVERY_M_COST_KIB: u32 = 1_048_576; // 1 GiB upper safety cap
-const MAX_RECOVERY_T_COST: u32 = 32;
-const MAX_RECOVERY_P_COST: u32 = 16;
+const MIN_RECOVERY_M_COST_KIB: u32 = 8; // Minimum Argon2id memory floor (8 KiB)
+const MIN_RECOVERY_T_COST: u32 = 1;
+const MIN_RECOVERY_P_COST: u32 = 1;
+
+const MAX_RECOVERY_M_COST_KIB: u32 = 262_144; // 256 MiB upper DoS cap
+const MAX_RECOVERY_T_COST: u32 = 10;
+const MAX_RECOVERY_P_COST: u32 = 8;
 
 /// Public identity bundle for a Netground user root identity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,10 +226,8 @@ pub fn format_safety_number(a: &UserPublicBundle, b: &UserPublicBundle) -> Strin
     hasher.finalize_xof().fill(&mut wide);
 
     let mut groups = Vec::with_capacity(12);
-    for chunk in wide.chunks_exact(8) {
-        let mut arr = [0u8; 8];
-        arr.copy_from_slice(chunk);
-        let value = u64::from_be_bytes(arr) % 100_000;
+    for chunk in wide.as_chunks::<8>().0 {
+        let value = u64::from_be_bytes(*chunk) % 100_000;
         groups.push(format!("{value:05}"));
     }
     groups.join(" ")
@@ -249,11 +251,13 @@ impl Argon2Params {
         }
     }
 
-    fn to_argon2_params(&self, enforce_cap: bool) -> Result<Params, CryptoError> {
-        if enforce_cap
-            && (self.m_cost_kib > MAX_RECOVERY_M_COST_KIB
-                || self.t_cost > MAX_RECOVERY_T_COST
-                || self.p_cost > MAX_RECOVERY_P_COST)
+    fn to_argon2_params(&self) -> Result<Params, CryptoError> {
+        if self.m_cost_kib < MIN_RECOVERY_M_COST_KIB
+            || self.m_cost_kib > MAX_RECOVERY_M_COST_KIB
+            || self.t_cost < MIN_RECOVERY_T_COST
+            || self.t_cost > MAX_RECOVERY_T_COST
+            || self.p_cost < MIN_RECOVERY_P_COST
+            || self.p_cost > MAX_RECOVERY_P_COST
         {
             return Err(CryptoError::KdfError);
         }
@@ -274,12 +278,17 @@ impl RecoveryKit {
 
     /// Seal `root` with caller-supplied Argon2id parameters recorded in the
     /// authenticated header so [`RecoveryKit::open`] reads them automatically.
+    ///
+    /// Production callers should prefer [`RecoveryKit::seal`], which unconditionally
+    /// uses the 64 MiB (`t=3, p=1`) defaults. Custom parameters must stay within the
+    /// minimum safety floor (`m >= 8 KiB, t >= 1, p >= 1`) and upper DoS caps
+    /// (`m <= 256 MiB, t <= 10, p <= 8`).
     pub fn seal_with_params(
         root: &UserRootIdentity,
         passphrase: &str,
         params: &Argon2Params,
     ) -> Result<Vec<u8>, CryptoError> {
-        let a2_params = params.to_argon2_params(true)?;
+        let a2_params = params.to_argon2_params()?;
         let mut salt = [0u8; RECOVERY_SALT_LEN];
         let mut nonce_bytes = [0u8; RECOVERY_NONCE_LEN];
         let mut rng = rand::rng();
@@ -326,7 +335,7 @@ impl RecoveryKit {
     /// Open and authenticate a sealed Recovery Kit produced by [`RecoveryKit::seal`]
     /// or [`RecoveryKit::seal_with_params`].
     pub fn open(bytes: &[u8], passphrase: &str) -> Result<UserRootIdentity, CryptoError> {
-        if bytes.len() < RECOVERY_HEADER_LEN + RECOVERY_TAG_LEN {
+        if bytes.len() != RECOVERY_HEADER_LEN + RECOVERY_PLAINTEXT_LEN + RECOVERY_TAG_LEN {
             return Err(CryptoError::RecoveryDecryptFailed);
         }
 
@@ -362,7 +371,7 @@ impl RecoveryKit {
             p_cost,
         };
         let a2_params = params
-            .to_argon2_params(true)
+            .to_argon2_params()
             .map_err(|_| CryptoError::RecoveryDecryptFailed)?;
 
         let key = derive_recovery_key(passphrase, salt, a2_params)
@@ -640,11 +649,35 @@ mod tests {
             CryptoError::RecoveryDecryptFailed
         );
 
-        // Tampered m_cost header (exceeding DoS cap)
+        // Tampered m_cost header (exceeding tightened 256 MiB DoS cap)
         let mut huge_mem = sealed.clone();
-        huge_mem[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
+        huge_mem[5..9].copy_from_slice(&(MAX_RECOVERY_M_COST_KIB + 1).to_le_bytes());
         assert_eq!(
             RecoveryKit::open(&huge_mem, "passphrase").unwrap_err(),
+            CryptoError::RecoveryDecryptFailed
+        );
+
+        // Tampered t_cost header (exceeding tightened cap)
+        let mut huge_t = sealed.clone();
+        huge_t[9..13].copy_from_slice(&(MAX_RECOVERY_T_COST + 1).to_le_bytes());
+        assert_eq!(
+            RecoveryKit::open(&huge_t, "passphrase").unwrap_err(),
+            CryptoError::RecoveryDecryptFailed
+        );
+
+        // Tampered p_cost header (exceeding tightened cap)
+        let mut huge_p = sealed.clone();
+        huge_p[13..17].copy_from_slice(&(MAX_RECOVERY_P_COST + 1).to_le_bytes());
+        assert_eq!(
+            RecoveryKit::open(&huge_p, "passphrase").unwrap_err(),
+            CryptoError::RecoveryDecryptFailed
+        );
+
+        // Trailing byte rejected before running Argon2id
+        let mut with_trailing = sealed.clone();
+        with_trailing.push(0x00);
+        assert_eq!(
+            RecoveryKit::open(&with_trailing, "passphrase").unwrap_err(),
             CryptoError::RecoveryDecryptFailed
         );
 
@@ -671,16 +704,44 @@ mod tests {
         assert!(prod.t_cost >= 3);
         assert!(prod.p_cost >= 1);
 
-        // Invalid custom params rejected
-        let too_small = Argon2Params {
-            m_cost_kib: 1,
-            t_cost: 1,
-            p_cost: 1,
-        };
-        assert_eq!(
-            RecoveryKit::seal_with_params(&alice, "passphrase", &too_small),
-            Err(CryptoError::KdfError)
-        );
+        // Invalid custom params rejected (below floor and above DoS caps)
+        for bad in [
+            Argon2Params {
+                m_cost_kib: 4,
+                t_cost: 1,
+                p_cost: 1,
+            },
+            Argon2Params {
+                m_cost_kib: 64,
+                t_cost: 0,
+                p_cost: 1,
+            },
+            Argon2Params {
+                m_cost_kib: 64,
+                t_cost: 1,
+                p_cost: 0,
+            },
+            Argon2Params {
+                m_cost_kib: MAX_RECOVERY_M_COST_KIB + 1,
+                t_cost: 1,
+                p_cost: 1,
+            },
+            Argon2Params {
+                m_cost_kib: 64,
+                t_cost: MAX_RECOVERY_T_COST + 1,
+                p_cost: 1,
+            },
+            Argon2Params {
+                m_cost_kib: 64,
+                t_cost: 1,
+                p_cost: MAX_RECOVERY_P_COST + 1,
+            },
+        ] {
+            assert_eq!(
+                RecoveryKit::seal_with_params(&alice, "passphrase", &bad),
+                Err(CryptoError::KdfError)
+            );
+        }
     }
 
     #[test]

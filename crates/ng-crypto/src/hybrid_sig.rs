@@ -23,6 +23,12 @@ pub struct HybridVerifyingKey {
 }
 
 impl HybridVerifyingKey {
+    /// Validate that both the Ed25519 and ML-DSA-65 verifying keys decode cleanly.
+    pub fn validate(&self) -> Result<(), CryptoError> {
+        let _ = self.decode_keys()?;
+        Ok(())
+    }
+
     /// Verify a hybrid signature over `BLAKE3(domain || 0x00 || msg)`.
     ///
     /// BOTH Ed25519 (strict) and ML-DSA-65 MUST succeed for this to return `Ok(())`.
@@ -32,11 +38,7 @@ impl HybridVerifyingKey {
         msg: &[u8],
         sig: &HybridSignature,
     ) -> Result<(), CryptoError> {
-        let ed_vk = Ed25519VerifyingKey::from_bytes(&self.ed25519_vk)
-            .map_err(|_| CryptoError::InvalidKeyLength)?;
-        let mldsa_vk_enc = MlDsaEncodedVerifyingKey::<MlDsa65>::try_from(self.mldsa_vk.as_slice())
-            .map_err(|_| CryptoError::InvalidKeyLength)?;
-        let mldsa_vk = MlDsaVerifyingKey::<MlDsa65>::decode(&mldsa_vk_enc);
+        let (ed_vk, mldsa_vk) = self.decode_keys()?;
 
         let ed_sig_bytes: [u8; 64] = sig
             .ed25519_sig
@@ -58,6 +60,22 @@ impl HybridVerifyingKey {
             .verify(&digest, &mldsa_sig)
             .map_err(|_| CryptoError::InvalidSignature)?;
         Ok(())
+    }
+
+    fn decode_keys(
+        &self,
+    ) -> Result<(Ed25519VerifyingKey, MlDsaVerifyingKey<MlDsa65>), CryptoError> {
+        let ed_vk = Ed25519VerifyingKey::from_bytes(&self.ed25519_vk)
+            .map_err(|_| CryptoError::InvalidKeyLength)?;
+        // Reject non-canonical encodings (y >= p) that curve25519-dalek silently reduces mod p,
+        // as well as small-order (weak) points such as the identity point.
+        if ed_vk.as_bytes() != &self.ed25519_vk || ed_vk.is_weak() {
+            return Err(CryptoError::InvalidKeyLength);
+        }
+        let mldsa_vk_enc = MlDsaEncodedVerifyingKey::<MlDsa65>::try_from(self.mldsa_vk.as_slice())
+            .map_err(|_| CryptoError::InvalidKeyLength)?;
+        let mldsa_vk = MlDsaVerifyingKey::<MlDsa65>::decode(&mldsa_vk_enc);
+        Ok((ed_vk, mldsa_vk))
     }
 
     pub(crate) fn feed_canonical_bytes(&self, hasher: &mut blake3::Hasher) {

@@ -9,8 +9,8 @@ use chrono as _;
 pub mod events;
 
 pub use events::{
-    create_signed_event, verify_and_decrypt_event, ReviewStatus, SignedSocialEvent,
-    SocialEventKind, SocialEventPayload, SOCIAL_EVENT_SIG_DOMAIN,
+    create_signed_event, verify_and_decrypt_event, verify_event_signature, ReviewStatus,
+    SignedSocialEvent, SocialEventKind, SocialEventPayload, SOCIAL_EVENT_SIG_DOMAIN,
 };
 
 pub const SOCIAL_PROTOCOL_VERSION: u8 = 1;

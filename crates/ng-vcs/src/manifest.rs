@@ -117,12 +117,11 @@ pub fn create_signed_manifest(
     })
 }
 
-/// Verify the hybrid signature on `manifest`, then authenticate and decrypt its payload.
-pub fn verify_and_decrypt_manifest(
+/// Verify the hybrid Ed25519 + ML-DSA-65 signature over `manifest`'s canonical signing bytes.
+pub fn verify_manifest_signature(
     manifest: &SignedManifest,
-    keys: &HashMap<u64, VcsEpochKey>,
     verifier: &HybridVerifyingKey,
-) -> Result<ManifestPayload, VcsError> {
+) -> Result<(), VcsError> {
     let msg = canonical_signing_bytes(
         manifest.repo_id,
         manifest.epoch,
@@ -132,6 +131,16 @@ pub fn verify_and_decrypt_manifest(
         &manifest.author_pubkey_hash,
     );
     verifier.verify(MANIFEST_SIG_DOMAIN, &msg, &manifest.signature)?;
+    Ok(())
+}
+
+/// Verify the hybrid signature on `manifest`, then authenticate and decrypt its payload.
+pub fn verify_and_decrypt_manifest(
+    manifest: &SignedManifest,
+    keys: &HashMap<u64, VcsEpochKey>,
+    verifier: &HybridVerifyingKey,
+) -> Result<ManifestPayload, VcsError> {
+    verify_manifest_signature(manifest, verifier)?;
 
     let key = keys
         .get(&manifest.epoch)

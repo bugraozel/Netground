@@ -13,6 +13,7 @@ ng-social = { workspace = true }
 ng-sync = { workspace = true }
 async-trait = { workspace = true }
 clap = { workspace = true }
+rpassword = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
