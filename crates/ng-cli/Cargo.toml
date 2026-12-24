@@ -1,0 +1,23 @@
+[package]
+name = "ng-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ng-core = { workspace = true }
+ng-crypto = { workspace = true }
+ng-vcs = { workspace = true }
+ng-social = { workspace = true }
+ng-sync = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+ng-server = { workspace = true }
+tempfile = { workspace = true }

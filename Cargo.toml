@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ng-crypto",
+    "crates/ng-vcs",
+    "crates/ng-social",
+    "crates/ng-sync",
+    "crates/ng-server",
+    "crates/ng-core",
+    "crates/ng-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.95"
+
+[workspace.dependencies]
+# Internal workspace crates
+ng-crypto = { path = "crates/ng-crypto" }
+ng-vcs = { path = "crates/ng-vcs" }
+ng-social = { path = "crates/ng-social" }
+ng-sync = { path = "crates/ng-sync" }
+ng-server = { path = "crates/ng-server" }
+ng-core = { path = "crates/ng-core" }
+
+# Cryptography (Pure Rust)
+ml-kem = { version = "0.3.8", features = ["getrandom", "zeroize"] }
+ml-dsa = { version = "0.1.3", features = ["zeroize"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "getrandom", "zeroize", "serde"] }
+ed25519-dalek = { version = "3.0.0", features = ["rand_core", "zeroize", "serde"] }
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize", "rand_core"] }
+blake3 = { version = "1.8.9", features = ["pure", "zeroize"] }
+argon2 = { version = "0.6.0", features = ["zeroize"] }
+rand = "0.10.5"
+zeroize = { version = "1.9.2", features = ["derive"] }
+
+# Serialization & Error Handling
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+postcard = { version = "1.2.0", features = ["use-std"] }
+thiserror = "2.0.24"
+uuid = { version = "1.30.0", features = ["v4", "serde"] }
+chrono = { version = "0.4.46", features = ["serde"] }
+
+# Async & Networking
+tokio = { version = "1.55.0", features = ["full"] }
+async-trait = "0.1.92"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "json"] }
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+
+# Git (Pure Rust)
+gix = "0.91.0"
+
+# Server & Storage
+axum = { version = "0.8.9", features = ["ws", "macros"] }
+sqlx = { version = "0.9.1", features = ["sqlite", "runtime-tokio", "macros", "migrate", "chrono", "uuid"] }
+
+# OS Keyring & CLI & Testing
+keyring = "3.6.3"
+clap = { version = "4.6.10", features = ["derive"] }
+tempfile = "3.27.0"
