@@ -12,7 +12,7 @@ use ng_crypto::{
 };
 use ng_mcp::{
     bind_http_mcp_server, serve_stdio, AgentTier, EncryptedAuditLog, HttpMcpConfig, McpError,
-    McpPolicyStore, McpRouter, MAX_JSONRPC_FRAME_BYTES, MCP_PROTOCOL_VERSION,
+    McpPolicyStore, McpRouter, MAX_JSONRPC_FRAME_BYTES, MCP_PROTOCOL_VERSION, POLICY_FILE_NAME,
 };
 use ng_social::SignedSocialEvent;
 use ng_sync::{SnapshotRecord, SyncError, SyncTransport};
@@ -252,7 +252,7 @@ impl SyncTransport for MockTransport {
 }
 
 struct TestEnv {
-    _state_dir: TempDir,
+    state_dir: TempDir,
     _repo_dir: TempDir,
     repo_id: Uuid,
     router: Arc<McpRouter<MockTransport>>,
@@ -301,7 +301,7 @@ async fn setup_env(tier: AgentTier, gate: Arc<dyn HumanApprovalGate>) -> TestEnv
     ));
 
     TestEnv {
-        _state_dir: state_dir,
+        state_dir,
         _repo_dir: repo_dir,
         repo_id: created.repo_id,
         router,
@@ -574,6 +574,140 @@ async fn stdio_maps_approval_denied_and_invalid_utf8_cleanly() {
 }
 
 #[tokio::test]
+async fn stdio_protocol_and_policy_boundary_cases() {
+    let env = setup_env(AgentTier::Read, Arc::new(AllowAllGate)).await;
+    let unlisted_repo = Uuid::new_v4();
+
+    let mut input = Vec::new();
+    // Unlisted repo resources/read -> -32001.
+    let read_unlisted = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "resources/read",
+        "params": { "uri": format!("netground://repo/{unlisted_repo}/status") }
+    });
+    input.extend_from_slice(read_unlisted.to_string().as_bytes());
+    input.push(b'\n');
+
+    // Caller-spoofed "task failed:" inside repo_id must still map to -32602 (not -32603).
+    let spoof_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "netground_repo_status",
+            "arguments": { "repo_id": "task failed:" }
+        }
+    });
+    input.extend_from_slice(spoof_req.to_string().as_bytes());
+    input.push(b'\n');
+
+    // String request ID succeeds.
+    input.extend_from_slice(br#"{"jsonrpc":"2.0","id":"str-1","method":"ping"}"#);
+    input.push(b'\n');
+
+    // Explicit "id": null is prohibited by MCP 2025-03-26 -> -32600 with id: null.
+    input.extend_from_slice(br#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#);
+    input.push(b'\n');
+
+    // JSON-RPC batch array is rejected -> -32600.
+    input.extend_from_slice(br#"[{"jsonrpc":"2.0","id":3,"method":"ping"}]"#);
+    input.push(b'\n');
+
+    // Exact MAX_JSONRPC_FRAME_BYTES (2 MiB) valid frame is accepted.
+    let prefix = r#"{"jsonrpc":"2.0","id":42,"method":"ping","params":{"pad":""#;
+    let suffix = r#""}}"#;
+    let pad_len = MAX_JSONRPC_FRAME_BYTES - prefix.len() - suffix.len();
+    let mut exact_frame = String::with_capacity(MAX_JSONRPC_FRAME_BYTES);
+    exact_frame.push_str(prefix);
+    exact_frame.extend(std::iter::repeat_n('a', pad_len));
+    exact_frame.push_str(suffix);
+    assert_eq!(exact_frame.len(), MAX_JSONRPC_FRAME_BYTES);
+    input.extend_from_slice(exact_frame.as_bytes());
+    input.push(b'\n');
+
+    let mut output = Vec::new();
+    serve_stdio(
+        Arc::clone(&env.router),
+        "claude".to_owned(),
+        Cursor::new(input),
+        &mut output,
+    )
+    .await
+    .unwrap();
+
+    let lines: Vec<Value> = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 6);
+
+    assert_eq!(lines[0]["id"], 1);
+    assert_eq!(lines[0]["error"]["code"], -32001);
+
+    assert_eq!(lines[1]["id"], 2);
+    assert_eq!(lines[1]["error"]["code"], -32602);
+
+    assert_eq!(lines[2]["id"], "str-1");
+    assert_eq!(lines[2]["result"], json!({}));
+
+    assert!(lines[3]["id"].is_null());
+    assert_eq!(lines[3]["error"]["code"], -32600);
+
+    assert!(lines[4]["id"].is_null());
+    assert_eq!(lines[4]["error"]["code"], -32600);
+
+    assert_eq!(lines[5]["id"], 42);
+    assert_eq!(lines[5]["result"], json!({}));
+
+    // Hand-edited "admin" policy (InvalidPolicy) must map to -32001 on both tools/call and resources/list.
+    let admin_policy = json!({
+        "version": 1,
+        "agents": [
+            {
+                "agent_id": "claude",
+                "grants": [{ "repo_id": env.repo_id, "tier": "admin" }]
+            }
+        ]
+    });
+    std::fs::write(
+        env.state_dir.path().join(POLICY_FILE_NAME),
+        serde_json::to_vec_pretty(&admin_policy).unwrap(),
+    )
+    .unwrap();
+
+    let mut admin_input = Vec::new();
+    admin_input.extend_from_slice(
+        br#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"netground_repo_list","arguments":{}}}"#,
+    );
+    admin_input.push(b'\n');
+    admin_input.extend_from_slice(br#"{"jsonrpc":"2.0","id":11,"method":"resources/list"}"#);
+    admin_input.push(b'\n');
+
+    let mut admin_output = Vec::new();
+    serve_stdio(
+        Arc::clone(&env.router),
+        "claude".to_owned(),
+        Cursor::new(admin_input),
+        &mut admin_output,
+    )
+    .await
+    .unwrap();
+
+    let admin_lines: Vec<Value> = String::from_utf8(admin_output)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(admin_lines.len(), 2);
+    assert_eq!(admin_lines[0]["id"], 10);
+    assert_eq!(admin_lines[0]["error"]["code"], -32001);
+    assert_eq!(admin_lines[1]["id"], 11);
+    assert_eq!(admin_lines[1]["error"]["code"], -32001);
+}
+
+#[tokio::test]
 async fn http_mcp_rejects_non_loopback_bind_bad_token_and_cross_origin_rebinding() {
     let env = setup_env(AgentTier::Read, Arc::new(AllowAllGate)).await;
 
@@ -615,7 +749,7 @@ async fn http_mcp_rejects_non_loopback_bind_bad_token_and_cross_origin_rebinding
 
     let init_body = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
 
-    // 3. Missing or wrong Bearer token -> 401.
+    // 3. Missing, wrong, empty, or duplicate Bearer token -> 401 with WWW-Authenticate: Bearer.
     let resp = send_raw_http(
         addr,
         "POST",
@@ -625,6 +759,10 @@ async fn http_mcp_rejects_non_loopback_bind_bad_token_and_cross_origin_rebinding
     )
     .await;
     assert_eq!(resp.status, 401);
+    assert_eq!(
+        resp.headers.get("www-authenticate").map(String::as_str),
+        Some("Bearer")
+    );
 
     let resp = send_raw_http(
         addr,
@@ -639,11 +777,53 @@ async fn http_mcp_rejects_non_loopback_bind_bad_token_and_cross_origin_rebinding
     )
     .await;
     assert_eq!(resp.status, 401);
+    assert_eq!(
+        resp.headers.get("www-authenticate").map(String::as_str),
+        Some("Bearer")
+    );
 
-    // 4. Cross-origin / DNS-rebinding Origin headers -> 403.
+    let resp = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Host", &host),
+            ("Authorization", "Bearer "),
+            ("Content-Type", "application/json"),
+        ],
+        init_body,
+    )
+    .await;
+    assert_eq!(resp.status, 401);
+    assert_eq!(
+        resp.headers.get("www-authenticate").map(String::as_str),
+        Some("Bearer")
+    );
+
+    let resp = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Host", &host),
+            ("Authorization", &auth_header),
+            ("Authorization", &auth_header),
+            ("Content-Type", "application/json"),
+        ],
+        init_body,
+    )
+    .await;
+    assert_eq!(resp.status, 401);
+    assert_eq!(
+        resp.headers.get("www-authenticate").map(String::as_str),
+        Some("Bearer")
+    );
+
+    // 4. Cross-origin / DNS-rebinding Origin headers and duplicate Origin -> 403.
     for bad_origin in [
         "https://evil.example",
         "http://localhost.evil.com",
+        "http://127.0.0.1.evil.com",
         "http://127.0.0.1:3000@evil.com",
         "null",
     ] {
@@ -667,7 +847,36 @@ async fn http_mcp_rejects_non_loopback_bind_bad_token_and_cross_origin_rebinding
         );
     }
 
-    // 5. Non-loopback Host headers -> 403.
+    let dup_origin_resp = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Host", &host),
+            ("Origin", &origin),
+            ("Origin", &origin),
+            ("Authorization", &auth_header),
+            ("Content-Type", "application/json"),
+        ],
+        init_body,
+    )
+    .await;
+    assert_eq!(dup_origin_resp.status, 403);
+
+    // 5. Missing or non-loopback Host headers -> 403; IPv6 loopback Host accepted -> 200.
+    let missing_host_resp = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Authorization", &auth_header),
+            ("Content-Type", "application/json"),
+        ],
+        init_body,
+    )
+    .await;
+    assert_eq!(missing_host_resp.status, 403);
+
     for bad_host in ["evil.example", "localhost.evil.com", "127.0.0.2:8080"] {
         let resp = send_raw_http(
             addr,
@@ -687,6 +896,21 @@ async fn http_mcp_rejects_non_loopback_bind_bad_token_and_cross_origin_rebinding
             resp.status
         );
     }
+
+    let ipv6_host = format!("[::1]:{}", addr.port());
+    let ipv6_resp = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Host", &ipv6_host),
+            ("Authorization", &auth_header),
+            ("Content-Type", "application/json"),
+        ],
+        init_body,
+    )
+    .await;
+    assert_eq!(ipv6_resp.status, 200);
 
     // 6. Valid loopback Bearer POST /mcp initialize, tools/list, tools/call, and notification.
     let resp = send_raw_http(

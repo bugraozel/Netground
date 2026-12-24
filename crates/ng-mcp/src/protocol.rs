@@ -132,8 +132,8 @@ fn parse_request_id(obj: &Map<String, Value>) -> Result<Option<Value>, &'static 
         return Ok(None);
     };
     match raw_id {
-        Value::String(_) | Value::Number(_) | Value::Null => Ok(Some(raw_id.clone())),
-        _ => Err("invalid request: 'id' must be a string, number, or null"),
+        Value::String(_) | Value::Number(_) => Ok(Some(raw_id.clone())),
+        _ => Err("invalid request: 'id' must be a string or number"),
     }
 }
 
@@ -278,12 +278,26 @@ fn expect_non_empty_string_param<'a>(
     }
 }
 
+fn is_internal_task_error(msg: &str) -> bool {
+    const INTERNAL_PREFIXES: &[&str] = &[
+        "diff task failed: ",
+        "commit task failed: ",
+        "status task failed: ",
+        "policy task failed: ",
+        "audit task failed: ",
+        "audit verification task failed: ",
+    ];
+    INTERNAL_PREFIXES
+        .iter()
+        .any(|prefix| msg.starts_with(prefix))
+}
+
 fn map_mcp_error(err: McpError) -> (i64, String) {
     let message = err.to_string();
     let code = match err {
         McpError::AccessDenied(_) | McpError::InvalidPolicy(_) => ERR_ACCESS_DENIED,
         McpError::ApprovalDenied => ERR_APPROVAL_DENIED,
-        McpError::Protocol(ref inner) if !inner.contains("task failed:") => ERR_INVALID_PARAMS,
+        McpError::Protocol(ref inner) if !is_internal_task_error(inner) => ERR_INVALID_PARAMS,
         _ => ERR_INTERNAL_ERROR,
     };
     (code, message)
