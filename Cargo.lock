@@ -2778,6 +2778,7 @@ dependencies = [
  "gix",
  "ng-core",
  "ng-crypto",
+ "ng-mcp",
  "ng-server",
  "ng-social",
  "ng-sync",

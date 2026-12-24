@@ -1,18 +1,24 @@
 //! `clap` command definitions and handlers delegating to [`NetgroundClient`].
 
 use std::io::{self, IsTerminal as _, Write as _};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ng_core::{
-    CoreError, DecryptedFeedItem, HumanApprovalGate, MemberInviteBundle, NetgroundClient,
-    RepoPolicyPatch, SecretVault,
+    CoreError, DecryptedFeedItem, HumanApprovalGate, LocalStore, MemberInviteBundle,
+    NetgroundClient, RepoPolicyPatch, SecretVault,
 };
 use ng_crypto::{CodeHistoryPolicy, RepoPolicy, Role, SocialHistoryPolicy};
+use ng_mcp::{
+    bind_http_mcp_server, generate_client_config, merge_json_mcp_config, normalize_agent_id,
+    serve_stdio, AgentTier, AuditDecision, EncryptedAuditLog, HttpMcpConfig, McpClientKind,
+    McpError, McpPolicyStore, McpRouter, DEFAULT_MCP_SERVER_NAME,
+};
 use ng_social::SocialEventKind;
-use ng_sync::HttpWsTransport;
+use ng_sync::{HttpWsTransport, SyncTransport as _};
 use ng_vcs as _;
 use thiserror::Error;
 use uuid::Uuid;
@@ -26,6 +32,8 @@ const RECOVERY_PASSPHRASE_ENV: &str = "NG_RECOVERY_PASSPHRASE";
 pub enum CliError {
     #[error(transparent)]
     Core(#[from] CoreError),
+    #[error(transparent)]
+    Mcp(#[from] McpError),
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("json error: {0}")]
@@ -119,6 +127,11 @@ pub enum Command {
         #[command(subcommand)]
         command: BackupCommand,
     },
+    /// Serve the local policy-gated MCP server, manage agent policies, audit logs, and client configs.
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -153,6 +166,133 @@ pub enum BackupCommand {
     Export(BackupExportArgs),
     /// Restore a `.ngbak` cold backup offline using any active member's Recovery Kit.
     Restore(BackupRestoreArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpCommand {
+    /// Start the local-only MCP server over stdio (default) or loopback HTTP/SSE.
+    Serve(McpServeArgs),
+    /// Print (or safely write/merge into --out) an MCP client configuration snippet with zero secrets.
+    Config(McpConfigArgs),
+    /// Manage per-agent, per-repository MCP authorization grants.
+    Policy {
+        #[command(subcommand)]
+        command: McpPolicyCommand,
+    },
+    /// Decrypt, verify, and display sanitized MCP audit log entries.
+    Audit(McpAuditArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpPolicyCommand {
+    /// Grant or update an agent's access tier on a tracked repository.
+    Grant(McpPolicyGrantArgs),
+    /// Revoke an agent's access grant on a tracked repository.
+    Revoke(McpPolicyRevokeArgs),
+    /// List configured per-agent repository grants.
+    List(McpPolicyListArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct McpServeArgs {
+    /// MCP transport (`stdio` or loopback-only `http`).
+    #[arg(long, value_enum, default_value_t = McpTransportArg::Stdio)]
+    pub transport: McpTransportArg,
+    /// Loopback TCP port for `--transport http` (`0` selects an ephemeral port).
+    #[arg(long, default_value_t = 0)]
+    pub port: u16,
+    /// Calling agent identifier checked against `mcp_policy.json`.
+    #[arg(long, default_value = "default")]
+    pub agent: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum McpTransportArg {
+    Stdio,
+    Http,
+}
+
+#[derive(Debug, Args)]
+pub struct McpConfigArgs {
+    /// Target MCP client format.
+    #[arg(long, value_enum)]
+    pub client: McpClientArg,
+    /// Optional output path to write or safely merge the generated config snippet into.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum McpClientArg {
+    Claude,
+    Codex,
+    Antigravity,
+    Generic,
+}
+
+impl From<McpClientArg> for McpClientKind {
+    fn from(value: McpClientArg) -> Self {
+        match value {
+            McpClientArg::Claude => Self::Claude,
+            McpClientArg::Codex => Self::Codex,
+            McpClientArg::Antigravity => Self::Antigravity,
+            McpClientArg::Generic => Self::Generic,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum AgentTierArg {
+    Read,
+    Draft,
+    WriteGuarded,
+}
+
+impl From<AgentTierArg> for AgentTier {
+    fn from(value: AgentTierArg) -> Self {
+        match value {
+            AgentTierArg::Read => Self::Read,
+            AgentTierArg::Draft => Self::Draft,
+            AgentTierArg::WriteGuarded => Self::WriteGuarded,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct McpPolicyGrantArgs {
+    /// Agent identifier (lowercase ASCII `[a-z0-9._-]`).
+    #[arg(long)]
+    pub agent: String,
+    /// Tracked repository UUID or local repository path.
+    #[arg(long)]
+    pub repo: String,
+    /// Authorization tier (`read`, `draft`, or `write-guarded`; `admin` is forbidden).
+    #[arg(long, value_enum)]
+    pub tier: AgentTierArg,
+}
+
+#[derive(Debug, Args)]
+pub struct McpPolicyRevokeArgs {
+    /// Agent identifier.
+    #[arg(long)]
+    pub agent: String,
+    /// Tracked repository UUID or local repository path.
+    #[arg(long)]
+    pub repo: String,
+}
+
+#[derive(Debug, Args)]
+pub struct McpPolicyListArgs {
+    /// Optional agent identifier filter.
+    #[arg(long)]
+    pub agent: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct McpAuditArgs {
+    /// Maximum number of most-recent audit entries to display.
+    #[arg(long)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -366,7 +506,12 @@ pub enum OnOff {
 }
 
 /// Execute a parsed [`Cli`] command using `ctx` and return formatted human-readable output.
+///
+/// For `ng mcp serve --transport stdio`, callers MUST ensure `ctx.approval_gate` does not read
+/// from process `stdin` (the `ng` binary passes `DenyAllGate` automatically; Phase 3 desktop IPC
+/// will unlock interactive `stdio` approvals).
 pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError> {
+    let explicit_data_dir = cli.data_dir.clone();
     let data_dir = cli.data_dir.unwrap_or_else(|| ctx.default_data_dir.clone());
     let global_server = cli.server;
 
@@ -693,6 +838,234 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
                 ))
             }
         },
+        Command::Mcp { command } => match command {
+            McpCommand::Serve(args) => {
+                let agent_id = normalize_agent_id(&args.agent)?;
+                let raw_server = match global_server {
+                    Some(s) => s,
+                    None => load_server_url(&data_dir)?,
+                };
+                let server_url = normalize_server_url(&raw_server)?;
+                let root_public = ctx
+                    .vault
+                    .load_root_public()?
+                    .ok_or(CoreError::IdentityNotInitialized)?;
+                let device = ctx
+                    .vault
+                    .load_device_identity()?
+                    .ok_or(CoreError::IdentityNotInitialized)?;
+                let transport = HttpWsTransport::new(&server_url);
+                transport
+                    .authenticate(root_public.pubkey_hash(), &device.signing)
+                    .await
+                    .map_err(CoreError::from)?;
+
+                let policy = Arc::new(McpPolicyStore::new(&data_dir));
+                let audit = Arc::new(EncryptedAuditLog::from_device(&data_dir, &device));
+                let router = Arc::new(McpRouter::new(
+                    transport,
+                    Arc::clone(&ctx.vault),
+                    &data_dir,
+                    policy,
+                    audit,
+                    Arc::clone(&ctx.approval_gate),
+                ));
+
+                match args.transport {
+                    McpTransportArg::Stdio => {
+                        let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+                        let stdout = tokio::io::stdout();
+                        serve_stdio(router, agent_id, stdin, stdout).await?;
+                        Ok(String::new())
+                    }
+                    McpTransportArg::Http => {
+                        let bind_addr = SocketAddr::from(([127, 0, 0, 1], args.port));
+                        let (listener, running) = bind_http_mcp_server(
+                            router,
+                            HttpMcpConfig {
+                                bind_addr,
+                                agent_id,
+                            },
+                        )
+                        .await?;
+                        {
+                            let mut stderr = io::stderr();
+                            writeln!(
+                                stderr,
+                                "netground-mcp listening: http://{}/mcp",
+                                running.addr
+                            )?;
+                            writeln!(stderr, "netground-mcp sse: http://{}/mcp/sse", running.addr)?;
+                            writeln!(
+                                stderr,
+                                "netground-mcp bearer_token: {}",
+                                running.bearer_token.as_str()
+                            )?;
+                            stderr.flush()?;
+                        }
+                        axum::serve(listener, running.router)
+                            .with_graceful_shutdown(async {
+                                let _ = tokio::signal::ctrl_c().await;
+                            })
+                            .await?;
+                        Ok(String::new())
+                    }
+                }
+            }
+            McpCommand::Config(args) => {
+                let kind: McpClientKind = args.client.into();
+                let ng_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ng"));
+                let generated = generate_client_config(kind, &ng_bin, explicit_data_dir.as_deref());
+                match args.out {
+                    None => {
+                        let mut stderr = io::stderr();
+                        let _ =
+                            writeln!(stderr, "suggested_path: {}", generated.suggested_path_hint);
+                        Ok(generated.snippet)
+                    }
+                    Some(out_path) => {
+                        let existing = if out_path.exists() {
+                            Some(std::fs::read_to_string(&out_path)?)
+                        } else {
+                            None
+                        };
+                        let content = match kind {
+                            McpClientKind::Claude
+                            | McpClientKind::Antigravity
+                            | McpClientKind::Generic => merge_json_mcp_config(
+                                existing.as_deref(),
+                                DEFAULT_MCP_SERVER_NAME,
+                                &ng_bin,
+                                kind.agent_id(),
+                                explicit_data_dir.as_deref(),
+                            )?,
+                            McpClientKind::Codex => {
+                                if let Some(prev) = existing {
+                                    if codex_config_has_server_section(
+                                        &prev,
+                                        DEFAULT_MCP_SERVER_NAME,
+                                    ) {
+                                        return Err(CliError::InvalidArgument(format!(
+                                            "existing Codex config '{}' already defines [mcp_servers.{DEFAULT_MCP_SERVER_NAME}]; refusing to clobber",
+                                            out_path.display()
+                                        )));
+                                    }
+                                    let mut combined = prev;
+                                    if !combined.is_empty() && !combined.ends_with('\n') {
+                                        combined.push('\n');
+                                    }
+                                    if !combined.is_empty() {
+                                        combined.push('\n');
+                                    }
+                                    combined.push_str(&generated.snippet);
+                                    combined
+                                } else {
+                                    generated.snippet
+                                }
+                            }
+                        };
+                        write_file_atomic(&out_path, content.as_bytes())?;
+                        Ok(format!(
+                            "mcp config written\nclient: {}\nformat: {}\nout: {}\nsuggested_path: {}",
+                            generated.client,
+                            generated.format,
+                            out_path.display(),
+                            generated.suggested_path_hint
+                        ))
+                    }
+                }
+            }
+            McpCommand::Policy { command } => {
+                let sanitize = crate::tty_gate::sanitize_terminal_text;
+                let store = McpPolicyStore::new(&data_dir);
+                match command {
+                    McpPolicyCommand::Grant(args) => {
+                        let repo_id = resolve_repo_id(&args.repo, &data_dir)?;
+                        let agent = normalize_agent_id(&args.agent)?;
+                        let tier: AgentTier = args.tier.into();
+                        store.grant_repo(&agent, repo_id, tier)?;
+                        Ok(format!(
+                            "mcp policy granted\nagent: {}\nrepo_id: {repo_id}\ntier: {tier}",
+                            sanitize(&agent)
+                        ))
+                    }
+                    McpPolicyCommand::Revoke(args) => {
+                        let repo_id = resolve_repo_id(&args.repo, &data_dir)?;
+                        let agent = normalize_agent_id(&args.agent)?;
+                        let removed = store.revoke_repo(&agent, repo_id)?;
+                        if removed {
+                            Ok(format!(
+                                "mcp policy revoked\nagent: {}\nrepo_id: {repo_id}",
+                                sanitize(&agent)
+                            ))
+                        } else {
+                            Ok(format!(
+                                "mcp policy unchanged (no grant found)\nagent: {}\nrepo_id: {repo_id}",
+                                sanitize(&agent)
+                            ))
+                        }
+                    }
+                    McpPolicyCommand::List(args) => {
+                        let policies = store.list_grants(args.agent.as_deref())?;
+                        if policies.is_empty() {
+                            return Ok("(no mcp policy grants)".into());
+                        }
+                        let mut lines = Vec::new();
+                        for policy in policies {
+                            let safe_agent = sanitize(&policy.agent_id);
+                            for grant in policy.grants {
+                                lines.push(format!(
+                                    "agent: {safe_agent} repo_id: {} tier: {}",
+                                    grant.repo_id, grant.tier
+                                ));
+                            }
+                        }
+                        Ok(lines.join("\n"))
+                    }
+                }
+            }
+            McpCommand::Audit(args) => {
+                let sanitize = crate::tty_gate::sanitize_terminal_text;
+                let device = ctx
+                    .vault
+                    .load_device_identity()?
+                    .ok_or(CoreError::IdentityNotInitialized)?;
+                let log = EncryptedAuditLog::from_device(&data_dir, &device);
+                let entries = log.read_all()?;
+                let selected = match args.limit {
+                    Some(limit) => &entries[entries.len().saturating_sub(limit)..],
+                    None => &entries[..],
+                };
+                if selected.is_empty() {
+                    return Ok("(no mcp audit entries)".into());
+                }
+                let mut lines = Vec::with_capacity(selected.len());
+                for entry in selected {
+                    let repo_str = entry
+                        .repo_id
+                        .map_or_else(|| "-".to_owned(), |id| id.to_string());
+                    let decision = match entry.decision {
+                        AuditDecision::Allowed => "Allowed",
+                        AuditDecision::Approved => "Approved",
+                        AuditDecision::DeniedByHuman => "DeniedByHuman",
+                        AuditDecision::BlockedByPolicy => "BlockedByPolicy",
+                        AuditDecision::Failed => "Failed",
+                    };
+                    lines.push(format!(
+                        "#{} ts={} agent={} repo={} tier={} action={} decision={} detail={}",
+                        entry.seq,
+                        entry.timestamp_unix,
+                        sanitize(&entry.agent_id),
+                        repo_str,
+                        sanitize(&entry.required_tier),
+                        sanitize(&entry.action),
+                        decision,
+                        sanitize(&entry.detail),
+                    ));
+                }
+                Ok(lines.join("\n"))
+            }
+        },
     }
 }
 
@@ -983,6 +1356,88 @@ pub fn format_feed_output(
     lines.join("\n")
 }
 
+fn resolve_repo_id(raw: &str, data_dir: &Path) -> Result<Uuid, CliError> {
+    let trimmed = raw.trim();
+    if let Ok(id) = Uuid::parse_str(trimmed) {
+        return Ok(id);
+    }
+    let target_path = Path::new(trimmed);
+    let canonical_target =
+        std::fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf());
+    let store = LocalStore::new(data_dir);
+    for entry in store.list_repos()? {
+        let canonical_entry =
+            std::fs::canonicalize(&entry.local_path).unwrap_or_else(|_| entry.local_path.clone());
+        if canonical_entry == canonical_target {
+            return Ok(entry.repo_id);
+        }
+    }
+    Err(CliError::InvalidArgument(format!(
+        "repository '{trimmed}' is neither a valid UUID nor a tracked repository path in {}",
+        data_dir.display()
+    )))
+}
+
+fn codex_config_has_server_section(existing: &str, server_name: &str) -> bool {
+    let bare_header = format!("[mcp_servers.{server_name}]");
+    let sub_prefix = format!("[mcp_servers.{server_name}.");
+    let dq_header = format!("[mcp_servers.\"{server_name}\"]");
+    let dq_sub_prefix = format!("[mcp_servers.\"{server_name}\".");
+    let sq_header = format!("[mcp_servers.'{server_name}']");
+    let sq_sub_prefix = format!("[mcp_servers.'{server_name}'.");
+    let dotted_assign = format!("mcp_servers.{server_name}");
+    let dotted_sub = format!("mcp_servers.{server_name}.");
+    let quoted_name = format!("\"{server_name}\"");
+    let single_quoted_name = format!("'{server_name}'");
+    let mut in_mcp_servers = false;
+
+    for raw_line in existing.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let without_comment = trimmed
+            .split_once('#')
+            .map_or(trimmed, |(before, _)| before.trim());
+        if without_comment.starts_with('[') {
+            in_mcp_servers = without_comment == "[mcp_servers]";
+            if without_comment == bare_header
+                || without_comment.starts_with(&sub_prefix)
+                || without_comment == dq_header
+                || without_comment.starts_with(&dq_sub_prefix)
+                || without_comment == sq_header
+                || without_comment.starts_with(&sq_sub_prefix)
+            {
+                return true;
+            }
+            continue;
+        }
+        if let Some(after) = trimmed.strip_prefix(&dotted_assign) {
+            if after.trim_start().starts_with('=') {
+                return true;
+            }
+        }
+        if trimmed.starts_with(&dotted_sub) {
+            return true;
+        }
+        if in_mcp_servers {
+            for key in [
+                server_name,
+                quoted_name.as_str(),
+                single_quoted_name.as_str(),
+            ] {
+                if let Some(after) = trimmed.strip_prefix(key) {
+                    let rest = after.trim_start();
+                    if rest.starts_with('=') || rest.starts_with('.') {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
     write_file_atomic_with_mode(path, bytes, None)
 }
@@ -1102,11 +1557,90 @@ mod tests {
                 "--to",
                 "out_dir",
             ],
+            vec!["ng", "mcp", "serve"],
+            vec![
+                "ng",
+                "mcp",
+                "serve",
+                "--transport",
+                "http",
+                "--port",
+                "4242",
+                "--agent",
+                "claude",
+            ],
+            vec!["ng", "mcp", "config", "--client", "claude"],
+            vec![
+                "ng",
+                "mcp",
+                "config",
+                "--client",
+                "codex",
+                "--out",
+                "config.toml",
+            ],
+            vec!["ng", "mcp", "config", "--client", "antigravity"],
+            vec!["ng", "mcp", "config", "--client", "generic"],
+            vec![
+                "ng",
+                "mcp",
+                "policy",
+                "grant",
+                "--agent",
+                "claude",
+                "--repo",
+                &repo_id,
+                "--tier",
+                "write-guarded",
+            ],
+            vec![
+                "ng", "mcp", "policy", "revoke", "--agent", "claude", "--repo", &repo_id,
+            ],
+            vec!["ng", "mcp", "policy", "list", "--agent", "claude"],
+            vec!["ng", "mcp", "audit", "--limit", "10"],
         ];
         for args in cases {
             assert!(
                 Cli::try_parse_from(&args).is_ok(),
                 "failed to parse {args:?}"
+            );
+        }
+
+        // `admin` tier is never grantable via CLI.
+        assert!(Cli::try_parse_from([
+            "ng", "mcp", "policy", "grant", "--agent", "claude", "--repo", &repo_id, "--tier",
+            "admin",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn detects_existing_codex_netground_section_variants() {
+        for existing in [
+            "[mcp_servers.netground]\ncommand = \"ng\"\n",
+            "  [mcp_servers.netground] # comment\n",
+            "[mcp_servers.netground.env]\nFOO = \"1\"\n",
+            "[mcp_servers.\"netground\"]\ncommand = \"ng\"\n",
+            "[mcp_servers.'netground']\ncommand = \"ng\"\n",
+            "mcp_servers.netground = { command = \"ng\" }\n",
+            "[mcp_servers]\nnetground = { command = \"ng\" }\n",
+        ] {
+            assert!(
+                codex_config_has_server_section(existing, "netground"),
+                "expected collision detection for:\n{existing}"
+            );
+        }
+        for safe in [
+            "",
+            "model = \"gpt-5\"\n",
+            "[mcp_servers.other]\ncommand = \"npx\"\n",
+            "# [mcp_servers.netground]\n",
+            "[mcp_servers.netground-dev]\ncommand = \"ng\"\n",
+            "[other]\nnetground = true\n",
+        ] {
+            assert!(
+                !codex_config_has_server_section(safe, "netground"),
+                "unexpected collision detection for:\n{safe}"
             );
         }
     }

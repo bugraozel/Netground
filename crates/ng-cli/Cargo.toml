@@ -11,6 +11,8 @@ ng-crypto = { workspace = true }
 ng-vcs = { workspace = true }
 ng-social = { workspace = true }
 ng-sync = { workspace = true }
+ng-mcp = { workspace = true }
+axum = { workspace = true }
 async-trait = { workspace = true }
 clap = { workspace = true }
 rpassword = { workspace = true }
@@ -23,6 +25,5 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 ng-server = { workspace = true }
-axum = { workspace = true }
 gix = { workspace = true }
 tempfile = { workspace = true }
