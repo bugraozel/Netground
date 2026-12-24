@@ -228,7 +228,7 @@ pub fn checkout_ref_to_worktree(repo_path: &Path, ref_name: &str) -> Result<Stri
     let tree = commit.tree().map_err(|e| VcsError::Git(e.to_string()))?;
 
     let mut files = Vec::new();
-    collect_tree_entries(&repo, tree, &mut files)?;
+    collect_tree_entries(&repo, tree, &mut files, false)?;
 
     for (rel_path, _, _) in &files {
         ensure_no_symlink_components(&workdir, rel_path)?;
@@ -397,6 +397,7 @@ pub(crate) fn collect_tree_entries(
     repo: &gix::Repository,
     root_tree: gix::Tree<'_>,
     out: &mut Vec<(PathBuf, EntryKind, ObjectId)>,
+    include_gitlinks: bool,
 ) -> Result<(), VcsError> {
     let mut stack = vec![(root_tree.id, PathBuf::new(), 0usize)];
     let mut entries_seen = 0usize;
@@ -435,7 +436,11 @@ pub(crate) fn collect_tree_entries(
                     }
                     subtrees.push((entry.oid.to_owned(), rel_path, next_depth));
                 }
-                EntryKind::Commit => {}
+                EntryKind::Commit => {
+                    if include_gitlinks {
+                        out.push((rel_path, kind, entry.oid.to_owned()));
+                    }
+                }
                 EntryKind::Link => {
                     return Err(VcsError::InvalidPath(format!(
                         "symlink entries are not supported during checkout: {name}"

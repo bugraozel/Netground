@@ -511,3 +511,192 @@ fn diff_handles_oversized_worktree_file_without_oom() {
         "expected size-limit notice, got:\n{diff}"
     );
 }
+
+#[test]
+fn diff_skips_unchanged_oversized_tracked_file_without_phantom_diff() {
+    let dir = TempDir::new().unwrap();
+    init_main_repo(dir.path());
+
+    let oversized = vec![b'y'; 16 * 1024 * 1024 + 32];
+    write_file(dir.path(), "huge.bin", &oversized);
+    create_worktree_commit(dir.path(), "init", "Alice", "alice@example.invalid", None)
+        .expect("commit oversized tracked file");
+
+    let status = inspect_repo_status(dir.path()).expect("status");
+    assert!(status.modified.is_empty());
+    assert!(status.untracked.is_empty());
+
+    let diff = compute_repo_diff(dir.path(), None, None).expect("diff");
+    assert_eq!(diff, "", "unchanged oversized file emitted phantom diff");
+}
+
+#[test]
+fn preserves_submodule_gitlink_without_inlining_files() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_main_repo(dir.path());
+
+    let sub_tree = repo.empty_tree().id;
+    let sig = gix::actor::Signature {
+        name: "Alice".into(),
+        email: "alice@example.invalid".into(),
+        time: gix::date::Time {
+            seconds: 1_700_000_000,
+            offset: 0,
+        },
+    };
+    let mut time_buf = Default::default();
+    let sig_ref = sig.to_ref(&mut time_buf);
+    let sub_commit_oid = repo
+        .commit_as(
+            sig_ref,
+            sig_ref,
+            "refs/heads/sub-target",
+            "submodule target commit",
+            sub_tree,
+            Vec::<gix::ObjectId>::new(),
+        )
+        .expect("sub commit")
+        .detach();
+
+    let app_blob = repo.write_blob(b"v1\n").expect("write blob").detach();
+    let mut editor = repo.empty_tree().edit().expect("tree editor");
+    editor
+        .upsert("app.txt", EntryKind::Blob, app_blob)
+        .expect("insert app");
+    editor
+        .upsert("vendor/sub", EntryKind::Commit, sub_commit_oid)
+        .expect("insert gitlink");
+    let root_tree = editor.write().expect("write root tree").detach();
+    repo.commit_as(
+        sig_ref,
+        sig_ref,
+        "refs/heads/main",
+        "with submodule",
+        root_tree,
+        Vec::<gix::ObjectId>::new(),
+    )
+    .expect("commit with submodule");
+
+    write_file(dir.path(), "app.txt", b"v1\n");
+    write_file(dir.path(), "vendor/sub/inside.rs", b"pub fn sub() {}\n");
+
+    let status = inspect_repo_status(dir.path()).expect("status with submodule");
+    assert!(
+        status.modified.is_empty(),
+        "modified: {:?}",
+        status.modified
+    );
+    assert!(status.deleted.is_empty(), "deleted: {:?}", status.deleted);
+    assert!(
+        status.untracked.is_empty(),
+        "untracked: {:?}",
+        status.untracked
+    );
+    assert_eq!(compute_repo_diff(dir.path(), None, None).unwrap(), "");
+
+    let check_gitlink = |oid_hex: &str| {
+        let reopened = gix::open(dir.path()).unwrap();
+        let commit = reopened
+            .find_commit(gix::ObjectId::from_hex(oid_hex.as_bytes()).unwrap())
+            .unwrap();
+        let tree = commit.tree().unwrap();
+        let entry = tree
+            .lookup_entry_by_path("vendor/sub")
+            .unwrap()
+            .expect("gitlink entry must be preserved");
+        assert_eq!(entry.mode().kind(), EntryKind::Commit);
+        assert_eq!(entry.object_id(), sub_commit_oid);
+        assert!(
+            tree.lookup_entry_by_path("vendor/sub/inside.rs")
+                .unwrap()
+                .is_none(),
+            "submodule file must not be inlined"
+        );
+    };
+
+    write_file(dir.path(), "app.txt", b"v2\n");
+    let (partial_oid, partial_count) = create_worktree_commit(
+        dir.path(),
+        "partial",
+        "Alice",
+        "alice@example.invalid",
+        Some(&["app.txt".to_string()]),
+    )
+    .expect("partial commit preserves gitlink");
+    assert_eq!(partial_count, 1);
+    check_gitlink(&partial_oid);
+
+    write_file(dir.path(), "app.txt", b"v3\n");
+    let (full_oid, full_count) =
+        create_worktree_commit(dir.path(), "full", "Alice", "alice@example.invalid", None)
+            .expect("full commit preserves gitlink");
+    assert_eq!(full_count, 1);
+    check_gitlink(&full_oid);
+
+    for bad in ["vendor/sub", "vendor/sub/inside.rs"] {
+        let res = create_worktree_commit(
+            dir.path(),
+            "touch-sub",
+            "Alice",
+            "alice@example.invalid",
+            Some(&[bad.to_string()]),
+        );
+        assert!(
+            matches!(res, Err(VcsError::InvalidPath(_))),
+            "expected InvalidPath for {bad:?}, got {res:?}"
+        );
+    }
+}
+
+#[test]
+fn diff_reports_crlf_to_lf_and_trailing_newline_changes_with_hunk_header() {
+    let dir = TempDir::new().unwrap();
+    init_main_repo(dir.path());
+
+    write_file(dir.path(), "eol.txt", b"foo\r\n");
+    create_worktree_commit(dir.path(), "crlf", "Alice", "alice@example.invalid", None).unwrap();
+
+    write_file(dir.path(), "eol.txt", b"foo\n");
+    let crlf_diff = compute_repo_diff(dir.path(), None, None).unwrap();
+    assert!(
+        crlf_diff.contains("@@ -1,1 +1,1 @@\n-foo\r\n+foo\n"),
+        "expected real CRLF->LF hunk, got: {crlf_diff:?}"
+    );
+    assert!(
+        !crlf_diff.contains("\\ No newline at end of file"),
+        "unexpected no-newline marker in: {crlf_diff:?}"
+    );
+
+    write_file(dir.path(), "eof.txt", b"bar");
+    create_worktree_commit(dir.path(), "no-nl", "Alice", "alice@example.invalid", None).unwrap();
+
+    write_file(dir.path(), "eof.txt", b"bar\n");
+    let eof_diff = compute_repo_diff(dir.path(), None, None).unwrap();
+    assert!(
+        eof_diff.contains("@@ -1,1 +1,1 @@\n-bar\n\\ No newline at end of file\n+bar\n"),
+        "expected hunk header with trailing newline marker, got: {eof_diff:?}"
+    );
+}
+
+#[test]
+fn diff_empty_file_to_multiline_and_back() {
+    let dir = TempDir::new().unwrap();
+    init_main_repo(dir.path());
+
+    write_file(dir.path(), "empty.txt", b"");
+    write_file(dir.path(), "full.txt", b"a\nb\nc\n");
+    create_worktree_commit(dir.path(), "init", "Alice", "alice@example.invalid", None).unwrap();
+
+    write_file(dir.path(), "empty.txt", b"line1\nline2\nline3\n");
+    write_file(dir.path(), "full.txt", b"");
+
+    let diff = compute_repo_diff(dir.path(), None, None).unwrap();
+    assert!(
+        diff.contains("@@ -0,0 +1,3 @@\n+line1\n+line2\n+line3\n"),
+        "expected pure insertion hunk, got: {diff:?}"
+    );
+    assert!(
+        diff.contains("@@ -1,3 +0,0 @@\n-a\n-b\n-c\n"),
+        "expected pure deletion hunk, got: {diff:?}"
+    );
+}

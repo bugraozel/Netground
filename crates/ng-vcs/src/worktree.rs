@@ -46,17 +46,17 @@ pub fn inspect_repo_status(repo_path: &Path) -> Result<RepoWorktreeStatus, VcsEr
     let repo = gix::open(repo_path).map_err(|e| VcsError::Git(e.to_string()))?;
     let workdir = require_workdir(&repo)?.to_owned();
     let head = read_head_state(&repo)?;
-    let head_entries = match head.commit_oid {
-        Some(oid) => load_commit_tree_map(&repo, oid)?,
-        None => BTreeMap::new(),
+    let head_snapshot = match head.commit_oid {
+        Some(oid) => load_commit_tree_snapshot(&repo, oid)?,
+        None => TreeSnapshot::default(),
     };
 
-    let mut wt_files = scan_worktree_files(&workdir, false)?;
+    let mut wt_files = scan_worktree_files(&workdir, &head_snapshot.gitlinks, false)?;
     let mut modified = Vec::new();
     let mut deleted = Vec::new();
 
     let object_hash = repo.object_hash();
-    for (rel, (head_kind, head_oid)) in &head_entries {
+    for (rel, (head_kind, head_oid)) in &head_snapshot.files {
         if let Some(abs_path) = wt_files.remove(rel) {
             if is_worktree_file_modified(&repo, object_hash, &abs_path, *head_kind, *head_oid)? {
                 modified.push(rel.clone());
@@ -91,32 +91,40 @@ pub fn compute_repo_diff(
     target_rev: Option<&str>,
 ) -> Result<String, VcsError> {
     let repo = gix::open(repo_path).map_err(|e| VcsError::Git(e.to_string()))?;
+    let object_hash = repo.object_hash();
 
-    let base_tree = match base_rev {
-        Some(rev) => resolve_rev_to_tree_map(&repo, rev)?,
+    let base_snapshot = match base_rev {
+        Some(rev) => resolve_rev_to_tree_snapshot(&repo, rev)?,
         None => {
             let head = read_head_state(&repo)?;
             match head.commit_oid {
-                Some(oid) => load_commit_tree_map(&repo, oid)?,
-                None => BTreeMap::new(),
+                Some(oid) => load_commit_tree_snapshot(&repo, oid)?,
+                None => TreeSnapshot::default(),
             }
         }
     };
 
-    let (target_tree, target_wt) = match target_rev {
-        Some(rev) => (Some(resolve_rev_to_tree_map(&repo, rev)?), None),
+    let (target_snapshot, target_wt) = match target_rev {
+        Some(rev) => (Some(resolve_rev_to_tree_snapshot(&repo, rev)?), None),
         None => {
             let workdir = require_workdir(&repo)?.to_owned();
-            (None, Some(scan_worktree_files(&workdir, false)?))
+            (
+                None,
+                Some(scan_worktree_files(
+                    &workdir,
+                    &base_snapshot.gitlinks,
+                    false,
+                )?),
+            )
         }
     };
 
     let mut all_paths = BTreeSet::new();
-    for key in base_tree.keys() {
+    for key in base_snapshot.files.keys() {
         all_paths.insert(key.as_str());
     }
-    if let Some(ref tree) = target_tree {
-        for key in tree.keys() {
+    if let Some(ref snapshot) = target_snapshot {
+        for key in snapshot.files.keys() {
             all_paths.insert(key.as_str());
         }
     } else if let Some(ref wt) = target_wt {
@@ -127,10 +135,10 @@ pub fn compute_repo_diff(
 
     let mut writer = DiffWriter::new();
     for rel in all_paths {
-        let base_entry = base_tree.get(rel).copied();
+        let base_entry = base_snapshot.files.get(rel).copied();
 
-        if let Some(ref tree) = target_tree {
-            let tgt_entry = tree.get(rel).copied();
+        if let Some(ref snapshot) = target_snapshot {
+            let tgt_entry = snapshot.files.get(rel).copied();
             if base_entry.map(|(_, oid)| oid) == tgt_entry.map(|(_, oid)| oid) {
                 continue;
             }
@@ -143,6 +151,11 @@ pub fn compute_repo_diff(
             let wt_path = wt.get(rel);
             if base_entry.is_none() && wt_path.is_none() {
                 continue;
+            }
+            if let (Some((base_kind, base_oid)), Some(path)) = (base_entry, wt_path) {
+                if !is_worktree_file_modified(&repo, object_hash, path, base_kind, base_oid)? {
+                    continue;
+                }
             }
             let old_side = load_tree_blob_bounded(&repo, base_entry.map(|(_, oid)| oid))?;
             let new_side = match wt_path {
@@ -182,21 +195,25 @@ pub fn create_worktree_commit(
     let repo = gix::open(repo_path).map_err(|e| VcsError::Git(e.to_string()))?;
     let workdir = require_workdir(&repo)?.to_owned();
     let head = read_head_state(&repo)?;
-    let head_entries = match head.commit_oid {
-        Some(oid) => load_commit_tree_map(&repo, oid)?,
-        None => BTreeMap::new(),
+    let head_snapshot = match head.commit_oid {
+        Some(oid) => load_commit_tree_snapshot(&repo, oid)?,
+        None => TreeSnapshot::default(),
     };
     let object_hash = repo.object_hash();
 
-    let target_entries = match paths {
+    let target_files = match paths {
         None => {
-            let wt_files = scan_worktree_files(&workdir, true)?;
+            let wt_files = scan_worktree_files(&workdir, &head_snapshot.gitlinks, true)?;
             let mut next = BTreeMap::new();
             for (rel, abs_path) in wt_files {
                 let rel_buf = rel_string_to_path(&rel);
                 ensure_no_symlink_components(&workdir, &rel_buf)?;
-                let (kind, oid) =
-                    stage_worktree_file(&repo, object_hash, &abs_path, head_entries.get(&rel))?;
+                let (kind, oid) = stage_worktree_file(
+                    &repo,
+                    object_hash,
+                    &abs_path,
+                    head_snapshot.files.get(&rel),
+                )?;
                 next.insert(rel, (kind, oid));
             }
             next
@@ -204,9 +221,15 @@ pub fn create_worktree_commit(
         Some(raw_paths) => {
             let mut normalized = BTreeSet::new();
             for raw in raw_paths {
-                normalized.insert(validate_and_normalize_rel_path(raw)?);
+                let rel = validate_and_normalize_rel_path(raw)?;
+                if is_under_gitlink(&rel, &head_snapshot.gitlinks) {
+                    return Err(VcsError::InvalidPath(format!(
+                        "cannot modify submodule path: {rel}"
+                    )));
+                }
+                normalized.insert(rel);
             }
-            let mut next = head_entries.clone();
+            let mut next = head_snapshot.files.clone();
             for rel in normalized {
                 let rel_buf = rel_string_to_path(&rel);
                 ensure_no_symlink_components(&workdir, &rel_buf)?;
@@ -227,12 +250,12 @@ pub fn create_worktree_commit(
                             &repo,
                             object_hash,
                             &abs_path,
-                            head_entries.get(&rel),
+                            head_snapshot.files.get(&rel),
                         )?;
                         next.insert(rel, (kind, oid));
                     }
                     Err(err) if err.kind() == ErrorKind::NotFound => {
-                        if head_entries.contains_key(&rel) {
+                        if head_snapshot.files.contains_key(&rel) {
                             next.remove(&rel);
                         } else {
                             return Err(VcsError::InvalidPath(format!(
@@ -247,12 +270,12 @@ pub fn create_worktree_commit(
         }
     };
 
-    let changed_count = count_changed_entries(&head_entries, &target_entries)?;
+    let changed_count = count_changed_entries(&head_snapshot.files, &target_files)?;
     if changed_count == 0 {
         return Err(VcsError::Git("nothing to commit".into()));
     }
 
-    let tree_id = write_tree_recursive(&repo, &target_entries)?;
+    let tree_id = write_tree_recursive(&repo, &target_files, &head_snapshot.gitlinks)?;
 
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -339,10 +362,25 @@ fn read_head_state(repo: &gix::Repository) -> Result<HeadState, VcsError> {
     }
 }
 
-fn resolve_rev_to_tree_map(
+#[derive(Default)]
+struct TreeSnapshot {
+    files: BTreeMap<String, (EntryKind, ObjectId)>,
+    gitlinks: BTreeMap<String, ObjectId>,
+}
+
+fn is_under_gitlink(rel: &str, gitlinks: &BTreeMap<String, ObjectId>) -> bool {
+    gitlinks.keys().any(|g| {
+        rel == g
+            || (rel.len() > g.len()
+                && rel.starts_with(g.as_str())
+                && rel.as_bytes()[g.len()] == b'/')
+    })
+}
+
+fn resolve_rev_to_tree_snapshot(
     repo: &gix::Repository,
     rev: &str,
-) -> Result<BTreeMap<String, (EntryKind, ObjectId)>, VcsError> {
+) -> Result<TreeSnapshot, VcsError> {
     if rev.is_empty() || rev.contains('\0') {
         return Err(VcsError::Git(format!("invalid revision: {rev:?}")));
     }
@@ -353,27 +391,27 @@ fn resolve_rev_to_tree_map(
     let tree = object
         .peel_to_tree()
         .map_err(|e| VcsError::Git(format!("revision {rev:?} is not a commit or tree: {e}")))?;
-    tree_to_map(repo, tree)
+    tree_to_snapshot(repo, tree)
 }
 
-fn load_commit_tree_map(
+fn load_commit_tree_snapshot(
     repo: &gix::Repository,
     commit_oid: ObjectId,
-) -> Result<BTreeMap<String, (EntryKind, ObjectId)>, VcsError> {
+) -> Result<TreeSnapshot, VcsError> {
     let commit = repo
         .find_commit(commit_oid)
         .map_err(|e| VcsError::Git(e.to_string()))?;
     let tree = commit.tree().map_err(|e| VcsError::Git(e.to_string()))?;
-    tree_to_map(repo, tree)
+    tree_to_snapshot(repo, tree)
 }
 
-fn tree_to_map(
+fn tree_to_snapshot(
     repo: &gix::Repository,
     root_tree: gix::Tree<'_>,
-) -> Result<BTreeMap<String, (EntryKind, ObjectId)>, VcsError> {
+) -> Result<TreeSnapshot, VcsError> {
     let mut raw = Vec::new();
-    collect_tree_entries(repo, root_tree, &mut raw)?;
-    let mut map = BTreeMap::new();
+    collect_tree_entries(repo, root_tree, &mut raw, true)?;
+    let mut snapshot = TreeSnapshot::default();
     for (rel_buf, kind, oid) in raw {
         let mut parts = Vec::new();
         for comp in rel_buf.components() {
@@ -383,13 +421,19 @@ fn tree_to_map(
                 .ok_or_else(|| VcsError::InvalidPath("non-UTF-8 path in tree".into()))?;
             parts.push(s);
         }
-        map.insert(parts.join("/"), (kind, oid));
+        let rel = parts.join("/");
+        if kind == EntryKind::Commit {
+            snapshot.gitlinks.insert(rel, oid);
+        } else {
+            snapshot.files.insert(rel, (kind, oid));
+        }
     }
-    Ok(map)
+    Ok(snapshot)
 }
 
 fn scan_worktree_files(
     workdir: &Path,
+    skip_gitlinks: &BTreeMap<String, ObjectId>,
     reject_unsafe: bool,
 ) -> Result<BTreeMap<String, PathBuf>, VcsError> {
     let mut out = BTreeMap::new();
@@ -442,6 +486,9 @@ fn scan_worktree_files(
             }
 
             if meta.is_dir() {
+                if skip_gitlinks.contains_key(&rel) {
+                    continue;
+                }
                 let next_depth = depth + 1;
                 if next_depth > MAX_TREE_DEPTH {
                     return Err(VcsError::InvalidPath(format!(
@@ -450,6 +497,14 @@ fn scan_worktree_files(
                 }
                 subdirs.push((path, rel, next_depth));
             } else if meta.is_file() {
+                if skip_gitlinks.contains_key(&rel) {
+                    if reject_unsafe {
+                        return Err(VcsError::InvalidPath(format!(
+                            "cannot replace submodule gitlink with file: {rel}"
+                        )));
+                    }
+                    continue;
+                }
                 if out.len() >= MAX_TREE_ENTRIES {
                     return Err(VcsError::InvalidPath(format!(
                         "working tree exceeds maximum entry count ({MAX_TREE_ENTRIES})"
@@ -631,16 +686,25 @@ fn count_changed_entries(
 }
 
 enum TreeNode {
-    Blob(EntryKind, ObjectId),
+    Leaf(EntryKind, ObjectId),
     Dir(BTreeMap<String, TreeNode>),
 }
 
 fn write_tree_recursive(
     repo: &gix::Repository,
     files: &BTreeMap<String, (EntryKind, ObjectId)>,
+    gitlinks: &BTreeMap<String, ObjectId>,
 ) -> Result<ObjectId, VcsError> {
     let mut root = BTreeMap::new();
-    for (rel, (kind, oid)) in files {
+    let entries_iter = files
+        .iter()
+        .map(|(rel, (kind, oid))| (rel.as_str(), *kind, *oid))
+        .chain(
+            gitlinks
+                .iter()
+                .map(|(rel, oid)| (rel.as_str(), EntryKind::Commit, *oid)),
+        );
+    for (rel, kind, oid) in entries_iter {
         let segments: Vec<&str> = rel.split('/').collect();
         let mut cursor = &mut root;
         for dir_name in &segments[..segments.len() - 1] {
@@ -649,15 +713,15 @@ fn write_tree_recursive(
                 .or_insert_with(|| TreeNode::Dir(BTreeMap::new()));
             match entry {
                 TreeNode::Dir(children) => cursor = children,
-                TreeNode::Blob(_, _) => {
+                TreeNode::Leaf(_, _) => {
                     return Err(VcsError::InvalidPath(format!(
                         "file/directory conflict at {rel}"
                     )));
                 }
             }
         }
-        let file_name = segments[segments.len() - 1];
-        cursor.insert(file_name.to_owned(), TreeNode::Blob(*kind, *oid));
+        let leaf_name = segments[segments.len() - 1];
+        cursor.insert(leaf_name.to_owned(), TreeNode::Leaf(kind, oid));
     }
     write_tree_node(repo, root)
 }
@@ -669,7 +733,7 @@ fn write_tree_node(
     let mut entries = Vec::with_capacity(children.len());
     for (name, node) in children {
         match node {
-            TreeNode::Blob(kind, oid) => entries.push(Entry {
+            TreeNode::Leaf(kind, oid) => entries.push(Entry {
                 mode: kind.into(),
                 filename: name.into(),
                 oid,
@@ -851,15 +915,21 @@ fn emit_file_diff(writer: &mut DiffWriter, path: &str, old: FileData, new: FileD
             if !writer.push_str(&format!("--- /dev/null\n+++ b/{path}\n")) {
                 return false;
             }
-            let lines: Vec<&str> = new_s.lines().collect();
+            let (lines, trailing_nl) = split_lines_preserving_cr(new_s);
             if lines.is_empty() {
                 return true;
             }
             if !writer.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len())) {
                 return false;
             }
-            for line in lines {
+            for (idx, line) in lines.iter().enumerate() {
                 if !writer.push_str(&format!("+{line}\n")) {
+                    return false;
+                }
+                if !trailing_nl
+                    && idx + 1 == lines.len()
+                    && !writer.push_str("\\ No newline at end of file\n")
+                {
                     return false;
                 }
             }
@@ -869,15 +939,21 @@ fn emit_file_diff(writer: &mut DiffWriter, path: &str, old: FileData, new: FileD
             if !writer.push_str(&format!("--- a/{path}\n+++ /dev/null\n")) {
                 return false;
             }
-            let lines: Vec<&str> = old_s.lines().collect();
+            let (lines, trailing_nl) = split_lines_preserving_cr(old_s);
             if lines.is_empty() {
                 return true;
             }
             if !writer.push_str(&format!("@@ -1,{} +0,0 @@\n", lines.len())) {
                 return false;
             }
-            for line in lines {
+            for (idx, line) in lines.iter().enumerate() {
                 if !writer.push_str(&format!("-{line}\n")) {
+                    return false;
+                }
+                if !trailing_nl
+                    && idx + 1 == lines.len()
+                    && !writer.push_str("\\ No newline at end of file\n")
+                {
                     return false;
                 }
             }
@@ -893,6 +969,19 @@ fn emit_file_diff(writer: &mut DiffWriter, path: &str, old: FileData, new: FileD
     }
 }
 
+fn split_lines_preserving_cr(text: &str) -> (Vec<&str>, bool) {
+    if text.is_empty() {
+        return (Vec::new(), false);
+    }
+    let has_trailing_newline = text.ends_with('\n');
+    let body = if has_trailing_newline {
+        &text[..text.len() - 1]
+    } else {
+        text
+    };
+    (body.split('\n').collect(), has_trailing_newline)
+}
+
 #[derive(Clone, Copy)]
 enum DiffOp<'a> {
     Equal(&'a str),
@@ -901,8 +990,8 @@ enum DiffOp<'a> {
 }
 
 fn emit_unified_hunks(writer: &mut DiffWriter, old_s: &str, new_s: &str) -> bool {
-    let old_lines: Vec<&str> = old_s.lines().collect();
-    let new_lines: Vec<&str> = new_s.lines().collect();
+    let (old_lines, old_trailing) = split_lines_preserving_cr(old_s);
+    let (new_lines, new_trailing) = split_lines_preserving_cr(new_s);
 
     let mut prefix = 0usize;
     while prefix < old_lines.len()
@@ -920,11 +1009,23 @@ fn emit_unified_hunks(writer: &mut DiffWriter, old_s: &str, new_s: &str) -> bool
         suffix += 1;
     }
 
-    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
-    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    let mut old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let mut new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    let trailing_only_change =
+        old_mid.is_empty() && new_mid.is_empty() && old_trailing != new_trailing;
+
+    if trailing_only_change {
+        if suffix > 0 {
+            suffix -= 1;
+        } else {
+            prefix = prefix.saturating_sub(1);
+        }
+        old_mid = &old_lines[prefix..old_lines.len() - suffix];
+        new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    }
 
     if old_mid.is_empty() && new_mid.is_empty() {
-        return writer.push_str("\\ No newline at end of file\n");
+        return true;
     }
 
     let mut ops = Vec::with_capacity(old_lines.len() + new_lines.len());
@@ -932,10 +1033,10 @@ fn emit_unified_hunks(writer: &mut DiffWriter, old_s: &str, new_s: &str) -> bool
         ops.push(DiffOp::Equal(line));
     }
 
-    let cells = old_mid.len().saturating_mul(new_mid.len());
-    if cells <= MAX_LCS_CELLS {
-        let m = old_mid.len();
-        let n = new_mid.len();
+    let m = old_mid.len();
+    let n = new_mid.len();
+    let cells = m.saturating_mul(n);
+    if !trailing_only_change && m > 0 && n > 0 && cells <= MAX_LCS_CELLS {
         let stride = n + 1;
         let mut dp = vec![0u32; (m + 1) * stride];
         for i in (0..m).rev() {
@@ -1053,13 +1154,29 @@ fn emit_unified_hunks(writer: &mut DiffWriter, old_s: &str, new_s: &str) -> bool
         )) {
             return false;
         }
-        for op in &ops[start..end] {
-            let line = match op {
-                DiffOp::Equal(s) => format!(" {s}\n"),
-                DiffOp::Delete(s) => format!("-{s}\n"),
-                DiffOp::Insert(s) => format!("+{s}\n"),
+        for (offset, op) in ops[start..end].iter().enumerate() {
+            let idx = start + offset;
+            let (line, missing_nl) = match op {
+                DiffOp::Equal(s) => (
+                    format!(" {s}\n"),
+                    !old_trailing
+                        && !new_trailing
+                        && old_pos[idx] == old_lines.len()
+                        && new_pos[idx] == new_lines.len(),
+                ),
+                DiffOp::Delete(s) => (
+                    format!("-{s}\n"),
+                    !old_trailing && old_pos[idx] == old_lines.len(),
+                ),
+                DiffOp::Insert(s) => (
+                    format!("+{s}\n"),
+                    !new_trailing && new_pos[idx] == new_lines.len(),
+                ),
             };
             if !writer.push_str(&line) {
+                return false;
+            }
+            if missing_nl && !writer.push_str("\\ No newline at end of file\n") {
                 return false;
             }
         }
