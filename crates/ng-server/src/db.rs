@@ -7,9 +7,8 @@ use ng_crypto::{EpochBundle, Role};
 use ng_social::SignedSocialEvent;
 use ng_sync::SnapshotRecord;
 use ng_vcs::SignedManifest;
-use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{Row, Sqlite, SqlitePool};
+use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use crate::{ApiError, ServerError};
@@ -159,13 +158,11 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) async fn begin_immediate(&self) -> Result<ImmediateTx, ApiError> {
-        let mut conn = self.pool.acquire().await.map_err(db_err)?;
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut *conn)
+    pub(crate) async fn begin_immediate(&self) -> Result<Transaction<'_, Sqlite>, ApiError> {
+        self.pool
+            .begin_with("BEGIN IMMEDIATE")
             .await
-            .map_err(db_err)?;
-        Ok(ImmediateTx { conn: Some(conn) })
+            .map_err(db_err)
     }
 
     /// Register a pseudonymous identity; idempotent only when the verifying key matches byte-for-byte.
@@ -179,17 +176,17 @@ impl Database {
         let existing: Option<Vec<u8>> =
             sqlx::query_scalar("SELECT verifying_key_bytes FROM identities WHERE pubkey_hash = ?1")
                 .bind(pubkey_hash.as_slice())
-                .fetch_optional(tx.conn())
+                .fetch_optional(&mut *tx)
                 .await
                 .map_err(db_err)?;
 
         match existing {
             Some(bytes) if bytes == verifying_key_bytes => {
-                tx.commit().await?;
+                tx.commit().await.map_err(db_err)?;
                 Ok(())
             }
             Some(_) => {
-                tx.rollback().await;
+                let _ = tx.rollback().await;
                 Err(ApiError::Forbidden(
                     "identity already registered with a different verifying key".into(),
                 ))
@@ -201,10 +198,10 @@ impl Database {
                 .bind(pubkey_hash.as_slice())
                 .bind(verifying_key_bytes)
                 .bind(created_at_unix)
-                .execute(tx.conn())
+                .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
-                tx.commit().await?;
+                tx.commit().await.map_err(db_err)?;
                 Ok(())
             }
         }
@@ -331,11 +328,11 @@ impl Database {
         let exists: Option<i64> =
             sqlx::query_scalar("SELECT 1 FROM repos WHERE repo_id = ?1 LIMIT 1")
                 .bind(&repo_id_str)
-                .fetch_optional(tx.conn())
+                .fetch_optional(&mut *tx)
                 .await
                 .map_err(db_err)?;
         if exists.is_some() {
-            tx.rollback().await;
+            let _ = tx.rollback().await;
             return Err(ApiError::Forbidden("repository already exists".into()));
         }
 
@@ -345,7 +342,7 @@ impl Database {
         .bind(&repo_id_str)
         .bind(epoch_i64)
         .bind(now_unix)
-        .execute(tx.conn())
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
 
@@ -356,12 +353,12 @@ impl Database {
         .bind(epoch_i64)
         .bind(bundle_bytes)
         .bind(now_unix)
-        .execute(tx.conn())
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
 
-        replace_repo_members(tx.conn(), &repo_id_str, bundle).await?;
-        tx.commit().await?;
+        replace_repo_members(&mut tx, &repo_id_str, bundle).await?;
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 
@@ -420,32 +417,38 @@ impl Database {
             .bind(&chunk.file_rel_path)
             .bind(size_i64)
             .bind(now_unix)
-            .execute(tx.conn())
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         }
-        tx.commit().await?;
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 
-    pub async fn lookup_blob_rel_path(
+    pub async fn lookup_blob_meta(
         &self,
         repo_id: Uuid,
         blob_id: &[u8; 32],
-    ) -> Result<Option<String>, ApiError> {
-        sqlx::query_scalar(
-            "SELECT file_rel_path FROM blob_chunks WHERE repo_id = ?1 AND blob_id = ?2",
+    ) -> Result<Option<(String, u64)>, ApiError> {
+        let row = sqlx::query(
+            "SELECT file_rel_path, size_bytes FROM blob_chunks WHERE repo_id = ?1 AND blob_id = ?2",
         )
         .bind(repo_id.to_string())
         .bind(blob_id.as_slice())
         .fetch_optional(&self.pool)
         .await
-        .map_err(db_err)
+        .map_err(db_err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let rel_path: String = row.try_get("file_rel_path").map_err(db_err)?;
+        let size_bytes = to_u64(row.try_get::<i64, _>("size_bytes").map_err(db_err)?)?;
+        Ok(Some((rel_path, size_bytes)))
     }
 
     pub async fn commit_epoch(
         &self,
-        tx: &mut ImmediateTx,
+        tx: &mut Transaction<'_, Sqlite>,
         repo_id: Uuid,
         next_epoch: &EpochBundle,
         bundle_bytes: &[u8],
@@ -461,23 +464,23 @@ impl Database {
         .bind(epoch_i64)
         .bind(bundle_bytes)
         .bind(now_unix)
-        .execute(tx.conn())
+        .execute(&mut **tx)
         .await
         .map_err(db_err)?;
 
         sqlx::query("UPDATE repos SET current_epoch = ?1 WHERE repo_id = ?2")
             .bind(epoch_i64)
             .bind(&repo_id_str)
-            .execute(tx.conn())
+            .execute(&mut **tx)
             .await
             .map_err(db_err)?;
 
-        replace_repo_members(tx.conn(), &repo_id_str, next_epoch).await
+        replace_repo_members(tx, &repo_id_str, next_epoch).await
     }
 
     pub async fn commit_manifest(
         &self,
-        tx: &mut ImmediateTx,
+        tx: &mut Transaction<'_, Sqlite>,
         manifest: &SignedManifest,
         state_hash: &[u8; 32],
         manifest_bytes: &[u8],
@@ -496,7 +499,7 @@ impl Database {
         .bind(state_hash.as_slice())
         .bind(manifest_bytes)
         .bind(now_unix)
-        .execute(tx.conn())
+        .execute(&mut **tx)
         .await
         .map_err(db_err)?;
 
@@ -506,7 +509,7 @@ impl Database {
         .bind(seq_i64)
         .bind(state_hash.as_slice())
         .bind(&repo_id_str)
-        .execute(tx.conn())
+        .execute(&mut **tx)
         .await
         .map_err(db_err)?;
         Ok(())
@@ -534,7 +537,7 @@ impl Database {
 
     pub async fn commit_social_event(
         &self,
-        tx: &mut ImmediateTx,
+        tx: &mut Transaction<'_, Sqlite>,
         event: &SignedSocialEvent,
         event_hash: &[u8; 32],
         event_bytes: &[u8],
@@ -553,7 +556,7 @@ impl Database {
         .bind(event_hash.as_slice())
         .bind(event_bytes)
         .bind(now_unix)
-        .execute(tx.conn())
+        .execute(&mut **tx)
         .await
         .map_err(db_err)?;
 
@@ -563,7 +566,7 @@ impl Database {
         .bind(seq_i64)
         .bind(event_hash.as_slice())
         .bind(&repo_id_str)
-        .execute(tx.conn())
+        .execute(&mut **tx)
         .await
         .map_err(db_err)?;
         Ok(())
@@ -597,7 +600,7 @@ impl Database {
 
     pub async fn manifest_exists(
         &self,
-        tx: &mut ImmediateTx,
+        tx: &mut Transaction<'_, Sqlite>,
         repo_id: Uuid,
         manifest_seq: u64,
     ) -> Result<bool, ApiError> {
@@ -606,7 +609,7 @@ impl Database {
             sqlx::query_scalar("SELECT 1 FROM manifests WHERE repo_id = ?1 AND seq = ?2 LIMIT 1")
                 .bind(repo_id.to_string())
                 .bind(seq_i64)
-                .fetch_optional(tx.conn())
+                .fetch_optional(&mut **tx)
                 .await
                 .map_err(db_err)?;
         Ok(found.is_some())
@@ -614,7 +617,7 @@ impl Database {
 
     pub async fn insert_snapshot(
         &self,
-        tx: &mut ImmediateTx,
+        tx: &mut Transaction<'_, Sqlite>,
         snapshot_id: Uuid,
         repo_id: Uuid,
         manifest_seq: u64,
@@ -630,7 +633,7 @@ impl Database {
         .bind(seq_i64)
         .bind(created_at_unix)
         .bind(label_encrypted_bytes)
-        .execute(tx.conn())
+        .execute(&mut **tx)
         .await
         .map_err(db_err)?;
         Ok(())
@@ -667,45 +670,6 @@ impl Database {
             });
         }
         Ok(out)
-    }
-}
-
-/// Guarded SQLite `BEGIN IMMEDIATE` transaction that detaches rather than leaking an open
-/// transaction back into the connection pool if dropped without commit/rollback.
-pub(crate) struct ImmediateTx {
-    conn: Option<PoolConnection<Sqlite>>,
-}
-
-impl ImmediateTx {
-    pub(crate) fn conn(&mut self) -> &mut sqlx::SqliteConnection {
-        self.conn.as_mut().expect("transaction still active")
-    }
-
-    pub(crate) async fn commit(mut self) -> Result<(), ApiError> {
-        let mut conn = self.conn.take().expect("transaction still active");
-        if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
-            if sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
-                conn.detach();
-            }
-            return Err(db_err(err));
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn rollback(mut self) {
-        if let Some(mut conn) = self.conn.take() {
-            if sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
-                conn.detach();
-            }
-        }
-    }
-}
-
-impl Drop for ImmediateTx {
-    fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
-            conn.detach();
-        }
     }
 }
 

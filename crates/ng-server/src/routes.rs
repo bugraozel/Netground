@@ -1,5 +1,7 @@
 //! REST route handlers enforcing auth, roles, Hybrid PQC verification, and atomic CAS.
 
+use std::collections::HashSet;
+
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, StatusCode};
@@ -22,7 +24,7 @@ use uuid::Uuid;
 
 use crate::auth::{self, AuthenticatedUser};
 use crate::db::{load_repo_access_on, BlobChunkMeta};
-use crate::{now_unix, ApiError, AppState};
+use crate::{now_unix, ApiError, AppState, MAX_BLOB_BATCH_BYTES};
 
 const MAX_BLOBS_PER_REQUEST: usize = 1024;
 const MAX_BLOB_ENVELOPE_OVERHEAD: usize = 1024;
@@ -112,44 +114,27 @@ pub async fn push_epoch(
     }
 
     let mut tx = state.db.begin_immediate().await?;
-    let Some(access) = load_repo_access_on(tx.conn(), repo_id, &user.pubkey_hash).await? else {
-        tx.rollback().await;
+    let Some(access) = load_repo_access_on(&mut tx, repo_id, &user.pubkey_hash).await? else {
         return Err(ApiError::NotFound);
     };
-    if let Err(err) = require_role(&access.latest_epoch, access.role, &user, &[Role::Admin]) {
-        tx.rollback().await;
-        return Err(err);
-    }
+    require_role(&access.latest_epoch, access.role, &user, &[Role::Admin])?;
     if req.expected_epoch != access.repo.current_epoch {
-        let server_seq = access.repo.current_epoch;
-        tx.rollback().await;
-        return Err(ApiError::Conflict { server_seq });
+        return Err(ApiError::Conflict {
+            server_seq: access.repo.current_epoch,
+        });
     }
-    if let Err(e) = verify_epoch_bundle(&req.next_epoch, Some(&access.latest_epoch)) {
-        tx.rollback().await;
-        return Err(ApiError::BadRequest(format!(
-            "invalid epoch transition: {e}"
-        )));
-    }
+    verify_epoch_bundle(&req.next_epoch, Some(&access.latest_epoch))
+        .map_err(|e| ApiError::BadRequest(format!("invalid epoch transition: {e}")))?;
 
-    let bundle_bytes = match postcard::to_stdvec(&req.next_epoch) {
-        Ok(b) => b,
-        Err(e) => {
-            tx.rollback().await;
-            return Err(ApiError::Internal(format!(
-                "failed to encode epoch bundle: {e}"
-            )));
-        }
-    };
-    if let Err(err) = state
+    let bundle_bytes = postcard::to_stdvec(&req.next_epoch)
+        .map_err(|e| ApiError::Internal(format!("failed to encode epoch bundle: {e}")))?;
+    state
         .db
         .commit_epoch(&mut tx, repo_id, &req.next_epoch, &bundle_bytes, now_unix())
+        .await?;
+    tx.commit()
         .await
-    {
-        tx.rollback().await;
-        return Err(err);
-    }
-    tx.commit().await?;
+        .map_err(|e| ApiError::Internal(format!("database error: {e}")))?;
 
     state.signals.publish(RepoSignal {
         repo_id,
@@ -248,9 +233,24 @@ pub async fn download_blobs(
         return Err(ApiError::BadRequest("too many blob_ids requested".into()));
     }
 
-    let mut chunks = Vec::with_capacity(req.blob_ids.len());
+    let mut seen = HashSet::with_capacity(req.blob_ids.len());
+    let mut chunks = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let max_bytes = MAX_BLOB_BATCH_BYTES as u64;
+
     for blob_id in &req.blob_ids {
-        if let Some(rel_path) = state.db.lookup_blob_rel_path(repo_id, blob_id).await? {
+        if !seen.insert(*blob_id) {
+            continue;
+        }
+        if let Some((rel_path, size_bytes)) = state.db.lookup_blob_meta(repo_id, blob_id).await? {
+            total_bytes = total_bytes
+                .checked_add(size_bytes)
+                .filter(|&n| n <= max_bytes)
+                .ok_or_else(|| {
+                    ApiError::BadRequest(
+                        "requested blob batch exceeds 32 MiB response limit".into(),
+                    )
+                })?;
             let chunk = state.blobs.get_chunk(repo_id, blob_id, &rel_path).await?;
             chunks.push(chunk);
         }
@@ -258,6 +258,11 @@ pub async fn download_blobs(
 
     let encoded = postcard::to_stdvec(&chunks)
         .map_err(|e| ApiError::Internal(format!("failed to encode blob response: {e}")))?;
+    if encoded.len() > MAX_BLOB_BATCH_BYTES {
+        return Err(ApiError::BadRequest(
+            "requested blob batch exceeds 32 MiB response limit".into(),
+        ));
+    }
     let mut resp = (StatusCode::OK, encoded).into_response();
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(BLOB_CONTENT_TYPE));
@@ -294,75 +299,58 @@ pub async fn push_manifest(
     }
 
     let mut tx = state.db.begin_immediate().await?;
-    let Some(access) = load_repo_access_on(tx.conn(), repo_id, &user.pubkey_hash).await? else {
-        tx.rollback().await;
+    let Some(access) = load_repo_access_on(&mut tx, repo_id, &user.pubkey_hash).await? else {
         return Err(ApiError::NotFound);
     };
-    let member = match require_role(
+    let member = require_role(
         &access.latest_epoch,
         access.role,
         &user,
         &[Role::Admin, Role::Member],
-    ) {
-        Ok(m) => m,
-        Err(err) => {
-            tx.rollback().await;
-            return Err(err);
-        }
-    };
+    )?;
     if manifest.epoch > access.repo.current_epoch {
-        tx.rollback().await;
         return Err(ApiError::BadRequest(
             "manifest epoch exceeds repository current epoch".into(),
         ));
     }
-    if let Err(err) = verify_manifest_signature(manifest, member) {
-        tx.rollback().await;
-        return Err(err);
+    if manifest.epoch < access.repo.current_epoch {
+        return Err(ApiError::Conflict {
+            server_seq: access.repo.current_manifest_seq,
+        });
     }
+    verify_manifest_signature(manifest, member)?;
 
     if req.expected_seq != access.repo.current_manifest_seq {
-        let server_seq = access.repo.current_manifest_seq;
-        tx.rollback().await;
-        return Err(ApiError::Conflict { server_seq });
+        return Err(ApiError::Conflict {
+            server_seq: access.repo.current_manifest_seq,
+        });
     }
-    let Some(expected_next_seq) = access.repo.current_manifest_seq.checked_add(1) else {
-        tx.rollback().await;
-        return Err(ApiError::BadRequest("manifest sequence overflow".into()));
-    };
+    let expected_next_seq = access
+        .repo
+        .current_manifest_seq
+        .checked_add(1)
+        .ok_or_else(|| ApiError::BadRequest("manifest sequence overflow".into()))?;
     if manifest.seq != expected_next_seq {
-        tx.rollback().await;
         return Err(ApiError::BadRequest(format!(
-            "manifest seq must equal {}",
-            expected_next_seq
+            "manifest seq must equal {expected_next_seq}"
         )));
     }
     if manifest.prev_state_hash != access.repo.latest_manifest_hash {
-        tx.rollback().await;
         return Err(ApiError::BadRequest(
             "manifest prev_state_hash does not match server head".into(),
         ));
     }
 
     let state_hash = manifest.state_hash();
-    let manifest_bytes = match postcard::to_stdvec(manifest) {
-        Ok(b) => b,
-        Err(e) => {
-            tx.rollback().await;
-            return Err(ApiError::Internal(format!(
-                "failed to encode manifest: {e}"
-            )));
-        }
-    };
-    if let Err(err) = state
+    let manifest_bytes = postcard::to_stdvec(manifest)
+        .map_err(|e| ApiError::Internal(format!("failed to encode manifest: {e}")))?;
+    state
         .db
         .commit_manifest(&mut tx, manifest, &state_hash, &manifest_bytes, now_unix())
+        .await?;
+    tx.commit()
         .await
-    {
-        tx.rollback().await;
-        return Err(err);
-    }
-    tx.commit().await?;
+        .map_err(|e| ApiError::Internal(format!("database error: {e}")))?;
 
     state.signals.publish(RepoSignal {
         repo_id,
@@ -413,75 +401,58 @@ pub async fn push_social(
     }
 
     let mut tx = state.db.begin_immediate().await?;
-    let Some(access) = load_repo_access_on(tx.conn(), repo_id, &user.pubkey_hash).await? else {
-        tx.rollback().await;
+    let Some(access) = load_repo_access_on(&mut tx, repo_id, &user.pubkey_hash).await? else {
         return Err(ApiError::NotFound);
     };
-    let member = match require_role(
+    let member = require_role(
         &access.latest_epoch,
         access.role,
         &user,
         &[Role::Admin, Role::Member],
-    ) {
-        Ok(m) => m,
-        Err(err) => {
-            tx.rollback().await;
-            return Err(err);
-        }
-    };
+    )?;
     if event.epoch > access.repo.current_epoch {
-        tx.rollback().await;
         return Err(ApiError::BadRequest(
             "social event epoch exceeds repository current epoch".into(),
         ));
     }
-    if let Err(err) = verify_social_signature(event, member) {
-        tx.rollback().await;
-        return Err(err);
+    if event.epoch < access.repo.current_epoch {
+        return Err(ApiError::Conflict {
+            server_seq: access.repo.current_social_seq,
+        });
     }
+    verify_social_signature(event, member)?;
 
     if req.expected_seq != access.repo.current_social_seq {
-        let server_seq = access.repo.current_social_seq;
-        tx.rollback().await;
-        return Err(ApiError::Conflict { server_seq });
+        return Err(ApiError::Conflict {
+            server_seq: access.repo.current_social_seq,
+        });
     }
-    let Some(expected_next_seq) = access.repo.current_social_seq.checked_add(1) else {
-        tx.rollback().await;
-        return Err(ApiError::BadRequest("social sequence overflow".into()));
-    };
+    let expected_next_seq = access
+        .repo
+        .current_social_seq
+        .checked_add(1)
+        .ok_or_else(|| ApiError::BadRequest("social sequence overflow".into()))?;
     if event.seq != expected_next_seq {
-        tx.rollback().await;
         return Err(ApiError::BadRequest(format!(
-            "social event seq must equal {}",
-            expected_next_seq
+            "social event seq must equal {expected_next_seq}"
         )));
     }
     if event.prev_event_hash != access.repo.latest_social_hash {
-        tx.rollback().await;
         return Err(ApiError::BadRequest(
             "social event prev_event_hash does not match server head".into(),
         ));
     }
 
     let event_hash = event.event_hash();
-    let event_bytes = match postcard::to_stdvec(event) {
-        Ok(b) => b,
-        Err(e) => {
-            tx.rollback().await;
-            return Err(ApiError::Internal(format!(
-                "failed to encode social event: {e}"
-            )));
-        }
-    };
-    if let Err(err) = state
+    let event_bytes = postcard::to_stdvec(event)
+        .map_err(|e| ApiError::Internal(format!("failed to encode social event: {e}")))?;
+    state
         .db
         .commit_social_event(&mut tx, event, &event_hash, &event_bytes, now_unix())
+        .await?;
+    tx.commit()
         .await
-    {
-        tx.rollback().await;
-        return Err(err);
-    }
-    tx.commit().await?;
+        .map_err(|e| ApiError::Internal(format!("database error: {e}")))?;
 
     state.signals.publish(RepoSignal {
         repo_id,
@@ -523,22 +494,23 @@ pub async fn create_snapshot(
         ));
     }
 
+    if i64::try_from(req.manifest_seq).is_err() {
+        return Err(ApiError::BadRequest(
+            "manifest_seq exceeds SQLite i64 range".into(),
+        ));
+    }
+
     let mut tx = state.db.begin_immediate().await?;
-    let Some(access) = load_repo_access_on(tx.conn(), repo_id, &user.pubkey_hash).await? else {
-        tx.rollback().await;
+    let Some(access) = load_repo_access_on(&mut tx, repo_id, &user.pubkey_hash).await? else {
         return Err(ApiError::NotFound);
     };
-    if let Err(err) = require_role(
+    require_role(
         &access.latest_epoch,
         access.role,
         &user,
         &[Role::Admin, Role::Member],
-    ) {
-        tx.rollback().await;
-        return Err(err);
-    }
+    )?;
     if req.label_encrypted.aad.epoch > access.repo.current_epoch {
-        tx.rollback().await;
         return Err(ApiError::BadRequest(
             "snapshot label epoch exceeds repository current epoch".into(),
         ));
@@ -548,22 +520,14 @@ pub async fn create_snapshot(
         .manifest_exists(&mut tx, repo_id, req.manifest_seq)
         .await?
     {
-        tx.rollback().await;
         return Err(ApiError::NotFound);
     }
 
     let snapshot_id = Uuid::new_v4();
     let created_at_unix = now_unix();
-    let label_bytes = match postcard::to_stdvec(&req.label_encrypted) {
-        Ok(b) => b,
-        Err(e) => {
-            tx.rollback().await;
-            return Err(ApiError::Internal(format!(
-                "failed to encode snapshot label: {e}"
-            )));
-        }
-    };
-    if let Err(err) = state
+    let label_bytes = postcard::to_stdvec(&req.label_encrypted)
+        .map_err(|e| ApiError::Internal(format!("failed to encode snapshot label: {e}")))?;
+    state
         .db
         .insert_snapshot(
             &mut tx,
@@ -573,12 +537,10 @@ pub async fn create_snapshot(
             created_at_unix,
             &label_bytes,
         )
+        .await?;
+    tx.commit()
         .await
-    {
-        tx.rollback().await;
-        return Err(err);
-    }
-    tx.commit().await?;
+        .map_err(|e| ApiError::Internal(format!("database error: {e}")))?;
 
     state.signals.publish(RepoSignal {
         repo_id,

@@ -57,6 +57,14 @@ impl SignalHub {
             }
         }
     }
+
+    #[cfg(test)]
+    fn channel_count(&self) -> usize {
+        self.channels
+            .lock()
+            .expect("signal hub mutex poisoned")
+            .len()
+    }
 }
 
 /// Authenticate bearer token and verify active membership BEFORE upgrading to WebSocket.
@@ -76,6 +84,7 @@ pub async fn ws_handler(
     let rx = state.signals.subscribe(repo_id);
 
     if let Err(err) = ensure_active_member(&state, repo_id, &user).await {
+        drop(rx);
         state.signals.maybe_prune(repo_id);
         return err.into_response();
     }
@@ -163,4 +172,87 @@ async fn handle_socket(
 
     drop(rx);
     state.signals.maybe_prune(repo_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::routing::get;
+    use axum::Router;
+    use ng_crypto::{create_initial_epoch, DeviceIdentity, RepoPolicy, UserRootIdentity};
+    use ng_sync::{HttpWsTransport, SyncError, ROUTE_WS_REPO};
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::blobs::BlobStore;
+    use crate::db::Database;
+
+    #[tokio::test]
+    async fn rejected_ws_upgrade_does_not_leak_signal_hub_channels() {
+        let tmp = TempDir::new().unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let signals = SignalHub::new();
+        let state = AppState {
+            db: db.clone(),
+            blobs: BlobStore::new(tmp.path().to_path_buf()),
+            signals: signals.clone(),
+            registration_invite_code: Arc::new(None),
+        };
+
+        let alice = UserRootIdentity::generate();
+        let alice_dev = DeviceIdentity::generate();
+        let outsider = UserRootIdentity::generate();
+        let repo_id = Uuid::new_v4();
+        let (e0, _, _) =
+            create_initial_epoch(repo_id, &alice, &alice_dev, RepoPolicy::default()).unwrap();
+        let e0_bytes = postcard::to_stdvec(&e0).unwrap();
+        db.create_repo(&e0, &e0_bytes, 0).await.unwrap();
+
+        let outsider_vk = postcard::to_stdvec(outsider.signing.verifying_key()).unwrap();
+        db.register_identity(&outsider.pubkey_hash(), &outsider_vk, 0)
+            .await
+            .unwrap();
+        let token = "outsider-token".to_string();
+        let token_hash = *blake3::hash(token.as_bytes()).as_bytes();
+        db.store_session(
+            &token_hash,
+            &outsider.pubkey_hash(),
+            crate::now_unix() + 60,
+            crate::now_unix(),
+        )
+        .await
+        .unwrap();
+
+        let router = Router::new()
+            .route(ROUTE_WS_REPO, get(ws_handler))
+            .with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = HttpWsTransport::new(format!("http://{addr}"));
+        client.set_token(token).await;
+
+        assert_eq!(
+            client.subscribe_repo_signals(repo_id).await.unwrap_err(),
+            SyncError::Forbidden
+        );
+        assert_eq!(signals.channel_count(), 0);
+
+        // Non-existent repo (404) must also leave zero entries.
+        assert_eq!(
+            client
+                .subscribe_repo_signals(Uuid::new_v4())
+                .await
+                .unwrap_err(),
+            SyncError::NotFound
+        );
+        assert_eq!(signals.channel_count(), 0);
+
+        handle.abort();
+    }
 }

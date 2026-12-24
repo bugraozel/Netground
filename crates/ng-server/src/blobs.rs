@@ -2,11 +2,13 @@
 
 use std::path::PathBuf;
 
-use ng_vcs::EncryptedBlobChunk;
+use ng_vcs::{EncryptedBlobChunk, MAX_CHUNK_BYTES};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use crate::{hex_encode, ApiError};
+
+const MAX_STORED_CHUNK_FILE_BYTES: u64 = (MAX_CHUNK_BYTES + 2048) as u64;
 
 /// Filesystem store holding opaque `postcard`-encoded [`EncryptedBlobChunk`] files.
 #[derive(Clone, Debug)]
@@ -97,6 +99,12 @@ impl BlobStore {
             ));
         }
         let full_path = self.root_dir.join(&expected);
+        let meta = tokio::fs::metadata(&full_path).await.map_err(io_err)?;
+        if meta.len() > MAX_STORED_CHUNK_FILE_BYTES {
+            return Err(ApiError::Internal(
+                "stored blob chunk exceeds maximum permitted size".into(),
+            ));
+        }
         let bytes = tokio::fs::read(&full_path).await.map_err(io_err)?;
         let chunk: EncryptedBlobChunk = postcard::from_bytes(&bytes)
             .map_err(|e| ApiError::Internal(format!("corrupt stored blob chunk: {e}")))?;

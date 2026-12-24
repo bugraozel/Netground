@@ -31,7 +31,7 @@ pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_AUTH_BODY_BYTES: usize = 64 * 1024;
 const MAX_DEFAULT_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EPOCH_OR_MANIFEST_BODY_BYTES: usize = 8 * 1024 * 1024;
-const MAX_BLOB_UPLOAD_BODY_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_BLOB_BATCH_BYTES: usize = 32 * 1024 * 1024;
 
 /// Configuration for running `ng-server` standalone or embedded in tests.
 #[derive(Clone, Debug)]
@@ -129,7 +129,7 @@ pub async fn build_router(config: ServerConfig) -> Result<Router, ServerError> {
         )
         .route(
             ROUTE_REPO_BLOBS,
-            post(routes::upload_blobs).layer(DefaultBodyLimit::max(MAX_BLOB_UPLOAD_BODY_BYTES)),
+            post(routes::upload_blobs).layer(DefaultBodyLimit::max(MAX_BLOB_BATCH_BYTES)),
         )
         .route(ROUTE_REPO_BLOBS_DOWNLOAD, post(routes::download_blobs))
         .route(

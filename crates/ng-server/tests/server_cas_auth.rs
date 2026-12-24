@@ -246,8 +246,8 @@ async fn server_enforces_pqc_auth_cas_conflict_and_revocation() {
     )];
     let (e2, vcs2, soc2) = rotate_epoch(
         &e1,
-        &[vcs0, vcs1],
-        &[soc0, soc1],
+        &[vcs0, vcs1.clone()],
+        &[soc0, soc1.clone()],
         members_e2,
         RepoPolicy::default(),
         &alice_root.signing,
@@ -314,7 +314,55 @@ async fn server_enforces_pqc_auth_cas_conflict_and_revocation() {
         SyncError::Forbidden
     );
 
-    // Alice can still push cleanly after Bob's revocation.
+    // Even an active Admin cannot push post-revocation manifest or social event under stale epoch 1.
+    let stale_m2_alice = create_signed_manifest(
+        repo_id,
+        &vcs1,
+        2,
+        Some(m1_alice.state_hash()),
+        &ManifestPayload {
+            repo_name: "secret-app".into(),
+            refs: BTreeMap::from([("refs/heads/main".into(), "d".repeat(40))]),
+            pack_manifest: vec![],
+        },
+        &alice_root.signing,
+        alice_root.pubkey_hash(),
+    )
+    .unwrap();
+    assert_eq!(
+        alice
+            .push_manifest_cas(1, &stale_m2_alice)
+            .await
+            .unwrap_err(),
+        SyncError::ConflictRequiresFetch { server_seq: 1 }
+    );
+
+    let stale_s2_alice = create_signed_event(
+        repo_id,
+        &soc1,
+        2,
+        Some(s1_alice.event_hash()),
+        &SocialEventPayload {
+            author_display_hint: "alice".into(),
+            created_at_unix: 1_766_580_015,
+            kind: SocialEventKind::ChatNote {
+                message: "stale epoch ping".into(),
+                mentions: vec![],
+            },
+        },
+        &alice_root.signing,
+        alice_root.pubkey_hash(),
+    )
+    .unwrap();
+    assert_eq!(
+        alice
+            .push_social_event(1, &stale_s2_alice)
+            .await
+            .unwrap_err(),
+        SyncError::ConflictRequiresFetch { server_seq: 1 }
+    );
+
+    // Alice can still push cleanly under current epoch 2 after Bob's revocation.
     let m2_alice = create_signed_manifest(
         repo_id,
         &vcs2,
@@ -337,6 +385,28 @@ async fn server_enforces_pqc_auth_cas_conflict_and_revocation() {
         alice.fetch_latest_manifest(repo_id).await.unwrap(),
         Some(m2_alice)
     );
+
+    let s2_alice = create_signed_event(
+        repo_id,
+        &soc2,
+        2,
+        Some(s1_alice.event_hash()),
+        &SocialEventPayload {
+            author_display_hint: "alice".into(),
+            created_at_unix: 1_766_580_020,
+            kind: SocialEventKind::ChatNote {
+                message: "epoch 2 ping".into(),
+                mentions: vec![],
+            },
+        },
+        &alice_root.signing,
+        alice_root.pubkey_hash(),
+    )
+    .unwrap();
+    alice
+        .push_social_event(1, &s2_alice)
+        .await
+        .expect("alice social seq=2");
 
     handle.abort();
 }
@@ -798,6 +868,37 @@ async fn server_blob_roundtrip_cross_repo_isolation_snapshots_and_ws() {
         .expect("download blobs");
     assert_eq!(downloaded, chunks);
 
+    // Duplicate blob_ids in download request must be deduplicated while preserving first-seen order.
+    let dup_ids = vec![ids[0], ids[0], ids[1], ids[0], ids[1]];
+    let deduped = alice
+        .download_blobs(repo_a, &dup_ids)
+        .await
+        .expect("deduped download blobs");
+    assert_eq!(deduped, chunks);
+
+    // Aggregate download response > 32 MiB must be rejected cleanly with 400 Bad Request.
+    let mut big_ids = Vec::with_capacity(33);
+    let mut big_chunks = Vec::with_capacity(33);
+    for i in 0u8..33 {
+        let mut block = vec![i; MAX_CHUNK_BYTES];
+        block[0] = i;
+        let (c_ids, c_chunks) = split_and_encrypt_pack(repo_a, &vcs_a0, &block).unwrap();
+        big_ids.extend(c_ids);
+        big_chunks.extend(c_chunks);
+    }
+    alice
+        .upload_blobs(repo_a, &big_chunks[..17])
+        .await
+        .expect("upload first 17 MiB");
+    alice
+        .upload_blobs(repo_a, &big_chunks[17..])
+        .await
+        .expect("upload next 16 MiB");
+    assert!(matches!(
+        alice.download_blobs(repo_a, &big_ids).await.unwrap_err(),
+        SyncError::Protocol(msg) if msg.contains("400")
+    ));
+
     let key_map: HashMap<u64, VcsEpochKey> = HashMap::from([(0, vcs_a0.clone())]);
     let chunk_map = downloaded.into_iter().map(|c| (c.blob_id, c)).collect();
     let recovered = decrypt_and_join_pack(repo_a, &key_map, &ids, &chunk_map).unwrap();
@@ -950,10 +1051,36 @@ async fn server_supports_in_memory_sqlite() {
     let alice_dev = DeviceIdentity::generate();
     let alice = register_and_auth(&format!("http://{addr}"), &alice_root, None).await;
     let repo_id = Uuid::new_v4();
-    let (e0, _, _) =
+    let (e0, vcs0, _) =
         create_initial_epoch(repo_id, &alice_root, &alice_dev, RepoPolicy::default()).unwrap();
     alice.create_repo(&e0).await.unwrap();
+    assert_eq!(
+        alice.fetch_epochs(repo_id, 0).await.unwrap(),
+        vec![e0.clone()]
+    );
+
+    // Passing manifest_seq = u64::MAX must return 400 Bad Request without detaching or wiping
+    // the sole sqlite::memory: connection.
+    let label_env = seal_envelope(
+        &vcs0.manifest_enc_key(),
+        AadContext {
+            protocol_version: PROTOCOL_VERSION,
+            repo_id,
+            epoch: 0,
+            object_type: ObjectType::RepoManifest,
+        },
+        b"overflow-check",
+    )
+    .unwrap();
+    assert!(matches!(
+        alice
+            .create_snapshot(repo_id, u64::MAX, &label_env)
+            .await
+            .unwrap_err(),
+        SyncError::Protocol(msg) if msg.contains("400")
+    ));
     assert_eq!(alice.fetch_epochs(repo_id, 0).await.unwrap(), vec![e0]);
+    assert!(alice.list_snapshots(repo_id).await.unwrap().is_empty());
 
     handle.abort();
 }
