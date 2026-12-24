@@ -389,12 +389,25 @@ pub fn verify_epoch_bundle(
     };
 
     let expected_aad = keybag_aad(bundle.repo_id, bundle.epoch);
-    validate_slots(&bundle.vcs_key_slots, &allowed_kem_hashes, &expected_aad)?;
-    validate_slots(&bundle.social_key_slots, &allowed_kem_hashes, &expected_aad)?;
+    validate_slots(
+        &bundle.vcs_key_slots,
+        &allowed_kem_hashes,
+        &expected_aad,
+        true,
+    )?;
+    validate_slots(
+        &bundle.social_key_slots,
+        &allowed_kem_hashes,
+        &expected_aad,
+        true,
+    )?;
+    let require_full_social_history = bundle.policy.social_history == SocialHistoryPolicy::Full
+        && bundle.encrypted_social_history_bag.is_some();
     validate_slots(
         &bundle.social_history_key_slots,
         &allowed_kem_hashes,
         &expected_aad,
+        require_full_social_history,
     )?;
 
     if bundle.policy.code_history == CodeHistoryPolicy::FreshBaseline
@@ -416,6 +429,11 @@ pub fn verify_epoch_bundle(
             if env.aad != expected_aad {
                 return Err(CryptoError::InvalidTransition(
                     "encrypted_social_history_bag AAD mismatch".into(),
+                ));
+            }
+            if bundle.social_history_key_slots.is_empty() {
+                return Err(CryptoError::InvalidTransition(
+                    "encrypted_social_history_bag present without social_history_key_slots".into(),
                 ));
             }
         }
@@ -619,7 +637,9 @@ fn validate_slots(
     slots: &[WrappedKeySlot],
     allowed_kem_hashes: &HashSet<[u8; 32]>,
     expected_aad: &AadContext,
+    require_full_coverage: bool,
 ) -> Result<(), CryptoError> {
+    let mut seen = HashSet::with_capacity(slots.len());
     for slot in slots {
         if slot.wrapped_key.aad != *expected_aad {
             return Err(CryptoError::InvalidTransition(
@@ -631,6 +651,16 @@ fn validate_slots(
                 "wrapped key slot targets non-member KEM key".into(),
             ));
         }
+        if !seen.insert(slot.recipient_key_hash) {
+            return Err(CryptoError::InvalidTransition(
+                "duplicate recipient_key_hash in wrapped key slots".into(),
+            ));
+        }
+    }
+    if require_full_coverage && seen.len() != allowed_kem_hashes.len() {
+        return Err(CryptoError::InvalidTransition(
+            "wrapped key slots missing one or more member KEM keys".into(),
+        ));
     }
     Ok(())
 }

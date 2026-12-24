@@ -779,3 +779,344 @@ fn forged_signed_bundle_cannot_bypass_membership_invariants() {
     let bad_baseline = resign(bad_baseline, &admin.signing);
     assert!(verify_epoch_bundle(&bad_baseline, Some(&e0)).is_err());
 }
+
+fn resign_epoch_bundle(
+    mut b: EpochBundle,
+    signer: &ng_crypto::HybridSigningKeypair,
+) -> EpochBundle {
+    #[derive(serde::Serialize)]
+    struct Signable<'a> {
+        repo_id: Uuid,
+        epoch: u64,
+        prev_transition_hash: Option<[u8; 32]>,
+        policy: RepoPolicy,
+        members: &'a [MemberEntry],
+        vcs_key_slots: &'a [WrappedKeySlot],
+        social_key_slots: &'a [WrappedKeySlot],
+        social_history_key_slots: &'a [WrappedKeySlot],
+        encrypted_vcs_history_bag: &'a Option<EncryptedEnvelope>,
+        encrypted_social_history_bag: &'a Option<EncryptedEnvelope>,
+        author_pubkey_hash: [u8; 32],
+    }
+    let signable = Signable {
+        repo_id: b.repo_id,
+        epoch: b.epoch,
+        prev_transition_hash: b.prev_transition_hash,
+        policy: b.policy,
+        members: &b.members,
+        vcs_key_slots: &b.vcs_key_slots,
+        social_key_slots: &b.social_key_slots,
+        social_history_key_slots: &b.social_history_key_slots,
+        encrypted_vcs_history_bag: &b.encrypted_vcs_history_bag,
+        encrypted_social_history_bag: &b.encrypted_social_history_bag,
+        author_pubkey_hash: b.author_pubkey_hash,
+    };
+    let bytes = postcard::to_stdvec(&signable).unwrap();
+    b.signature = signer.sign(ng_crypto::EPOCH_TRANSITION_SIG_DOMAIN, &bytes);
+    b
+}
+
+#[test]
+fn tampered_history_keybags_and_slots_fail_closed() {
+    let admin = UserRootIdentity::generate();
+    let admin_dev = DeviceIdentity::generate();
+    let bob = UserRootIdentity::generate();
+    let bob_dev = DeviceIdentity::generate();
+    let repo_id = Uuid::new_v4();
+    let policy = RepoPolicy {
+        social_history: SocialHistoryPolicy::FromJoin,
+        code_history: CodeHistoryPolicy::Full,
+        strict_human_presence: false,
+    };
+
+    let (e0, vcs0, soc0) = create_initial_epoch(repo_id, &admin, &admin_dev, policy).unwrap();
+    let (e1, _vcs1, _soc1) = rotate_epoch(
+        &e0,
+        &[vcs0],
+        &[soc0],
+        vec![
+            MemberEntry::from_identities(&admin, &admin_dev, Role::Admin),
+            MemberEntry::from_identities(&bob, &bob_dev, Role::Member),
+        ],
+        policy,
+        &admin.signing,
+        admin.pubkey_hash(),
+        &[admin.pubkey_hash()],
+    )
+    .unwrap();
+    assert!(unwrap_epoch_keys_for_member(&e1, &admin.recovery_kem).is_ok());
+
+    // Tampered social_history_key_slots entry for authorized recipient fails closed
+    let mut bad_soc_slot = e1.clone();
+    let admin_recovery_hash = admin.recovery_kem.public_key().key_hash();
+    let slot = bad_soc_slot
+        .social_history_key_slots
+        .iter_mut()
+        .find(|s| s.recipient_key_hash == admin_recovery_hash)
+        .unwrap();
+    slot.wrapped_key.ciphertext[0] ^= 0x01;
+    assert_eq!(
+        unwrap_epoch_keys_for_member(&bad_soc_slot, &admin.recovery_kem).unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+
+    // Tampered encrypted_social_history_bag fails closed
+    let mut bad_soc_bag = e1.clone();
+    bad_soc_bag
+        .encrypted_social_history_bag
+        .as_mut()
+        .unwrap()
+        .ciphertext[0] ^= 0x01;
+    assert_eq!(
+        unwrap_epoch_keys_for_member(&bad_soc_bag, &admin.recovery_kem).unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+
+    // Tampered encrypted_vcs_history_bag fails closed
+    let mut bad_vcs_bag = e1;
+    bad_vcs_bag
+        .encrypted_vcs_history_bag
+        .as_mut()
+        .unwrap()
+        .ciphertext[0] ^= 0x01;
+    assert_eq!(
+        unwrap_epoch_keys_for_member(&bad_vcs_bag, &admin.recovery_kem).unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+}
+
+#[test]
+fn demoted_admin_and_removed_admin_device_cannot_sign_next_epoch() {
+    let admin = UserRootIdentity::generate();
+    let admin_dev1 = DeviceIdentity::generate();
+    let admin_dev2 = DeviceIdentity::generate();
+    let co_admin = UserRootIdentity::generate();
+    let co_admin_dev = DeviceIdentity::generate();
+    let repo_id = Uuid::new_v4();
+    let policy = RepoPolicy {
+        social_history: SocialHistoryPolicy::Full,
+        code_history: CodeHistoryPolicy::Full,
+        strict_human_presence: false,
+    };
+
+    let (e0, vcs0, soc0) = create_initial_epoch(repo_id, &admin, &admin_dev1, policy).unwrap();
+
+    // Epoch 1: demote `admin` to Member, promote `co_admin` to Admin with only `co_admin_dev`
+    let (e1_demoted, vcs1, soc1) = rotate_epoch(
+        &e0,
+        &[vcs0.clone()],
+        &[soc0.clone()],
+        vec![
+            MemberEntry::from_identities(&admin, &admin_dev1, Role::Member),
+            MemberEntry::from_identities(&co_admin, &co_admin_dev, Role::Admin),
+        ],
+        policy,
+        &admin.signing,
+        admin.pubkey_hash(),
+        &[],
+    )
+    .unwrap();
+    assert!(verify_epoch_bundle(&e1_demoted, Some(&e0)).is_ok());
+
+    // Reference valid epoch 2 signed by current Admin `co_admin`
+    let (e2_valid, _, _) = rotate_epoch(
+        &e1_demoted,
+        &[vcs0.clone(), vcs1.clone()],
+        &[soc0.clone(), soc1.clone()],
+        vec![
+            MemberEntry::from_identities(&admin, &admin_dev1, Role::Member),
+            MemberEntry::from_identities(&co_admin, &co_admin_dev, Role::Admin),
+        ],
+        policy,
+        &co_admin.signing,
+        co_admin.pubkey_hash(),
+        &[],
+    )
+    .unwrap();
+    assert!(verify_epoch_bundle(&e2_valid, Some(&e1_demoted)).is_ok());
+
+    // Demoted admin rejected by both rotate_epoch and verify_epoch_bundle
+    assert!(rotate_epoch(
+        &e1_demoted,
+        &[vcs0.clone(), vcs1.clone()],
+        &[soc0.clone(), soc1.clone()],
+        vec![MemberEntry::from_identities(
+            &co_admin,
+            &co_admin_dev,
+            Role::Admin,
+        )],
+        policy,
+        &admin.signing,
+        admin.pubkey_hash(),
+        &[],
+    )
+    .is_err());
+    let mut forged_by_demoted = e2_valid;
+    forged_by_demoted.author_pubkey_hash = admin.pubkey_hash();
+    let forged_by_demoted = resign_epoch_bundle(forged_by_demoted, &admin.signing);
+    assert!(verify_epoch_bundle(&forged_by_demoted, Some(&e1_demoted)).is_err());
+
+    // Epoch 1 (alternate branch): keep `admin` as Admin, replace `admin_dev1` with `admin_dev2`
+    let (e1_dev_replaced, vcs1b, soc1b) = rotate_epoch(
+        &e0,
+        &[vcs0.clone()],
+        &[soc0.clone()],
+        vec![MemberEntry::from_identities(
+            &admin,
+            &admin_dev2,
+            Role::Admin,
+        )],
+        policy,
+        &admin_dev1.signing,
+        admin.pubkey_hash(),
+        &[],
+    )
+    .unwrap();
+    assert!(verify_epoch_bundle(&e1_dev_replaced, Some(&e0)).is_ok());
+
+    // Active replacement device `admin_dev2` can sign epoch 2
+    let (e2_by_dev2, _, _) = rotate_epoch(
+        &e1_dev_replaced,
+        &[vcs0.clone(), vcs1b.clone()],
+        &[soc0.clone(), soc1b.clone()],
+        vec![MemberEntry::from_identities(
+            &admin,
+            &admin_dev2,
+            Role::Admin,
+        )],
+        policy,
+        &admin_dev2.signing,
+        admin.pubkey_hash(),
+        &[],
+    )
+    .unwrap();
+    assert!(verify_epoch_bundle(&e2_by_dev2, Some(&e1_dev_replaced)).is_ok());
+
+    // Removed device `admin_dev1` rejected by both rotate_epoch and verify_epoch_bundle
+    assert!(rotate_epoch(
+        &e1_dev_replaced,
+        &[vcs0, vcs1b],
+        &[soc0, soc1b],
+        vec![MemberEntry::from_identities(
+            &admin,
+            &admin_dev2,
+            Role::Admin,
+        )],
+        policy,
+        &admin_dev1.signing,
+        admin.pubkey_hash(),
+        &[],
+    )
+    .is_err());
+    let forged_by_removed_dev = resign_epoch_bundle(e2_by_dev2, &admin_dev1.signing);
+    assert!(verify_epoch_bundle(&forged_by_removed_dev, Some(&e1_dev_replaced)).is_err());
+}
+
+#[test]
+fn forged_signed_bundle_rejects_slot_and_member_invariant_violations() {
+    let admin = UserRootIdentity::generate();
+    let admin_dev = DeviceIdentity::generate();
+    let bob = UserRootIdentity::generate();
+    let bob_dev = DeviceIdentity::generate();
+    let bob_dev2 = DeviceIdentity::generate();
+    let repo_id = Uuid::new_v4();
+    let policy = RepoPolicy {
+        social_history: SocialHistoryPolicy::Full,
+        code_history: CodeHistoryPolicy::Full,
+        strict_human_presence: false,
+    };
+
+    let (e0, vcs0, soc0) = create_initial_epoch(repo_id, &admin, &admin_dev, policy).unwrap();
+    let (e1, _vcs1, _soc1) = rotate_epoch(
+        &e0,
+        &[vcs0],
+        &[soc0],
+        vec![
+            MemberEntry::from_identities(&admin, &admin_dev, Role::Admin),
+            MemberEntry::from_identities(&bob, &bob_dev, Role::Member),
+        ],
+        policy,
+        &admin.signing,
+        admin.pubkey_hash(),
+        &[],
+    )
+    .unwrap();
+    assert!(verify_epoch_bundle(&e1, Some(&e0)).is_ok());
+
+    // Zero admins (all members downgraded to Member)
+    let mut zero_admins = e1.clone();
+    zero_admins.members[0].role = Role::Member;
+    let zero_admins = resign_epoch_bundle(zero_admins, &admin.signing);
+    assert!(verify_epoch_bundle(&zero_admins, Some(&e0)).is_err());
+
+    // Duplicate user_pubkey_hash in members
+    let mut dup_user = e1.clone();
+    dup_user.members.push(MemberEntry::from_identities(
+        &bob,
+        &bob_dev2,
+        Role::ReadOnly,
+    ));
+    let dup_user = resign_epoch_bundle(dup_user, &admin.signing);
+    assert!(verify_epoch_bundle(&dup_user, Some(&e0)).is_err());
+
+    // Duplicate recipient_key_hash in vcs_key_slots, social_key_slots, and social_history_key_slots
+    let mut dup_vcs_slot = e1.clone();
+    dup_vcs_slot
+        .vcs_key_slots
+        .push(dup_vcs_slot.vcs_key_slots[0].clone());
+    let dup_vcs_slot = resign_epoch_bundle(dup_vcs_slot, &admin.signing);
+    assert!(verify_epoch_bundle(&dup_vcs_slot, Some(&e0)).is_err());
+
+    let mut dup_soc_slot = e1.clone();
+    dup_soc_slot
+        .social_key_slots
+        .push(dup_soc_slot.social_key_slots[0].clone());
+    let dup_soc_slot = resign_epoch_bundle(dup_soc_slot, &admin.signing);
+    assert!(verify_epoch_bundle(&dup_soc_slot, Some(&e0)).is_err());
+
+    let mut dup_soc_hist_slot = e1.clone();
+    dup_soc_hist_slot
+        .social_history_key_slots
+        .push(dup_soc_hist_slot.social_history_key_slots[0].clone());
+    let dup_soc_hist_slot = resign_epoch_bundle(dup_soc_hist_slot, &admin.signing);
+    assert!(verify_epoch_bundle(&dup_soc_hist_slot, Some(&e0)).is_err());
+
+    // Missing member recovery KEM slot in vcs_key_slots
+    let bob_recovery_hash = bob.recovery_kem.public_key().key_hash();
+    let mut missing_vcs_recovery = e1.clone();
+    missing_vcs_recovery
+        .vcs_key_slots
+        .retain(|s| s.recipient_key_hash != bob_recovery_hash);
+    let missing_vcs_recovery = resign_epoch_bundle(missing_vcs_recovery, &admin.signing);
+    assert!(verify_epoch_bundle(&missing_vcs_recovery, Some(&e0)).is_err());
+
+    // Missing member device KEM slot in social_key_slots
+    let bob_dev_hash = bob_dev.kem.public_key().key_hash();
+    let mut missing_soc_dev = e1.clone();
+    missing_soc_dev
+        .social_key_slots
+        .retain(|s| s.recipient_key_hash != bob_dev_hash);
+    let missing_soc_dev = resign_epoch_bundle(missing_soc_dev, &admin.signing);
+    assert!(verify_epoch_bundle(&missing_soc_dev, Some(&e0)).is_err());
+
+    // Full social history policy with missing member recovery slot in social_history_key_slots
+    let mut missing_soc_hist = e1.clone();
+    missing_soc_hist
+        .social_history_key_slots
+        .retain(|s| s.recipient_key_hash != bob_recovery_hash);
+    let missing_soc_hist = resign_epoch_bundle(missing_soc_hist, &admin.signing);
+    assert!(verify_epoch_bundle(&missing_soc_hist, Some(&e0)).is_err());
+
+    // Orphaned encrypted_social_history_bag with empty social_history_key_slots
+    let mut orphaned_bag = e1.clone();
+    orphaned_bag.policy.social_history = SocialHistoryPolicy::FromJoin;
+    orphaned_bag.social_history_key_slots.clear();
+    let orphaned_bag = resign_epoch_bundle(orphaned_bag, &admin.signing);
+    assert!(verify_epoch_bundle(&orphaned_bag, Some(&e0)).is_err());
+
+    // social_history_key_slots present without encrypted_social_history_bag
+    let mut orphaned_slots = e1;
+    orphaned_slots.encrypted_social_history_bag = None;
+    let orphaned_slots = resign_epoch_bundle(orphaned_slots, &admin.signing);
+    assert!(verify_epoch_bundle(&orphaned_slots, Some(&e0)).is_err());
+}
