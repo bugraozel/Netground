@@ -73,6 +73,29 @@ impl UserRootIdentity {
             recovery_kem_pk: self.recovery_kem.public_key().clone(),
         }
     }
+
+    /// Serialize the root identity's secret seeds (160 bytes) for OS keychain storage.
+    pub fn to_secret_bytes(&self) -> Zeroizing<[u8; RECOVERY_PLAINTEXT_LEN]> {
+        let sig_bytes = self.signing.to_secret_bytes();
+        let kem_bytes = self.recovery_kem.to_secret_bytes();
+        let mut out = Zeroizing::new([0u8; RECOVERY_PLAINTEXT_LEN]);
+        out[..64].copy_from_slice(&*sig_bytes);
+        out[64..].copy_from_slice(&*kem_bytes);
+        out
+    }
+
+    /// Restore a root identity from its 160-byte serialized secret seeds.
+    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        if bytes.len() != RECOVERY_PLAINTEXT_LEN {
+            return Err(CryptoError::InvalidKeyLength);
+        }
+        let signing = HybridSigningKeypair::from_secret_bytes(&bytes[..64])?;
+        let recovery_kem = HybridKemKeypair::from_secret_bytes(&bytes[64..])?;
+        Ok(Self {
+            signing,
+            recovery_kem,
+        })
+    }
 }
 
 impl Zeroize for UserRootIdentity {
@@ -131,6 +154,33 @@ impl DeviceIdentity {
             signing_vk: self.signing.verifying_key().clone(),
             kem_pk: self.kem.public_key().clone(),
         }
+    }
+
+    /// Serialize the device identity's UUID and secret seeds (176 bytes) for OS keychain storage.
+    pub fn to_secret_bytes(&self) -> Zeroizing<[u8; 16 + RECOVERY_PLAINTEXT_LEN]> {
+        let sig_bytes = self.signing.to_secret_bytes();
+        let kem_bytes = self.kem.to_secret_bytes();
+        let mut out = Zeroizing::new([0u8; 16 + RECOVERY_PLAINTEXT_LEN]);
+        out[..16].copy_from_slice(self.device_id.as_bytes());
+        out[16..80].copy_from_slice(&*sig_bytes);
+        out[80..].copy_from_slice(&*kem_bytes);
+        out
+    }
+
+    /// Restore a device identity from its 176-byte serialized UUID and secret seeds.
+    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        if bytes.len() != 16 + RECOVERY_PLAINTEXT_LEN {
+            return Err(CryptoError::InvalidKeyLength);
+        }
+        let device_id =
+            Uuid::from_slice(&bytes[..16]).map_err(|_| CryptoError::InvalidKeyLength)?;
+        let signing = HybridSigningKeypair::from_secret_bytes(&bytes[16..80])?;
+        let kem = HybridKemKeypair::from_secret_bytes(&bytes[80..])?;
+        Ok(Self {
+            device_id,
+            signing,
+            kem,
+        })
     }
 }
 
@@ -674,5 +724,27 @@ mod tests {
         device.zeroize();
         assert_eq!(*device.signing.to_secret_bytes(), [0u8; 64]);
         assert_eq!(*device.kem.to_secret_bytes(), [0u8; 96]);
+    }
+
+    #[test]
+    fn identity_secret_bytes_roundtrip_and_reject_bad_lengths() {
+        let root = UserRootIdentity::generate();
+        let root_raw = root.to_secret_bytes();
+        let root_restored = UserRootIdentity::from_secret_bytes(root_raw.as_slice()).unwrap();
+        assert_eq!(root_restored.pubkey_hash(), root.pubkey_hash());
+        assert_eq!(
+            UserRootIdentity::from_secret_bytes(&root_raw[..10]).unwrap_err(),
+            CryptoError::InvalidKeyLength
+        );
+
+        let dev = DeviceIdentity::generate();
+        let dev_raw = dev.to_secret_bytes();
+        let dev_restored = DeviceIdentity::from_secret_bytes(dev_raw.as_slice()).unwrap();
+        assert_eq!(dev_restored.device_id, dev.device_id);
+        assert_eq!(dev_restored.public_bundle(), dev.public_bundle());
+        assert_eq!(
+            DeviceIdentity::from_secret_bytes(&dev_raw[..10]).unwrap_err(),
+            CryptoError::InvalidKeyLength
+        );
     }
 }

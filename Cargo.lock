@@ -2793,6 +2793,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "chrono",
+ "gix",
  "keyring",
  "ng-crypto",
  "ng-social",

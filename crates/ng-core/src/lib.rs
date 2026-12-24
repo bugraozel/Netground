@@ -1,19 +1,1409 @@
 //! Core Netground client orchestrator, vault, approval gates, local store, and cold backups.
 
-use async_trait as _;
-use blake3 as _;
-use chrono as _;
-use keyring as _;
-use ng_crypto as _;
-use ng_social as _;
-use ng_sync as _;
-use ng_vcs as _;
-use postcard as _;
-use serde as _;
-use serde_json as _;
-use thiserror as _;
-use tokio as _;
-use uuid as _;
-use zeroize as _;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::Utc;
+use ng_crypto::{
+    create_initial_epoch, format_safety_number, rotate_epoch, seal_envelope, verify_epoch_bundle,
+    AadContext, CodeHistoryPolicy, CryptoError, DeviceIdentity, DevicePublicBundle, EpochBundle,
+    MemberEntry, ObjectType, RecoveryKit, RepoPolicy, Role, SocialEpochKey, SocialHistoryPolicy,
+    UserPublicBundle, UserRootIdentity, VcsEpochKey, PROTOCOL_VERSION,
+};
+use ng_social::{create_signed_event, SocialError, SocialEventKind, SocialEventPayload};
+use ng_sync::{SnapshotRecord, SyncError, SyncTransport};
+use ng_vcs::{
+    checkout_ref_to_worktree, create_signed_manifest, decrypt_and_join_pack,
+    export_git_objects_bundle, import_git_objects_bundle, split_and_encrypt_pack,
+    EncryptedBlobChunk, ManifestPayload, PackRecord, VcsError,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+pub mod approval;
+pub mod backup;
+pub mod store;
+pub mod vault;
+
+pub use approval::{
+    enforce_strict_mode, AllowAllGate, ApprovalAction, DenyAllGate, HumanApprovalGate,
+};
+pub use backup::{
+    parse_and_verify_cold_backup, restore_cold_backup, BackupSummary, ColdBackupArchive,
+    RestoredRepoSummary, COLD_BACKUP_MAGIC, COLD_BACKUP_SIG_DOMAIN,
+};
+pub use store::{
+    load_repo_state, repo_state_path, save_repo_state, LocalRepoState, LocalStore,
+    RepoRegistryEntry,
+};
+pub use vault::{MemoryVault, OsKeyringVault, SecretVault};
 
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Conservative upload batch size limit keeping `postcard` payloads safely below `ng-server`'s 32 MiB cap.
+const MAX_UPLOAD_BATCH_BYTES: usize = 28 * 1024 * 1024;
+/// Conservative upload chunk count limit safely below `ng-server`'s 1,024-blob request cap.
+const MAX_UPLOAD_BATCH_COUNT: usize = 1000;
+/// Worst-case `24 * (1 MiB + 1 KiB) ~= 24.02 MiB`, strictly below `ng-server`'s 32 MiB download cap.
+const MAX_DOWNLOAD_BATCH_COUNT: usize = 24;
+
+/// Errors returned by `ng-core` orchestration, vault, approval, store, and cold backup operations.
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("crypto error: {0}")]
+    Crypto(#[from] CryptoError),
+    #[error("vcs error: {0}")]
+    Vcs(#[from] VcsError),
+    #[error("social error: {0}")]
+    Social(#[from] SocialError),
+    #[error("sync error: {0}")]
+    Sync(#[from] SyncError),
+    #[error("vault error: {0}")]
+    Vault(String),
+    #[error("store error: {0}")]
+    Store(String),
+    #[error("identity not initialized")]
+    IdentityNotInitialized,
+    #[error("root identity not available in vault")]
+    RootIdentityUnavailable,
+    #[error("repository not tracked: {0}")]
+    RepoNotTracked(String),
+    #[error("approval denied")]
+    ApprovalDenied,
+    #[error("backup integrity failed: {0}")]
+    BackupIntegrityFailed(String),
+    #[error("not authorized in backup")]
+    NotAuthorizedInBackup,
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Public identity metadata returned after initializing a local Netground identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityBundle {
+    pub user_public: UserPublicBundle,
+    pub device_public: DevicePublicBundle,
+    pub pubkey_hash: [u8; 32],
+}
+
+/// Out-of-band public invite bundle exchanged between teammates for `invite` and `verify`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberInviteBundle {
+    pub user_public: UserPublicBundle,
+    pub device_public: DevicePublicBundle,
+}
+
+impl MemberInviteBundle {
+    pub fn pubkey_hash(&self) -> [u8; 32] {
+        self.user_public.pubkey_hash()
+    }
+
+    pub fn to_member_entry(&self, role: Role) -> MemberEntry {
+        MemberEntry {
+            user_pubkey_hash: self.user_public.pubkey_hash(),
+            role,
+            user_public: self.user_public.clone(),
+            devices: vec![self.device_public.clone()],
+        }
+    }
+}
+
+/// Local summary metadata for a tracked repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoInfo {
+    pub repo_id: Uuid,
+    pub repo_name: String,
+    pub local_path: PathBuf,
+    pub epoch: u64,
+    pub manifest_seq: u64,
+    pub social_seq: u64,
+    pub state_root_fingerprint: Option<String>,
+    pub policy: RepoPolicy,
+}
+
+/// Receipt returned after a successful encrypted push (and optional commit ping).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushReceipt {
+    pub repo_id: Uuid,
+    pub epoch: u64,
+    pub manifest_seq: u64,
+    pub state_root_fingerprint: String,
+    pub uploaded_chunks: usize,
+    pub ping_seq: Option<u64>,
+}
+
+/// Summary returned after fetching and verifying remote epochs, manifest, packs, and social feed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchSummary {
+    pub repo_id: Uuid,
+    pub epoch: u64,
+    pub manifest_seq: Option<u64>,
+    pub new_social_events: usize,
+    pub state_root_fingerprint: Option<String>,
+}
+
+/// Summary returned after cloning or pulling a repository into the local working tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullSummary {
+    pub fetch: FetchSummary,
+    pub checked_out_ref: Option<String>,
+    pub checked_out_commit: Option<String>,
+}
+
+/// Verified, decrypted team social feed item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecryptedFeedItem {
+    pub seq: u64,
+    pub epoch: u64,
+    pub event_hash: [u8; 32],
+    pub author_pubkey_hash: [u8; 32],
+    pub payload: SocialEventPayload,
+}
+
+/// High-level Netground client orchestrating `ng-crypto`, `ng-vcs`, `ng-social`, and `ng-sync`.
+pub struct NetgroundClient<T: SyncTransport> {
+    transport: T,
+    vault: Arc<dyn SecretVault>,
+    approval_gate: Arc<dyn HumanApprovalGate>,
+    store: LocalStore,
+}
+
+impl<T: SyncTransport> NetgroundClient<T> {
+    pub fn new(
+        transport: T,
+        vault: Arc<dyn SecretVault>,
+        approval_gate: Arc<dyn HumanApprovalGate>,
+        state_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            transport,
+            vault,
+            approval_gate,
+            store: LocalStore::new(state_dir),
+        }
+    }
+
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        self.store.base_dir()
+    }
+
+    /// Generate a fresh root + device identity, register the device verifying key under
+    /// `root.pubkey_hash()`, authenticate, and persist keys in the vault and public store.
+    pub async fn init_identity(
+        &self,
+        invite_code: Option<&str>,
+    ) -> Result<(IdentityBundle, UserRootIdentity), CoreError> {
+        let root = UserRootIdentity::generate();
+        let device = DeviceIdentity::generate();
+        let pubkey_hash = root.pubkey_hash();
+
+        self.transport
+            .register_identity(pubkey_hash, device.signing.verifying_key(), invite_code)
+            .await?;
+        self.transport
+            .authenticate(pubkey_hash, &device.signing)
+            .await?;
+
+        let user_public = root.public_bundle();
+        let device_public = device.public_bundle();
+
+        self.vault.store_device_identity(&device)?;
+        self.vault.store_root_public(&user_public)?;
+        self.vault.store_root_identity(&root)?;
+        self.store.save_identity_public(&MemberInviteBundle {
+            user_public: user_public.clone(),
+            device_public: device_public.clone(),
+        })?;
+
+        Ok((
+            IdentityBundle {
+                user_public,
+                device_public,
+                pubkey_hash,
+            },
+            root,
+        ))
+    }
+
+    /// Authenticate this device against the configured `SyncTransport` using its stored keys.
+    pub async fn authenticate(&self) -> Result<String, CoreError> {
+        let (root_public, device) = self.load_identity_keys()?;
+        let token = self
+            .transport
+            .authenticate(root_public.pubkey_hash(), &device.signing)
+            .await?;
+        Ok(token)
+    }
+
+    /// Seal the vault-stored [`UserRootIdentity`] into an Argon2id-encrypted Recovery Kit.
+    pub fn export_recovery_kit(&self, passphrase: &str) -> Result<Vec<u8>, CoreError> {
+        let root = self
+            .vault
+            .load_root_identity()?
+            .ok_or(CoreError::RootIdentityUnavailable)?;
+        self.export_recovery_kit_with_root(&root, passphrase)
+    }
+
+    /// Seal an explicit [`UserRootIdentity`] into an Argon2id-encrypted Recovery Kit.
+    pub fn export_recovery_kit_with_root(
+        &self,
+        root: &UserRootIdentity,
+        passphrase: &str,
+    ) -> Result<Vec<u8>, CoreError> {
+        Ok(RecoveryKit::seal(root, passphrase)?)
+    }
+
+    /// Export this user's public invite bundle (`UserPublicBundle` + `DevicePublicBundle`).
+    pub fn export_member_invite_bundle(&self) -> Result<MemberInviteBundle, CoreError> {
+        if let Some(bundle) = self.store.load_identity_public()? {
+            return Ok(bundle);
+        }
+        let (user_public, device) = self.load_identity_keys()?;
+        Ok(MemberInviteBundle {
+            user_public,
+            device_public: device.public_bundle(),
+        })
+    }
+
+    /// Compute the symmetric 12-group safety number against another user's public bundle.
+    pub fn verify_safety_number(&self, other: &UserPublicBundle) -> Result<String, CoreError> {
+        let local = self
+            .vault
+            .load_root_public()?
+            .ok_or(CoreError::IdentityNotInitialized)?;
+        Ok(format_safety_number(&local, other))
+    }
+
+    /// Initialize a new encrypted Netground repository at `path` and create epoch 0 on the server.
+    pub async fn init_repo(
+        &self,
+        path: &Path,
+        repo_name: &str,
+        policy: RepoPolicy,
+    ) -> Result<RepoInfo, CoreError> {
+        let root = self
+            .vault
+            .load_root_identity()?
+            .ok_or(CoreError::RootIdentityUnavailable)?;
+        self.init_repo_with_root(path, repo_name, policy, &root)
+            .await
+    }
+
+    /// Initialize a new encrypted repository using an explicitly provided [`UserRootIdentity`].
+    pub async fn init_repo_with_root(
+        &self,
+        path: &Path,
+        repo_name: &str,
+        policy: RepoPolicy,
+        admin_root: &UserRootIdentity,
+    ) -> Result<RepoInfo, CoreError> {
+        let device = self
+            .vault
+            .load_device_identity()?
+            .ok_or(CoreError::IdentityNotInitialized)?;
+
+        if !path.join(".git").exists() && !path.join("HEAD").exists() {
+            import_git_objects_bundle(path, &[], &BTreeMap::new())?;
+        }
+
+        let repo_id = Uuid::new_v4();
+        let (e0, _vcs0, _soc0) = create_initial_epoch(repo_id, admin_root, &device, policy)?;
+        self.transport.create_repo(&e0).await?;
+
+        let state = LocalRepoState::new(repo_id, repo_name.to_owned(), vec![e0]);
+        save_repo_state(path, &state)?;
+        self.store.register_repo(RepoRegistryEntry {
+            repo_id,
+            repo_name: repo_name.to_owned(),
+            local_path: path.to_path_buf(),
+        })?;
+
+        repo_info_from_state(path, &state)
+    }
+
+    /// Invite a teammate into the repository, rotating epoch keys according to `RepoPolicy`.
+    pub async fn invite_member(
+        &self,
+        path: &Path,
+        invite: &MemberInviteBundle,
+        role: Role,
+    ) -> Result<u64, CoreError> {
+        let mut state = load_repo_state(path)?;
+        let cached_policy = state.current_policy()?;
+        let invite_hash = invite.pubkey_hash();
+        enforce_strict_mode(
+            &cached_policy,
+            self.approval_gate.as_ref(),
+            ApprovalAction::AdminEpochChange {
+                repo_name: state.repo_name.clone(),
+                summary: format!("invite member {} as {role:?}", short_hex(&invite_hash)),
+            },
+        )
+        .await?;
+
+        let (root_public, device) = self.load_identity_keys()?;
+        self.sync_epochs(&mut state).await?;
+        let synced_policy = state.current_policy()?;
+        if !cached_policy.strict_human_presence && synced_policy.strict_human_presence {
+            enforce_strict_mode(
+                &synced_policy,
+                self.approval_gate.as_ref(),
+                ApprovalAction::AdminEpochChange {
+                    repo_name: state.repo_name.clone(),
+                    summary: format!("invite member {} as {role:?}", short_hex(&invite_hash)),
+                },
+            )
+            .await?;
+        }
+
+        let prev_epoch = state.current_epoch()?.clone();
+        if prev_epoch
+            .members
+            .iter()
+            .any(|m| m.user_pubkey_hash == invite_hash)
+        {
+            return Err(CoreError::InvalidArgument(
+                "member is already active in this repository".into(),
+            ));
+        }
+
+        let grant_social_history_to: Vec<[u8; 32]> = prev_epoch
+            .members
+            .iter()
+            .map(|m| m.user_pubkey_hash)
+            .collect();
+        let mut new_members = prev_epoch.members.clone();
+        new_members.push(invite.to_member_entry(role));
+
+        let next_epoch = self
+            .rotate_and_push_epoch(
+                path,
+                &mut state,
+                &prev_epoch,
+                new_members,
+                prev_epoch.policy,
+                &grant_social_history_to,
+                &device,
+                &root_public,
+            )
+            .await?;
+        Ok(next_epoch)
+    }
+
+    /// Revoke an active member and rotate both `VCS_REK` and `SOCIAL_REK` epoch keys.
+    pub async fn revoke_member(
+        &self,
+        path: &Path,
+        target_pubkey_hash: [u8; 32],
+    ) -> Result<u64, CoreError> {
+        let mut state = load_repo_state(path)?;
+        let cached_policy = state.current_policy()?;
+        enforce_strict_mode(
+            &cached_policy,
+            self.approval_gate.as_ref(),
+            ApprovalAction::AdminEpochChange {
+                repo_name: state.repo_name.clone(),
+                summary: format!("revoke member {}", short_hex(&target_pubkey_hash)),
+            },
+        )
+        .await?;
+
+        let (root_public, device) = self.load_identity_keys()?;
+        self.sync_epochs(&mut state).await?;
+        let synced_policy = state.current_policy()?;
+        if !cached_policy.strict_human_presence && synced_policy.strict_human_presence {
+            enforce_strict_mode(
+                &synced_policy,
+                self.approval_gate.as_ref(),
+                ApprovalAction::AdminEpochChange {
+                    repo_name: state.repo_name.clone(),
+                    summary: format!("revoke member {}", short_hex(&target_pubkey_hash)),
+                },
+            )
+            .await?;
+        }
+
+        let prev_epoch = state.current_epoch()?.clone();
+        let new_members: Vec<MemberEntry> = prev_epoch
+            .members
+            .iter()
+            .filter(|m| m.user_pubkey_hash != target_pubkey_hash)
+            .cloned()
+            .collect();
+        if new_members.len() == prev_epoch.members.len() {
+            return Err(CoreError::InvalidArgument(
+                "target member is not active in this repository".into(),
+            ));
+        }
+
+        let grant_social_history_to: Vec<[u8; 32]> =
+            new_members.iter().map(|m| m.user_pubkey_hash).collect();
+
+        let next_epoch = self
+            .rotate_and_push_epoch(
+                path,
+                &mut state,
+                &prev_epoch,
+                new_members,
+                prev_epoch.policy,
+                &grant_social_history_to,
+                &device,
+                &root_public,
+            )
+            .await?;
+        Ok(next_epoch)
+    }
+
+    /// Rotate to a new epoch applying `new_policy` (requires approval if current policy is strict).
+    pub async fn update_repo_policy(
+        &self,
+        path: &Path,
+        new_policy: RepoPolicy,
+    ) -> Result<u64, CoreError> {
+        let mut state = load_repo_state(path)?;
+        let cached_policy = state.current_policy()?;
+        enforce_strict_mode(
+            &cached_policy,
+            self.approval_gate.as_ref(),
+            ApprovalAction::AdminEpochChange {
+                repo_name: state.repo_name.clone(),
+                summary: format!("update repo policy to {new_policy:?}"),
+            },
+        )
+        .await?;
+
+        let (root_public, device) = self.load_identity_keys()?;
+        self.sync_epochs(&mut state).await?;
+        let synced_policy = state.current_policy()?;
+        if !cached_policy.strict_human_presence && synced_policy.strict_human_presence {
+            enforce_strict_mode(
+                &synced_policy,
+                self.approval_gate.as_ref(),
+                ApprovalAction::AdminEpochChange {
+                    repo_name: state.repo_name.clone(),
+                    summary: format!("update repo policy to {new_policy:?}"),
+                },
+            )
+            .await?;
+        }
+
+        let prev_epoch = state.current_epoch()?.clone();
+        let new_members = prev_epoch.members.clone();
+        let grant_social_history_to: Vec<[u8; 32]> =
+            new_members.iter().map(|m| m.user_pubkey_hash).collect();
+
+        let next_epoch = self
+            .rotate_and_push_epoch(
+                path,
+                &mut state,
+                &prev_epoch,
+                new_members,
+                new_policy,
+                &grant_social_history_to,
+                &device,
+                &root_public,
+            )
+            .await?;
+        Ok(next_epoch)
+    }
+
+    /// Clone a repository by `repo_id` into `dest_path`, verifying all epochs, manifest, packs, and feed.
+    pub async fn clone_repo(
+        &self,
+        repo_id: Uuid,
+        dest_path: &Path,
+    ) -> Result<PullSummary, CoreError> {
+        let (_root_public, device) = self.load_identity_keys()?;
+        let epochs = self.transport.fetch_epochs(repo_id, 0).await?;
+        verify_epoch_chain(repo_id, &[], &epochs)?;
+        // Fail before touching dest_path if this device is not an active member.
+        let _ = backup::unwrap_all_epoch_keys_for_kem(&epochs, &device.kem)?;
+
+        if !dest_path.join(".git").exists() && !dest_path.join("HEAD").exists() {
+            import_git_objects_bundle(dest_path, &[], &BTreeMap::new())?;
+        }
+
+        let mut state = LocalRepoState::new(repo_id, repo_id.to_string(), epochs);
+        let summary = self.pull_into_state(dest_path, &mut state).await?;
+        save_repo_state(dest_path, &state)?;
+        self.store.register_repo(RepoRegistryEntry {
+            repo_id,
+            repo_name: state.repo_name.clone(),
+            local_path: dest_path.to_path_buf(),
+        })?;
+        Ok(summary)
+    }
+
+    /// Encrypt, hybrid-PQC sign, upload new Git object chunks, CAS-push manifest, and optionally
+    /// append a `"knk güncelledim"` [`SocialEventKind::CommitPing`].
+    pub async fn push(
+        &self,
+        path: &Path,
+        ping_message: Option<String>,
+    ) -> Result<PushReceipt, CoreError> {
+        let mut state = load_repo_state(path)?;
+        let cached_policy = state.current_policy()?;
+        enforce_strict_mode(
+            &cached_policy,
+            self.approval_gate.as_ref(),
+            ApprovalAction::Push {
+                repo_name: state.repo_name.clone(),
+                message: ping_message.clone(),
+            },
+        )
+        .await?;
+
+        let (root_public, device) = self.load_identity_keys()?;
+        self.sync_epochs(&mut state).await?;
+        let synced_policy = state.current_policy()?;
+        if !cached_policy.strict_human_presence && synced_policy.strict_human_presence {
+            enforce_strict_mode(
+                &synced_policy,
+                self.approval_gate.as_ref(),
+                ApprovalAction::Push {
+                    repo_name: state.repo_name.clone(),
+                    message: ping_message.clone(),
+                },
+            )
+            .await?;
+        }
+        let (vcs_keys, social_keys) =
+            backup::unwrap_all_epoch_keys_for_kem(&state.epochs, &device.kem)?;
+
+        let current_epoch = state.current_epoch()?.epoch;
+        let current_vcs_key = vcs_keys
+            .get(&current_epoch)
+            .ok_or(VcsError::MissingEpochKey(current_epoch))?;
+
+        let (prev_refs, mut cumulative_packs) = match &state.latest_manifest {
+            Some(prev_m) => {
+                let prev_epoch_bundle = find_epoch(&state.epochs, prev_m.epoch)?;
+                match backup::verify_and_decrypt_manifest_for_epoch(
+                    prev_m,
+                    &vcs_keys,
+                    prev_epoch_bundle,
+                ) {
+                    Ok(payload) => (Some(payload.refs), payload.pack_manifest),
+                    Err(CoreError::Vcs(VcsError::MissingEpochKey(_))) => (None, Vec::new()),
+                    Err(err) => return Err(err),
+                }
+            }
+            None => (None, Vec::new()),
+        };
+
+        let (bundle, refs_map, exported_oids) = export_git_objects_bundle(path, &state.known_oids)?;
+
+        let mut uploaded_chunks = 0usize;
+        let need_manifest_push = !bundle.is_empty()
+            || prev_refs.as_ref() != Some(&refs_map)
+            || state.latest_manifest.is_none();
+
+        let (manifest_seq, state_root_fingerprint) = if need_manifest_push {
+            if !bundle.is_empty() {
+                let (chunk_ids, chunks) =
+                    split_and_encrypt_pack(state.repo_id, current_vcs_key, &bundle)?;
+                upload_blobs_batched(&self.transport, state.repo_id, &chunks).await?;
+                uploaded_chunks = chunks.len();
+                let pack_id = *blake3::hash(&bundle).as_bytes();
+                cumulative_packs.push(PackRecord {
+                    pack_id,
+                    epoch: current_vcs_key.epoch,
+                    chunk_ids,
+                });
+            }
+
+            let expected_seq = state.pin.manifest_seq;
+            let next_seq = expected_seq
+                .checked_add(1)
+                .ok_or_else(|| CoreError::Store("manifest sequence overflow".into()))?;
+            let prev_state_hash =
+                if state.pin.manifest_seq == 0 && state.pin.manifest_hash == [0u8; 32] {
+                    None
+                } else {
+                    Some(state.pin.manifest_hash)
+                };
+
+            let manifest = create_signed_manifest(
+                state.repo_id,
+                current_vcs_key,
+                next_seq,
+                prev_state_hash,
+                &ManifestPayload {
+                    repo_name: state.repo_name.clone(),
+                    refs: refs_map.clone(),
+                    pack_manifest: cumulative_packs,
+                },
+                &device.signing,
+                root_public.pubkey_hash(),
+            )?;
+            self.transport
+                .push_manifest_cas(expected_seq, &manifest)
+                .await?;
+            state.pin.verify_and_advance_manifest(&manifest)?;
+            let fp = manifest.state_root_fingerprint();
+            state.latest_manifest = Some(manifest);
+            state.known_oids.extend(exported_oids);
+            (next_seq, fp)
+        } else {
+            let m = state
+                .latest_manifest
+                .as_ref()
+                .expect("checked latest_manifest is Some");
+            (m.seq, m.state_root_fingerprint())
+        };
+
+        let ping_seq = if let Some(msg) = ping_message {
+            self.sync_social_events(&mut state, &social_keys).await?;
+            let commit_oid = refs_map
+                .get("refs/heads/main")
+                .or_else(|| refs_map.get("refs/heads/master"))
+                .or_else(|| refs_map.values().next())
+                .cloned()
+                .unwrap_or_else(|| "0".repeat(40));
+            let current_social_key = social_keys.get(&current_epoch).ok_or_else(|| {
+                CoreError::Store(format!("missing social key for epoch {current_epoch}"))
+            })?;
+            let seq = self
+                .push_social_event_unchecked(
+                    &mut state,
+                    current_social_key,
+                    SocialEventKind::CommitPing {
+                        message: msg,
+                        commit_oid,
+                        changed_files_count: 0,
+                        mentions: Vec::new(),
+                    },
+                    &device,
+                    &root_public,
+                )
+                .await?;
+            Some(seq)
+        } else {
+            None
+        };
+
+        save_repo_state(path, &state)?;
+        Ok(PushReceipt {
+            repo_id: state.repo_id,
+            epoch: current_epoch,
+            manifest_seq,
+            state_root_fingerprint,
+            uploaded_chunks,
+            ping_seq,
+        })
+    }
+
+    /// Fetch and cryptographically verify remote epochs, latest manifest, object packs, and social feed.
+    pub async fn fetch(&self, path: &Path) -> Result<FetchSummary, CoreError> {
+        let mut state = load_repo_state(path)?;
+        let (summary, _refs) = self.fetch_into_state(path, &mut state).await?;
+        save_repo_state(path, &state)?;
+        Ok(summary)
+    }
+
+    /// Fetch remote updates and check out the default remote branch into the local working tree.
+    pub async fn pull(&self, path: &Path) -> Result<PullSummary, CoreError> {
+        let mut state = load_repo_state(path)?;
+        let summary = self.pull_into_state(path, &mut state).await?;
+        save_repo_state(path, &state)?;
+        Ok(summary)
+    }
+
+    /// Send an encrypted `"knk güncelledim"` commit ping or chat note to the repository social feed.
+    pub async fn send_ping(
+        &self,
+        path: &Path,
+        message: &str,
+        commit_oid: Option<String>,
+    ) -> Result<u64, CoreError> {
+        let mut state = load_repo_state(path)?;
+        let cached_policy = state.current_policy()?;
+        let preview: String = message.chars().take(80).collect();
+        enforce_strict_mode(
+            &cached_policy,
+            self.approval_gate.as_ref(),
+            ApprovalAction::SendPing {
+                repo_name: state.repo_name.clone(),
+                preview: preview.clone(),
+            },
+        )
+        .await?;
+
+        let (root_public, device) = self.load_identity_keys()?;
+        self.sync_epochs(&mut state).await?;
+        let synced_policy = state.current_policy()?;
+        if !cached_policy.strict_human_presence && synced_policy.strict_human_presence {
+            enforce_strict_mode(
+                &synced_policy,
+                self.approval_gate.as_ref(),
+                ApprovalAction::SendPing {
+                    repo_name: state.repo_name.clone(),
+                    preview,
+                },
+            )
+            .await?;
+        }
+        let (_vcs_keys, social_keys) =
+            backup::unwrap_all_epoch_keys_for_kem(&state.epochs, &device.kem)?;
+        self.sync_social_events(&mut state, &social_keys).await?;
+
+        let current_epoch = state.current_epoch()?.epoch;
+        let current_social_key = social_keys.get(&current_epoch).ok_or_else(|| {
+            CoreError::Store(format!("missing social key for epoch {current_epoch}"))
+        })?;
+        let kind = match commit_oid {
+            Some(oid) => SocialEventKind::CommitPing {
+                message: message.to_owned(),
+                commit_oid: oid,
+                changed_files_count: 0,
+                mentions: Vec::new(),
+            },
+            None => SocialEventKind::ChatNote {
+                message: message.to_owned(),
+                mentions: Vec::new(),
+            },
+        };
+        let seq = self
+            .push_social_event_unchecked(
+                &mut state,
+                current_social_key,
+                kind,
+                &device,
+                &root_public,
+            )
+            .await?;
+        save_repo_state(path, &state)?;
+        Ok(seq)
+    }
+
+    /// Verify and decrypt locally cached social events, skipping pre-join `FromJoin` epochs.
+    pub async fn read_feed(&self, path: &Path) -> Result<Vec<DecryptedFeedItem>, CoreError> {
+        let state = load_repo_state(path)?;
+        let (_root_public, device) = self.load_identity_keys()?;
+        let (_vcs_keys, social_keys) =
+            backup::unwrap_all_epoch_keys_for_kem(&state.epochs, &device.kem)?;
+
+        let mut items = Vec::new();
+        let mut expected_prev_hash: Option<[u8; 32]> = None;
+        for event in &state.social_events {
+            let author_epoch = find_epoch(&state.epochs, event.epoch)?;
+            let decrypted = backup::verify_and_decrypt_event_for_epoch(
+                event,
+                &social_keys,
+                author_epoch,
+                expected_prev_hash,
+            )?;
+            expected_prev_hash = Some(event.event_hash());
+            if let Some(payload) = decrypted {
+                items.push(DecryptedFeedItem {
+                    seq: event.seq,
+                    epoch: event.epoch,
+                    event_hash: event.event_hash(),
+                    author_pubkey_hash: event.author_pubkey_hash,
+                    payload,
+                });
+            }
+        }
+        Ok(items)
+    }
+
+    /// Create an immutable server snapshot pointer with an AEAD-encrypted label.
+    pub async fn create_server_snapshot(
+        &self,
+        path: &Path,
+        label: &str,
+    ) -> Result<SnapshotRecord, CoreError> {
+        let mut state = load_repo_state(path)?;
+        let (_root_public, device) = self.load_identity_keys()?;
+        self.sync_epochs(&mut state).await?;
+        let (vcs_keys, _social_keys) =
+            backup::unwrap_all_epoch_keys_for_kem(&state.epochs, &device.kem)?;
+
+        let current_epoch = state.current_epoch()?.epoch;
+        let current_vcs_key = vcs_keys
+            .get(&current_epoch)
+            .ok_or(VcsError::MissingEpochKey(current_epoch))?;
+        let enc_key = Zeroizing::new(current_vcs_key.manifest_enc_key());
+        let label_env = seal_envelope(
+            &enc_key,
+            AadContext {
+                protocol_version: PROTOCOL_VERSION,
+                repo_id: state.repo_id,
+                epoch: current_epoch,
+                object_type: ObjectType::RepoManifest,
+            },
+            label.as_bytes(),
+        )?;
+        let record = self
+            .transport
+            .create_snapshot(state.repo_id, state.pin.manifest_seq, &label_env)
+            .await?;
+        save_repo_state(path, &state)?;
+        Ok(record)
+    }
+
+    /// List encrypted snapshot pointers recorded by the server for this repository.
+    pub async fn list_server_snapshots(
+        &self,
+        path: &Path,
+    ) -> Result<Vec<SnapshotRecord>, CoreError> {
+        let state = load_repo_state(path)?;
+        Ok(self.transport.list_snapshots(state.repo_id).await?)
+    }
+
+    /// Export a self-contained, PQC-signed `.ngbak` cold backup archive to `out_file`.
+    pub async fn export_cold_backup(
+        &self,
+        path: &Path,
+        out_file: &Path,
+    ) -> Result<BackupSummary, CoreError> {
+        let mut state = load_repo_state(path)?;
+        let (root_public, device) = self.load_identity_keys()?;
+        self.sync_epochs(&mut state).await?;
+        let (vcs_keys, social_keys) =
+            backup::unwrap_all_epoch_keys_for_kem(&state.epochs, &device.kem)?;
+
+        self.sync_social_events(&mut state, &social_keys).await?;
+
+        let latest_manifest = self.transport.fetch_latest_manifest(state.repo_id).await?;
+        let mut chunks = Vec::new();
+        if let Some(manifest) = &latest_manifest {
+            if manifest.repo_id != state.repo_id {
+                return Err(CoreError::Sync(SyncError::Protocol(
+                    "manifest repo_id mismatch during backup export".into(),
+                )));
+            }
+            let author_epoch = find_epoch(&state.epochs, manifest.epoch)?;
+            let payload =
+                backup::verify_and_decrypt_manifest_for_epoch(manifest, &vcs_keys, author_epoch)?;
+            state.pin.verify_and_advance_manifest(manifest)?;
+
+            let unique_ids = collect_unique_chunk_ids(&payload.pack_manifest);
+            if !unique_ids.is_empty() {
+                chunks =
+                    download_blobs_batched(&self.transport, state.repo_id, &unique_ids).await?;
+                let chunk_map: HashMap<[u8; 32], EncryptedBlobChunk> =
+                    chunks.iter().map(|c| (c.blob_id, c.clone())).collect();
+                backup::verify_pack_chunk_epochs(&payload.pack_manifest, &chunk_map)?;
+            }
+            state.latest_manifest = Some(manifest.clone());
+        }
+
+        save_repo_state(path, &state)?;
+
+        backup::build_and_write_cold_backup(
+            state.repo_id,
+            state.epochs,
+            latest_manifest,
+            state.social_events,
+            chunks,
+            &device.signing,
+            root_public.pubkey_hash(),
+            out_file,
+        )
+    }
+
+    /// Restore a `.ngbak` cold backup while honoring the archive's `strict_human_presence` policy
+    /// through this client's [`HumanApprovalGate`].
+    pub async fn restore_cold_backup_with_gate(
+        &self,
+        backup_file: &Path,
+        recovery_kit_bytes: &[u8],
+        passphrase: &str,
+        dest_dir: &Path,
+    ) -> Result<RestoredRepoSummary, CoreError> {
+        let dest_existed_empty = backup::check_dest_dir_untouched(dest_dir)?;
+        let bytes = std::fs::read(backup_file)?;
+        let archive = parse_and_verify_cold_backup(&bytes)?;
+        let latest_policy = archive
+            .epochs
+            .last()
+            .expect("epochs verified non-empty")
+            .policy;
+        enforce_strict_mode(
+            &latest_policy,
+            self.approval_gate.as_ref(),
+            ApprovalAction::RestoreBackup {
+                repo_name: archive.repo_id.to_string(),
+            },
+        )
+        .await?;
+        backup::restore_verified_archive(
+            archive,
+            recovery_kit_bytes,
+            passphrase,
+            dest_dir,
+            dest_existed_empty,
+        )
+    }
+
+    /// Return the short `state_root_fingerprint` for the locally pinned manifest at `path`.
+    pub fn state_root_fingerprint(&self, path: &Path) -> Result<Option<String>, CoreError> {
+        let state = load_repo_state(path)?;
+        Ok(state.state_root_fingerprint())
+    }
+
+    /// List repositories registered in `<state_dir>/repos.json`.
+    pub fn list_repos(&self) -> Result<Vec<RepoRegistryEntry>, CoreError> {
+        self.store.list_repos()
+    }
+
+    /// Load summary info for a tracked repository at `path`.
+    pub fn repo_info(&self, path: &Path) -> Result<RepoInfo, CoreError> {
+        let state = load_repo_state(path)?;
+        repo_info_from_state(path, &state)
+    }
+
+    fn load_identity_keys(&self) -> Result<(UserPublicBundle, DeviceIdentity), CoreError> {
+        let root_public = self
+            .vault
+            .load_root_public()?
+            .ok_or(CoreError::IdentityNotInitialized)?;
+        let device = self
+            .vault
+            .load_device_identity()?
+            .ok_or(CoreError::IdentityNotInitialized)?;
+        Ok((root_public, device))
+    }
+
+    async fn sync_epochs(&self, state: &mut LocalRepoState) -> Result<(), CoreError> {
+        let since_epoch = match state.epochs.last() {
+            Some(last) => last
+                .epoch
+                .checked_add(1)
+                .ok_or_else(|| CoreError::Store("epoch counter overflow".into()))?,
+            None => 0,
+        };
+        let incoming = self
+            .transport
+            .fetch_epochs(state.repo_id, since_epoch)
+            .await?;
+        if incoming.is_empty() {
+            if state.epochs.is_empty() {
+                return Err(CoreError::Store(
+                    "server returned empty epoch history".into(),
+                ));
+            }
+            return Ok(());
+        }
+        verify_epoch_chain(state.repo_id, &state.epochs, &incoming)?;
+        state.epochs.extend(incoming);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rotate_and_push_epoch(
+        &self,
+        path: &Path,
+        state: &mut LocalRepoState,
+        prev_epoch: &EpochBundle,
+        new_members: Vec<MemberEntry>,
+        new_policy: RepoPolicy,
+        grant_social_history_to: &[[u8; 32]],
+        device: &DeviceIdentity,
+        root_public: &UserPublicBundle,
+    ) -> Result<u64, CoreError> {
+        let (vcs_keys, social_keys) =
+            backup::unwrap_all_epoch_keys_for_kem(&state.epochs, &device.kem)?;
+
+        let prev_vcs_history: Vec<VcsEpochKey> = match new_policy.code_history {
+            CodeHistoryPolicy::Full => collect_ordered_vcs_keys(&vcs_keys, prev_epoch.epoch),
+            CodeHistoryPolicy::FreshBaseline => Vec::new(),
+        };
+        let prev_social_history: Vec<SocialEpochKey> = match new_policy.social_history {
+            SocialHistoryPolicy::Full => {
+                collect_ordered_social_keys(&social_keys, prev_epoch.epoch)
+            }
+            // Under FromJoin, wrap only the immediate previous epoch key to existing members so
+            // earlier members who joined later under FromJoin never gain older pre-join keys.
+            SocialHistoryPolicy::FromJoin => social_keys
+                .get(&prev_epoch.epoch)
+                .cloned()
+                .into_iter()
+                .collect(),
+        };
+
+        let (next_epoch, next_vcs_key, _next_social_key) = rotate_epoch(
+            prev_epoch,
+            &prev_vcs_history,
+            &prev_social_history,
+            new_members,
+            new_policy,
+            &device.signing,
+            root_public.pubkey_hash(),
+            grant_social_history_to,
+        )?;
+        self.transport
+            .push_epoch(prev_epoch.epoch, &next_epoch)
+            .await?;
+        let epoch_num = next_epoch.epoch;
+        let needs_fresh_baseline = next_epoch.policy.code_history
+            == CodeHistoryPolicy::FreshBaseline
+            && next_epoch.encrypted_vcs_history_bag.is_none();
+        state.epochs.push(next_epoch);
+
+        if needs_fresh_baseline {
+            self.push_fresh_baseline_pack(path, state, &next_vcs_key, device, root_public)
+                .await?;
+        }
+
+        save_repo_state(path, state)?;
+        Ok(epoch_num)
+    }
+
+    async fn push_fresh_baseline_pack(
+        &self,
+        path: &Path,
+        state: &mut LocalRepoState,
+        next_vcs_key: &VcsEpochKey,
+        device: &DeviceIdentity,
+        root_public: &UserPublicBundle,
+    ) -> Result<(), CoreError> {
+        let (bundle, refs_map, exported_oids) = export_git_objects_bundle(path, &HashSet::new())?;
+        if bundle.is_empty() {
+            return Ok(());
+        }
+
+        let (chunk_ids, chunks) = split_and_encrypt_pack(state.repo_id, next_vcs_key, &bundle)?;
+        upload_blobs_batched(&self.transport, state.repo_id, &chunks).await?;
+        let pack_id = *blake3::hash(&bundle).as_bytes();
+
+        let expected_seq = state.pin.manifest_seq;
+        let next_seq = expected_seq
+            .checked_add(1)
+            .ok_or_else(|| CoreError::Store("manifest sequence overflow".into()))?;
+        let prev_state_hash = if state.pin.manifest_seq == 0 && state.pin.manifest_hash == [0u8; 32]
+        {
+            None
+        } else {
+            Some(state.pin.manifest_hash)
+        };
+
+        let manifest = create_signed_manifest(
+            state.repo_id,
+            next_vcs_key,
+            next_seq,
+            prev_state_hash,
+            &ManifestPayload {
+                repo_name: state.repo_name.clone(),
+                refs: refs_map,
+                pack_manifest: vec![PackRecord {
+                    pack_id,
+                    epoch: next_vcs_key.epoch,
+                    chunk_ids,
+                }],
+            },
+            &device.signing,
+            root_public.pubkey_hash(),
+        )?;
+        self.transport
+            .push_manifest_cas(expected_seq, &manifest)
+            .await?;
+        state.pin.verify_and_advance_manifest(&manifest)?;
+        state.latest_manifest = Some(manifest);
+        state.known_oids = exported_oids;
+        Ok(())
+    }
+
+    async fn sync_social_events(
+        &self,
+        state: &mut LocalRepoState,
+        social_keys: &HashMap<u64, SocialEpochKey>,
+    ) -> Result<usize, CoreError> {
+        let incoming = self
+            .transport
+            .fetch_social_events(state.repo_id, state.pin.social_seq)
+            .await?;
+        let mut added = 0usize;
+        for event in incoming {
+            if event.repo_id != state.repo_id {
+                return Err(CoreError::Sync(SyncError::Protocol(
+                    "social event repo_id mismatch".into(),
+                )));
+            }
+            let author_epoch = find_epoch(&state.epochs, event.epoch)?;
+            // ALWAYS verify chain linkage, AAD, and Hybrid PQC signature before advancing LocalStatePin.
+            let _decrypted = backup::verify_and_decrypt_event_for_epoch(
+                &event,
+                social_keys,
+                author_epoch,
+                state.pin.social_hash,
+            )?;
+            state.pin.verify_and_advance_social(&event)?;
+            state.social_events.push(event);
+            added += 1;
+        }
+        Ok(added)
+    }
+
+    async fn push_social_event_unchecked(
+        &self,
+        state: &mut LocalRepoState,
+        social_key: &SocialEpochKey,
+        kind: SocialEventKind,
+        device: &DeviceIdentity,
+        root_public: &UserPublicBundle,
+    ) -> Result<u64, CoreError> {
+        let expected_seq = state.pin.social_seq;
+        let next_seq = expected_seq
+            .checked_add(1)
+            .ok_or_else(|| CoreError::Store("social sequence overflow".into()))?;
+        let payload = SocialEventPayload {
+            author_display_hint: short_hex(&root_public.pubkey_hash()),
+            created_at_unix: Utc::now().timestamp(),
+            kind,
+        };
+        let event = create_signed_event(
+            state.repo_id,
+            social_key,
+            next_seq,
+            state.pin.social_hash,
+            &payload,
+            &device.signing,
+            root_public.pubkey_hash(),
+        )?;
+        self.transport
+            .push_social_event(expected_seq, &event)
+            .await?;
+        state.pin.verify_and_advance_social(&event)?;
+        let seq = event.seq;
+        state.social_events.push(event);
+        Ok(seq)
+    }
+
+    async fn fetch_into_state(
+        &self,
+        path: &Path,
+        state: &mut LocalRepoState,
+    ) -> Result<(FetchSummary, Option<BTreeMap<String, String>>), CoreError> {
+        let (_root_public, device) = self.load_identity_keys()?;
+        self.sync_epochs(state).await?;
+        let (vcs_keys, social_keys) =
+            backup::unwrap_all_epoch_keys_for_kem(&state.epochs, &device.kem)?;
+
+        let mut remote_refs = None;
+        if let Some(manifest) = self.transport.fetch_latest_manifest(state.repo_id).await? {
+            if manifest.repo_id != state.repo_id {
+                return Err(CoreError::Sync(SyncError::Protocol(
+                    "manifest repo_id mismatch".into(),
+                )));
+            }
+            let author_epoch = find_epoch(&state.epochs, manifest.epoch)?;
+            // ALWAYS verify signature, AAD, and decrypt before touching LocalStatePin.
+            let payload =
+                backup::verify_and_decrypt_manifest_for_epoch(&manifest, &vcs_keys, author_epoch)?;
+
+            let already_pinned = state.pin.manifest_seq == manifest.seq
+                && state.pin.manifest_hash == manifest.state_hash()
+                && state.pin.manifest_epoch == manifest.epoch;
+
+            let mut candidate_pin = state.pin.clone();
+            candidate_pin.verify_and_advance_manifest(&manifest)?;
+
+            if !already_pinned {
+                let unique_ids = collect_unique_chunk_ids(&payload.pack_manifest);
+                let downloaded = if unique_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    download_blobs_batched(&self.transport, state.repo_id, &unique_ids).await?
+                };
+                let chunk_map: HashMap<[u8; 32], EncryptedBlobChunk> =
+                    downloaded.into_iter().map(|c| (c.blob_id, c)).collect();
+                backup::verify_pack_chunk_epochs(&payload.pack_manifest, &chunk_map)?;
+
+                let mut decoded_packs = Vec::with_capacity(payload.pack_manifest.len());
+                for pack in &payload.pack_manifest {
+                    decoded_packs.push(decrypt_and_join_pack(
+                        state.repo_id,
+                        &vcs_keys,
+                        &pack.chunk_ids,
+                        &chunk_map,
+                    )?);
+                }
+
+                if decoded_packs.is_empty() {
+                    import_git_objects_bundle(path, &[], &payload.refs)?;
+                } else {
+                    for (idx, pack_bytes) in decoded_packs.iter().enumerate() {
+                        let refs = if idx + 1 == decoded_packs.len() {
+                            &payload.refs
+                        } else {
+                            &BTreeMap::new()
+                        };
+                        import_git_objects_bundle(path, pack_bytes, refs)?;
+                    }
+                }
+            }
+
+            state.pin = candidate_pin;
+            state.repo_name = payload.repo_name;
+            remote_refs = Some(payload.refs);
+            state.latest_manifest = Some(manifest);
+        }
+
+        let new_social_events = self.sync_social_events(state, &social_keys).await?;
+        let summary = FetchSummary {
+            repo_id: state.repo_id,
+            epoch: state.current_epoch()?.epoch,
+            manifest_seq: state.latest_manifest.as_ref().map(|m| m.seq),
+            new_social_events,
+            state_root_fingerprint: state.state_root_fingerprint(),
+        };
+        Ok((summary, remote_refs))
+    }
+
+    async fn pull_into_state(
+        &self,
+        path: &Path,
+        state: &mut LocalRepoState,
+    ) -> Result<PullSummary, CoreError> {
+        let (fetch, refs) = self.fetch_into_state(path, state).await?;
+        let (checked_out_ref, checked_out_commit) = if let Some(ref refs_map) = refs {
+            if let Some(target_ref) = backup::select_default_checkout_ref(refs_map) {
+                let commit_oid = checkout_ref_to_worktree(path, &target_ref)?;
+                (Some(target_ref), Some(commit_oid))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        Ok(PullSummary {
+            fetch,
+            checked_out_ref,
+            checked_out_commit,
+        })
+    }
+}
+
+fn verify_epoch_chain(
+    repo_id: Uuid,
+    existing: &[EpochBundle],
+    incoming: &[EpochBundle],
+) -> Result<(), CoreError> {
+    let mut prev: Option<&EpochBundle> = existing.last();
+    for bundle in incoming {
+        if bundle.repo_id != repo_id {
+            return Err(CoreError::Crypto(CryptoError::InvalidTransition(
+                "epoch bundle repo_id mismatch".into(),
+            )));
+        }
+        verify_epoch_bundle(bundle, prev)?;
+        prev = Some(bundle);
+    }
+    Ok(())
+}
+
+fn find_epoch(epochs: &[EpochBundle], epoch: u64) -> Result<&EpochBundle, CoreError> {
+    epochs
+        .iter()
+        .find(|e| e.epoch == epoch)
+        .ok_or_else(|| CoreError::Store(format!("missing epoch bundle {epoch}")))
+}
+
+fn collect_ordered_vcs_keys(keys: &HashMap<u64, VcsEpochKey>, max_epoch: u64) -> Vec<VcsEpochKey> {
+    let mut entries: Vec<(&u64, &VcsEpochKey)> =
+        keys.iter().filter(|(e, _)| **e <= max_epoch).collect();
+    entries.sort_by_key(|(e, _)| **e);
+    entries.into_iter().map(|(_, k)| k.clone()).collect()
+}
+
+fn collect_ordered_social_keys(
+    keys: &HashMap<u64, SocialEpochKey>,
+    max_epoch: u64,
+) -> Vec<SocialEpochKey> {
+    let mut entries: Vec<(&u64, &SocialEpochKey)> =
+        keys.iter().filter(|(e, _)| **e <= max_epoch).collect();
+    entries.sort_by_key(|(e, _)| **e);
+    entries.into_iter().map(|(_, k)| k.clone()).collect()
+}
+
+fn collect_unique_chunk_ids(packs: &[PackRecord]) -> Vec<[u8; 32]> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for pack in packs {
+        for id in &pack.chunk_ids {
+            if seen.insert(*id) {
+                out.push(*id);
+            }
+        }
+    }
+    out
+}
+
+async fn upload_blobs_batched<T: SyncTransport>(
+    transport: &T,
+    repo_id: Uuid,
+    chunks: &[EncryptedBlobChunk],
+) -> Result<(), CoreError> {
+    if chunks.is_empty() {
+        return Ok(());
+    }
+    let mut batch: Vec<EncryptedBlobChunk> = Vec::new();
+    let mut est_bytes = 16usize;
+
+    for chunk in chunks {
+        let chunk_est = 32 + 8 + 64 + chunk.envelope.ciphertext.len();
+        if !batch.is_empty()
+            && (batch.len() >= MAX_UPLOAD_BATCH_COUNT
+                || est_bytes.saturating_add(chunk_est) > MAX_UPLOAD_BATCH_BYTES)
+        {
+            transport.upload_blobs(repo_id, &batch).await?;
+            batch.clear();
+            est_bytes = 16;
+        }
+        batch.push(chunk.clone());
+        est_bytes = est_bytes.saturating_add(chunk_est);
+    }
+
+    if !batch.is_empty() {
+        transport.upload_blobs(repo_id, &batch).await?;
+    }
+    Ok(())
+}
+
+async fn download_blobs_batched<T: SyncTransport>(
+    transport: &T,
+    repo_id: Uuid,
+    blob_ids: &[[u8; 32]],
+) -> Result<Vec<EncryptedBlobChunk>, CoreError> {
+    let mut out = Vec::with_capacity(blob_ids.len());
+    for batch in blob_ids.chunks(MAX_DOWNLOAD_BATCH_COUNT) {
+        let received = transport.download_blobs(repo_id, batch).await?;
+        out.extend(received);
+    }
+    Ok(out)
+}
+
+fn repo_info_from_state(path: &Path, state: &LocalRepoState) -> Result<RepoInfo, CoreError> {
+    let current = state.current_epoch()?;
+    Ok(RepoInfo {
+        repo_id: state.repo_id,
+        repo_name: state.repo_name.clone(),
+        local_path: path.to_path_buf(),
+        epoch: current.epoch,
+        manifest_seq: state.pin.manifest_seq,
+        social_seq: state.pin.social_seq,
+        state_root_fingerprint: state.state_root_fingerprint(),
+        policy: current.policy,
+    })
+}
+
+fn short_hex(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(16);
+    for &b in &bytes[..8] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}

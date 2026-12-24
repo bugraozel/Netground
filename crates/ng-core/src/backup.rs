@@ -1,0 +1,645 @@
+//! Hybrid PQC-signed `.ngbak` cold backup export and server-less Recovery Kit restore.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use ng_crypto::{
+    unwrap_epoch_keys_for_member, verify_epoch_bundle, EpochBundle, HybridKemKeypair,
+    HybridSignature, HybridSigningKeypair, HybridVerifyingKey, MemberEntry, RecoveryKit,
+    SocialEpochKey, VcsEpochKey,
+};
+use ng_social::{verify_and_decrypt_event, SignedSocialEvent};
+use ng_sync::LocalStatePin;
+use ng_vcs::{
+    checkout_ref_to_worktree, decrypt_and_join_pack, import_git_objects_bundle,
+    verify_and_decrypt_manifest, EncryptedBlobChunk, ManifestPayload, PackRecord, SignedManifest,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::store::{save_repo_state, write_file_atomic, LocalRepoState};
+use crate::{CoreError, DecryptedFeedItem};
+
+/// Fixed 8-byte header identifying Netground `.ngbak` cold backup archives.
+pub const COLD_BACKUP_MAGIC: &[u8; 8] = b"NGBAK001";
+
+/// Domain separator for hybrid PQC signatures covering `.ngbak` cold backup archives.
+pub const COLD_BACKUP_SIG_DOMAIN: &str = "netground-v1-cold-backup";
+
+/// Serializable `.ngbak` cold backup payload written directly after [`COLD_BACKUP_MAGIC`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColdBackupArchive {
+    pub repo_id: Uuid,
+    pub epochs: Vec<EpochBundle>,
+    pub latest_manifest: Option<SignedManifest>,
+    pub social_events: Vec<SignedSocialEvent>,
+    pub chunks: Vec<EncryptedBlobChunk>,
+    pub exporter_pubkey_hash: [u8; 32],
+    pub archive_signature: HybridSignature,
+}
+
+#[derive(Serialize)]
+struct ColdBackupSignable<'a> {
+    repo_id: Uuid,
+    epochs: &'a [EpochBundle],
+    latest_manifest: &'a Option<SignedManifest>,
+    social_events: &'a [SignedSocialEvent],
+    chunks: &'a [EncryptedBlobChunk],
+    exporter_pubkey_hash: [u8; 32],
+}
+
+/// Summary returned after exporting a `.ngbak` cold backup archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupSummary {
+    pub repo_id: Uuid,
+    pub epoch: u64,
+    pub manifest_seq: Option<u64>,
+    pub social_event_count: usize,
+    pub chunk_count: usize,
+    pub archive_bytes: u64,
+    pub out_file: PathBuf,
+}
+
+/// Summary returned after restoring a `.ngbak` cold backup archive completely offline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoredRepoSummary {
+    pub repo_id: Uuid,
+    pub repo_name: String,
+    pub epoch: u64,
+    pub manifest_seq: Option<u64>,
+    pub checked_out_ref: Option<String>,
+    pub checked_out_commit: Option<String>,
+    pub restored_feed_items: Vec<DecryptedFeedItem>,
+}
+
+struct TempDirGuard(Option<PathBuf>);
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("staging path still owned")
+    }
+
+    fn disarm(&mut self) -> PathBuf {
+        self.0.take().expect("staging path still owned")
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+/// Build, hybrid-PQC sign, and atomically write a `.ngbak` cold backup archive to `out_file`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_and_write_cold_backup(
+    repo_id: Uuid,
+    epochs: Vec<EpochBundle>,
+    latest_manifest: Option<SignedManifest>,
+    social_events: Vec<SignedSocialEvent>,
+    chunks: Vec<EncryptedBlobChunk>,
+    exporter_signer: &HybridSigningKeypair,
+    exporter_pubkey_hash: [u8; 32],
+    out_file: &Path,
+) -> Result<BackupSummary, CoreError> {
+    let latest_epoch = epochs
+        .last()
+        .ok_or_else(|| CoreError::Store("cannot export backup without epoch bundles".into()))?
+        .epoch;
+    let manifest_seq = latest_manifest.as_ref().map(|m| m.seq);
+    let social_event_count = social_events.len();
+    let chunk_count = chunks.len();
+
+    let signable = ColdBackupSignable {
+        repo_id,
+        epochs: &epochs,
+        latest_manifest: &latest_manifest,
+        social_events: &social_events,
+        chunks: &chunks,
+        exporter_pubkey_hash,
+    };
+    let signable_bytes = postcard::to_stdvec(&signable)
+        .map_err(|e| CoreError::Store(format!("failed to encode cold backup payload: {e}")))?;
+    let archive_signature = exporter_signer.sign(COLD_BACKUP_SIG_DOMAIN, &signable_bytes);
+
+    let archive = ColdBackupArchive {
+        repo_id,
+        epochs,
+        latest_manifest,
+        social_events,
+        chunks,
+        exporter_pubkey_hash,
+        archive_signature,
+    };
+    let encoded_archive = postcard::to_stdvec(&archive)
+        .map_err(|e| CoreError::Store(format!("failed to encode cold backup archive: {e}")))?;
+
+    let mut out_bytes = Vec::with_capacity(COLD_BACKUP_MAGIC.len() + encoded_archive.len());
+    out_bytes.extend_from_slice(COLD_BACKUP_MAGIC);
+    out_bytes.extend_from_slice(&encoded_archive);
+
+    write_file_atomic(out_file, &out_bytes)?;
+
+    Ok(BackupSummary {
+        repo_id,
+        epoch: latest_epoch,
+        manifest_seq,
+        social_event_count,
+        chunk_count,
+        archive_bytes: out_bytes.len() as u64,
+        out_file: out_file.to_path_buf(),
+    })
+}
+
+/// Parse a `.ngbak` archive, reject trailing bytes, verify the full `EpochBundle` chain, and
+/// verify the exporter's Hybrid PQC signature against the latest verified epoch.
+pub fn parse_and_verify_cold_backup(bytes: &[u8]) -> Result<ColdBackupArchive, CoreError> {
+    if bytes.len() < COLD_BACKUP_MAGIC.len()
+        || &bytes[..COLD_BACKUP_MAGIC.len()] != COLD_BACKUP_MAGIC
+    {
+        return Err(CoreError::BackupIntegrityFailed(
+            "invalid .ngbak magic header".into(),
+        ));
+    }
+
+    let (archive, rest) =
+        postcard::take_from_bytes::<ColdBackupArchive>(&bytes[COLD_BACKUP_MAGIC.len()..]).map_err(
+            |e| CoreError::BackupIntegrityFailed(format!("corrupt .ngbak archive encoding: {e}")),
+        )?;
+    if !rest.is_empty() {
+        return Err(CoreError::BackupIntegrityFailed(
+            "unexpected trailing bytes in .ngbak archive".into(),
+        ));
+    }
+
+    if archive.epochs.is_empty() {
+        return Err(CoreError::BackupIntegrityFailed(
+            "backup contains no epoch bundles".into(),
+        ));
+    }
+
+    for (idx, epoch_bundle) in archive.epochs.iter().enumerate() {
+        if epoch_bundle.repo_id != archive.repo_id {
+            return Err(CoreError::BackupIntegrityFailed(
+                "epoch bundle repo_id mismatch in backup".into(),
+            ));
+        }
+        let prev = if idx == 0 {
+            if epoch_bundle.epoch != 0 {
+                return Err(CoreError::BackupIntegrityFailed(
+                    "backup epoch chain must start at epoch 0".into(),
+                ));
+            }
+            None
+        } else {
+            Some(&archive.epochs[idx - 1])
+        };
+        verify_epoch_bundle(epoch_bundle, prev).map_err(|e| {
+            CoreError::BackupIntegrityFailed(format!(
+                "invalid epoch bundle at epoch {}: {e}",
+                epoch_bundle.epoch
+            ))
+        })?;
+    }
+
+    let latest_epoch = archive.epochs.last().expect("epochs verified non-empty");
+    let exporter = latest_epoch
+        .members
+        .iter()
+        .find(|m| m.user_pubkey_hash == archive.exporter_pubkey_hash)
+        .ok_or_else(|| {
+            CoreError::BackupIntegrityFailed(
+                "backup exporter is not an active member in latest epoch".into(),
+            )
+        })?;
+
+    let signable = ColdBackupSignable {
+        repo_id: archive.repo_id,
+        epochs: &archive.epochs,
+        latest_manifest: &archive.latest_manifest,
+        social_events: &archive.social_events,
+        chunks: &archive.chunks,
+        exporter_pubkey_hash: archive.exporter_pubkey_hash,
+    };
+    let signable_bytes = postcard::to_stdvec(&signable)
+        .map_err(|e| CoreError::BackupIntegrityFailed(format!("encoding error: {e}")))?;
+    verify_member_sig(
+        exporter,
+        COLD_BACKUP_SIG_DOMAIN,
+        &signable_bytes,
+        &archive.archive_signature,
+    )
+    .map_err(|_| CoreError::BackupIntegrityFailed("invalid backup archive signature".into()))?;
+
+    Ok(archive)
+}
+
+/// Restore a `.ngbak` cold backup completely offline using any active member's `RecoveryKit`.
+///
+/// Verifies archive integrity, epoch chain, exporter PQC signature, member authorization,
+/// manifest signature + AEAD, every chunk's `epoch == pack_record.epoch` binding, and social
+/// event DAG BEFORE staging and atomically moving into `dest_dir`. On any failure, `dest_dir`
+/// is left untouched.
+pub fn restore_cold_backup(
+    backup_file: &Path,
+    recovery_kit_bytes: &[u8],
+    passphrase: &str,
+    dest_dir: &Path,
+) -> Result<RestoredRepoSummary, CoreError> {
+    let dest_existed_empty = check_dest_dir_untouched(dest_dir)?;
+
+    let bytes = std::fs::read(backup_file)?;
+    let archive = parse_and_verify_cold_backup(&bytes)?;
+    restore_verified_archive(
+        archive,
+        recovery_kit_bytes,
+        passphrase,
+        dest_dir,
+        dest_existed_empty,
+    )
+}
+
+pub(crate) fn restore_verified_archive(
+    archive: ColdBackupArchive,
+    recovery_kit_bytes: &[u8],
+    passphrase: &str,
+    dest_dir: &Path,
+    dest_existed_empty: bool,
+) -> Result<RestoredRepoSummary, CoreError> {
+    let root = RecoveryKit::open(recovery_kit_bytes, passphrase)?;
+    let root_hash = root.pubkey_hash();
+    let latest_epoch = archive.epochs.last().expect("epochs verified non-empty");
+
+    if !latest_epoch
+        .members
+        .iter()
+        .any(|m| m.user_pubkey_hash == root_hash)
+    {
+        return Err(CoreError::NotAuthorizedInBackup);
+    }
+
+    let (vcs_keys, social_keys) =
+        unwrap_all_epoch_keys_for_kem(&archive.epochs, &root.recovery_kem).map_err(
+            |err| match err {
+                CoreError::Crypto(ng_crypto::CryptoError::AuthenticationFailed) => {
+                    CoreError::NotAuthorizedInBackup
+                }
+                other => other,
+            },
+        )?;
+
+    let mut chunk_map: HashMap<[u8; 32], EncryptedBlobChunk> =
+        HashMap::with_capacity(archive.chunks.len());
+    for chunk in archive.chunks {
+        if chunk_map.insert(chunk.blob_id, chunk).is_some() {
+            return Err(CoreError::BackupIntegrityFailed(
+                "duplicate chunk blob_id in backup archive".into(),
+            ));
+        }
+    }
+
+    let epoch_map: HashMap<u64, &EpochBundle> =
+        archive.epochs.iter().map(|e| (e.epoch, e)).collect();
+
+    let mut pin = LocalStatePin::new(archive.repo_id);
+    let mut repo_name = archive.repo_id.to_string();
+    let mut decoded_packs: Vec<Vec<u8>> = Vec::new();
+    let mut remote_refs: BTreeMap<String, String> = BTreeMap::new();
+    let mut manifest_seq = None;
+
+    if let Some(manifest) = &archive.latest_manifest {
+        if manifest.repo_id != archive.repo_id {
+            return Err(CoreError::BackupIntegrityFailed(
+                "manifest repo_id mismatch in backup".into(),
+            ));
+        }
+        let author_epoch = epoch_map.get(&manifest.epoch).ok_or_else(|| {
+            CoreError::BackupIntegrityFailed(format!(
+                "manifest references unknown epoch {}",
+                manifest.epoch
+            ))
+        })?;
+        let payload = verify_and_decrypt_manifest_for_epoch(manifest, &vcs_keys, author_epoch)?;
+        // Pin ONLY after full signature and AEAD verification succeeds.
+        pin.verify_and_advance_manifest(manifest)?;
+
+        verify_pack_chunk_epochs(&payload.pack_manifest, &chunk_map)?;
+        for pack in &payload.pack_manifest {
+            let raw_pack =
+                decrypt_and_join_pack(archive.repo_id, &vcs_keys, &pack.chunk_ids, &chunk_map)?;
+            decoded_packs.push(raw_pack);
+        }
+
+        repo_name = payload.repo_name;
+        remote_refs = payload.refs;
+        manifest_seq = Some(manifest.seq);
+    }
+
+    let mut restored_feed_items = Vec::new();
+    let mut expected_prev_hash: Option<[u8; 32]> = None;
+    for event in &archive.social_events {
+        if event.repo_id != archive.repo_id {
+            return Err(CoreError::BackupIntegrityFailed(
+                "social event repo_id mismatch in backup".into(),
+            ));
+        }
+        let author_epoch = epoch_map.get(&event.epoch).ok_or_else(|| {
+            CoreError::BackupIntegrityFailed(format!(
+                "social event references unknown epoch {}",
+                event.epoch
+            ))
+        })?;
+        let decrypted = verify_and_decrypt_event_for_epoch(
+            event,
+            &social_keys,
+            author_epoch,
+            expected_prev_hash,
+        )?;
+        // Pin ONLY after chain, AAD, and signature verification succeed.
+        pin.verify_and_advance_social(event)?;
+        expected_prev_hash = Some(event.event_hash());
+
+        if let Some(payload) = decrypted {
+            restored_feed_items.push(DecryptedFeedItem {
+                seq: event.seq,
+                epoch: event.epoch,
+                event_hash: event.event_hash(),
+                author_pubkey_hash: event.author_pubkey_hash,
+                payload,
+            });
+        }
+    }
+
+    // All verification and decryption succeeded — stage inside a sibling directory and move atomically.
+    let parent = dest_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let staging_path = parent.join(format!(".ng-restore-{}", Uuid::new_v4()));
+    std::fs::create_dir(&staging_path)?;
+    let mut staging = TempDirGuard::new(staging_path);
+
+    if decoded_packs.is_empty() {
+        import_git_objects_bundle(staging.path(), &[], &remote_refs)?;
+    } else {
+        for (idx, pack_bytes) in decoded_packs.iter().enumerate() {
+            let refs = if idx + 1 == decoded_packs.len() {
+                &remote_refs
+            } else {
+                &BTreeMap::new()
+            };
+            import_git_objects_bundle(staging.path(), pack_bytes, refs)?;
+        }
+    }
+
+    let (checked_out_ref, checked_out_commit) =
+        if let Some(target_ref) = select_default_checkout_ref(&remote_refs) {
+            let commit_oid = checkout_ref_to_worktree(staging.path(), &target_ref)?;
+            (Some(target_ref), Some(commit_oid))
+        } else {
+            (None, None)
+        };
+
+    let state = LocalRepoState {
+        repo_id: archive.repo_id,
+        repo_name: repo_name.clone(),
+        epochs: archive.epochs,
+        pin,
+        known_oids: HashSet::new(),
+        latest_manifest: archive.latest_manifest,
+        social_events: archive.social_events,
+    };
+    save_repo_state(staging.path(), &state)?;
+
+    if dest_existed_empty {
+        std::fs::remove_dir(dest_dir)?;
+    }
+    let final_staging = staging.disarm();
+    if let Err(err) = std::fs::rename(&final_staging, dest_dir) {
+        let _ = std::fs::remove_dir_all(&final_staging);
+        return Err(CoreError::Io(err));
+    }
+
+    Ok(RestoredRepoSummary {
+        repo_id: archive.repo_id,
+        repo_name,
+        epoch: state.current_epoch()?.epoch,
+        manifest_seq,
+        checked_out_ref,
+        checked_out_commit,
+        restored_feed_items,
+    })
+}
+
+pub(crate) fn check_dest_dir_untouched(dest_dir: &Path) -> Result<bool, CoreError> {
+    if !dest_dir.exists() {
+        return Ok(false);
+    }
+    if !dest_dir.is_dir() {
+        return Err(CoreError::InvalidArgument(format!(
+            "restore destination exists and is not a directory: {}",
+            dest_dir.display()
+        )));
+    }
+    if std::fs::read_dir(dest_dir)?.next().is_some() {
+        return Err(CoreError::InvalidArgument(format!(
+            "restore destination directory is not empty: {}",
+            dest_dir.display()
+        )));
+    }
+    Ok(true)
+}
+
+pub(crate) type EpochKeyMaps = (HashMap<u64, VcsEpochKey>, HashMap<u64, SocialEpochKey>);
+
+/// Unwrap VCS and Social epoch keys across the member's current continuous epoch tenure.
+///
+/// Always unwraps the latest epoch first (so policy restrictions such as `FreshBaseline` and
+/// `FromJoin` apply faithfully), then walks backwards stopping at the first epoch where this
+/// KEM key was absent so a member who continuously remained active retains earlier keys across
+/// multi-invite `FromJoin` rotations without leaking prior history to newer members.
+pub(crate) fn unwrap_all_epoch_keys_for_kem(
+    epochs: &[EpochBundle],
+    recipient_kem: &HybridKemKeypair,
+) -> Result<EpochKeyMaps, CoreError> {
+    let latest = epochs
+        .last()
+        .ok_or_else(|| CoreError::Store("repository has no epoch bundles".into()))?;
+    let (vcs_latest, soc_latest, vcs_hist, soc_hist) =
+        unwrap_epoch_keys_for_member(latest, recipient_kem)?;
+
+    let mut vcs_keys = HashMap::new();
+    let mut social_keys = HashMap::new();
+    vcs_keys.insert(vcs_latest.epoch, vcs_latest);
+    social_keys.insert(soc_latest.epoch, soc_latest);
+    for key in vcs_hist {
+        vcs_keys.entry(key.epoch).or_insert(key);
+    }
+    for key in soc_hist {
+        social_keys.entry(key.epoch).or_insert(key);
+    }
+
+    for earlier in epochs[..epochs.len() - 1].iter().rev() {
+        match unwrap_epoch_keys_for_member(earlier, recipient_kem) {
+            Ok((vcs_k, soc_k, earlier_vcs_hist, earlier_soc_hist)) => {
+                vcs_keys.entry(vcs_k.epoch).or_insert(vcs_k);
+                social_keys.entry(soc_k.epoch).or_insert(soc_k);
+                for key in earlier_vcs_hist {
+                    vcs_keys.entry(key.epoch).or_insert(key);
+                }
+                for key in earlier_soc_hist {
+                    social_keys.entry(key.epoch).or_insert(key);
+                }
+            }
+            Err(ng_crypto::CryptoError::AuthenticationFailed) => break,
+            Err(other) => return Err(CoreError::from(other)),
+        }
+    }
+
+    Ok((vcs_keys, social_keys))
+}
+
+/// Defense-in-depth check ensuring every chunk referenced in a [`PackRecord`] exists and carries
+/// the exact same epoch number as its owning `PackRecord`.
+pub(crate) fn verify_pack_chunk_epochs(
+    packs: &[PackRecord],
+    chunks: &HashMap<[u8; 32], EncryptedBlobChunk>,
+) -> Result<(), CoreError> {
+    for pack in packs {
+        for chunk_id in &pack.chunk_ids {
+            let chunk = chunks
+                .get(chunk_id)
+                .ok_or_else(|| ng_vcs::VcsError::MissingChunk(hex_encode(chunk_id)))?;
+            if chunk.epoch != pack.epoch {
+                return Err(CoreError::Vcs(ng_vcs::VcsError::ChunkEpochMismatch {
+                    expected: pack.epoch,
+                    actual: chunk.epoch,
+                }));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_and_decrypt_manifest_for_epoch(
+    manifest: &SignedManifest,
+    vcs_keys: &HashMap<u64, VcsEpochKey>,
+    author_epoch: &EpochBundle,
+) -> Result<ManifestPayload, CoreError> {
+    let member = author_epoch
+        .members
+        .iter()
+        .find(|m| m.user_pubkey_hash == manifest.author_pubkey_hash)
+        .ok_or_else(|| {
+            CoreError::Crypto(ng_crypto::CryptoError::InvalidTransition(
+                "manifest author is not an active member in manifest epoch".into(),
+            ))
+        })?;
+
+    let mut last_err = None;
+    for vk in candidate_verifying_keys(member) {
+        match verify_and_decrypt_manifest(manifest, vcs_keys, vk) {
+            Ok(payload) => return Ok(payload),
+            Err(ng_vcs::VcsError::Crypto(ng_crypto::CryptoError::InvalidSignature)) => {
+                last_err = Some(ng_vcs::VcsError::Crypto(
+                    ng_crypto::CryptoError::InvalidSignature,
+                ));
+            }
+            Err(other) => return Err(CoreError::from(other)),
+        }
+    }
+    Err(CoreError::from(last_err.unwrap_or(
+        ng_vcs::VcsError::Crypto(ng_crypto::CryptoError::InvalidSignature),
+    )))
+}
+
+pub(crate) fn verify_and_decrypt_event_for_epoch(
+    event: &SignedSocialEvent,
+    social_keys: &HashMap<u64, SocialEpochKey>,
+    author_epoch: &EpochBundle,
+    expected_prev_hash: Option<[u8; 32]>,
+) -> Result<Option<ng_social::SocialEventPayload>, CoreError> {
+    let member = author_epoch
+        .members
+        .iter()
+        .find(|m| m.user_pubkey_hash == event.author_pubkey_hash)
+        .ok_or_else(|| {
+            CoreError::Crypto(ng_crypto::CryptoError::InvalidTransition(
+                "social event author is not an active member in event epoch".into(),
+            ))
+        })?;
+
+    let mut last_err = None;
+    for vk in candidate_verifying_keys(member) {
+        match verify_and_decrypt_event(event, social_keys, vk, expected_prev_hash) {
+            Ok(payload) => return Ok(payload),
+            Err(ng_social::SocialError::Crypto(ng_crypto::CryptoError::InvalidSignature)) => {
+                last_err = Some(ng_social::SocialError::Crypto(
+                    ng_crypto::CryptoError::InvalidSignature,
+                ));
+            }
+            Err(other) => return Err(CoreError::from(other)),
+        }
+    }
+    Err(CoreError::from(last_err.unwrap_or(
+        ng_social::SocialError::Crypto(ng_crypto::CryptoError::InvalidSignature),
+    )))
+}
+
+pub(crate) fn select_default_checkout_ref(
+    remote_refs: &BTreeMap<String, String>,
+) -> Option<String> {
+    if remote_refs.contains_key("refs/heads/main") {
+        return Some("refs/remotes/netground/main".into());
+    }
+    if remote_refs.contains_key("refs/heads/master") {
+        return Some("refs/remotes/netground/master".into());
+    }
+    if let Some((name, _)) = remote_refs
+        .iter()
+        .find(|(k, _)| k.starts_with("refs/heads/"))
+    {
+        let branch = name.strip_prefix("refs/heads/").expect("prefix checked");
+        return Some(format!("refs/remotes/netground/{branch}"));
+    }
+    remote_refs
+        .keys()
+        .find(|k| k.starts_with("refs/tags/"))
+        .cloned()
+}
+
+fn candidate_verifying_keys(member: &MemberEntry) -> impl Iterator<Item = &HybridVerifyingKey> {
+    std::iter::once(&member.user_public.signing_vk)
+        .chain(member.devices.iter().map(|d| &d.signing_vk))
+}
+
+fn verify_member_sig(
+    member: &MemberEntry,
+    domain: &str,
+    msg: &[u8],
+    sig: &HybridSignature,
+) -> Result<(), ng_crypto::CryptoError> {
+    for vk in candidate_verifying_keys(member) {
+        if vk.verify(domain, msg, sig).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(ng_crypto::CryptoError::InvalidSignature)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
