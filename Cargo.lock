@@ -2771,8 +2771,11 @@ dependencies = [
 name = "ng-cli"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "axum",
  "chrono",
  "clap",
+ "gix",
  "ng-core",
  "ng-crypto",
  "ng-server",
@@ -2784,6 +2787,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

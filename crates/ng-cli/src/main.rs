@@ -1,14 +1,60 @@
-use chrono as _;
-use clap as _;
-use ng_crypto as _;
-use ng_social as _;
-use ng_sync as _;
-use ng_vcs as _;
-use serde_json as _;
-use thiserror as _;
-use tokio as _;
-use uuid as _;
+//! Executable entrypoint for the Netground developer CLI (`ng`).
 
-fn main() {
-    println!("ng v{}", ng_core::CORE_VERSION);
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::Parser;
+use ng_cli::{execute_cli, Cli, CliContext, TtyApprovalGate};
+use ng_core::OsKeyringVault;
+
+fn default_data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("NG_DATA_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return PathBuf::from(local_app_data).join("netground");
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("netground");
+    }
+    if let Some(user_profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(user_profile).join(".netground");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".netground");
+    }
+    PathBuf::from(".netground")
+}
+
+fn env_server_url() -> Option<String> {
+    std::env::var("NG_SERVER")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let mut cli = Cli::parse();
+    if cli.server.is_none() {
+        cli.server = env_server_url();
+    }
+
+    let ctx = CliContext {
+        default_data_dir: default_data_dir(),
+        vault: Arc::new(OsKeyringVault::default()),
+        approval_gate: Arc::new(TtyApprovalGate::stdin_stderr()),
+    };
+
+    match execute_cli(cli, &ctx).await {
+        Ok(output) => {
+            println!("{output}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }

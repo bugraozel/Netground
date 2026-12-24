@@ -1,0 +1,1147 @@
+//! `clap` command definitions and handlers delegating to [`NetgroundClient`].
+
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::Utc;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use ng_core::{
+    CoreError, DecryptedFeedItem, HumanApprovalGate, MemberInviteBundle, NetgroundClient,
+    SecretVault,
+};
+use ng_crypto::{CodeHistoryPolicy, RepoPolicy, Role, SocialHistoryPolicy};
+use ng_social::SocialEventKind;
+use ng_sync::HttpWsTransport;
+use ng_vcs as _;
+use thiserror::Error;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+const CONFIG_FILE_NAME: &str = "config.json";
+const RECOVERY_PASSPHRASE_ENV: &str = "NG_RECOVERY_PASSPHRASE";
+
+/// Errors returned by CLI argument resolution, local config I/O, or `ng-core` operations.
+#[derive(Debug, Error)]
+pub enum CliError {
+    #[error(transparent)]
+    Core(#[from] CoreError),
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("missing server URL: run `ng identity init --server <url>` or pass `--server <url>`")]
+    MissingServerUrl,
+    #[error("invalid server URL '{0}': expected http:// or https:// URL")]
+    InvalidServerUrl(String),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    #[error("unsupported option: {0}")]
+    Unsupported(String),
+}
+
+/// Injectable runtime dependencies allowing tests to run full CLI commands with `MemoryVault`.
+pub struct CliContext {
+    pub default_data_dir: PathBuf,
+    pub vault: Arc<dyn SecretVault>,
+    pub approval_gate: Arc<dyn HumanApprovalGate>,
+}
+
+/// Netground Zero-Knowledge Hybrid-PQC developer CLI (`ng`).
+#[derive(Debug, Parser)]
+#[command(name = "ng", version, about = "Netground Zero-Knowledge E2EE VCS CLI")]
+pub struct Cli {
+    /// Override local Netground data directory (defaults to OS data dir or $NG_DATA_DIR).
+    #[arg(long, global = true)]
+    pub data_dir: Option<PathBuf>,
+
+    /// Override configured Zero-Knowledge server URL (defaults to config.json or $NG_SERVER).
+    #[arg(long, global = true)]
+    pub server: Option<String>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Manage local hybrid-PQC identity, public invite bundles, and Recovery Kits.
+    Identity {
+        #[command(subcommand)]
+        command: IdentityCommand,
+    },
+    /// Initialize or inspect/update encrypted repository policy.
+    Repo {
+        #[command(subcommand)]
+        command: RepoCommand,
+    },
+    /// Invite a teammate by their exported public bundle JSON file.
+    Invite(InviteArgs),
+    /// Compute the symmetric Safety Number against a teammate's public bundle.
+    Verify(VerifyArgs),
+    /// Clone an encrypted Netground repository into a local directory.
+    Clone(CloneArgs),
+    /// Encrypt and push Git objects + manifest, with optional `"knk güncelledim"` ping.
+    Push(PushArgs),
+    /// Fetch and cryptographically verify remote epochs, objects, and team feed.
+    Fetch(PathArgs),
+    /// Fetch remote updates and check out the default branch into the working tree.
+    Pull(PathArgs),
+    /// Send an encrypted commit ping or chat note to the team feed.
+    Ping(PingArgs),
+    /// Display the decrypted, verified team feed and `state_root_fingerprint`.
+    Feed(PathArgs),
+    /// Manage repository membership.
+    Member {
+        #[command(subcommand)]
+        command: MemberCommand,
+    },
+    /// Create server snapshots and export/restore offline `.ngbak` cold backups.
+    Backup {
+        #[command(subcommand)]
+        command: BackupCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum IdentityCommand {
+    /// Generate a fresh root + device hybrid-PQC identity and register with `ng-server`.
+    Init(IdentityInitArgs),
+    /// Export this user's public invite bundle as JSON.
+    ExportBundle(OutPathArgs),
+    /// Seal `UserRootIdentity` into an Argon2id-encrypted Recovery Kit file.
+    ExportRecovery(ExportRecoveryArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RepoCommand {
+    /// Initialize a new encrypted Netground repository and create epoch 0.
+    Init(RepoInitArgs),
+    /// Show or rotate the repository's history and strict-signing policy.
+    Policy(RepoPolicyArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MemberCommand {
+    /// Revoke an active member by their 64-character hex `pubkey_hash` and rotate epoch keys.
+    Revoke(RevokeArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BackupCommand {
+    /// Record an immutable server snapshot pointer with an encrypted label.
+    Snapshot(SnapshotArgs),
+    /// Export a self-contained PQC-signed `.ngbak` cold backup archive.
+    Export(BackupExportArgs),
+    /// Restore a `.ngbak` cold backup offline using any active member's Recovery Kit.
+    Restore(BackupRestoreArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct IdentityInitArgs {
+    /// Zero-Knowledge `ng-server` base URL (can also be supplied via global `--server`).
+    #[arg(long)]
+    pub server: Option<String>,
+    /// Optional server registration invite code.
+    #[arg(long)]
+    pub invite_code: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct OutPathArgs {
+    /// Output file path.
+    #[arg(long)]
+    pub out: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ExportRecoveryArgs {
+    /// Output Recovery Kit file path.
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Passphrase used to encrypt the Recovery Kit (prompts if omitted).
+    #[arg(long)]
+    pub passphrase: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct RepoInitArgs {
+    /// Encrypted repository name (stored only inside AEAD-encrypted manifests).
+    pub name: String,
+    /// Local repository directory path.
+    #[arg(long, default_value = ".")]
+    pub path: PathBuf,
+    /// Social history visibility policy for future invited members.
+    #[arg(long, value_enum, default_value_t = SocialHistoryArg::FromJoin)]
+    pub social_history: SocialHistoryArg,
+    /// Code history visibility policy for future invited members.
+    #[arg(long, value_enum, default_value_t = CodeHistoryArg::Full)]
+    pub code_history: CodeHistoryArg,
+    /// Enable Strict Signing Mode (`strict_human_presence = true`).
+    #[arg(long)]
+    pub strict: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RepoPolicyArgs {
+    /// Local repository directory path.
+    #[arg(long, default_value = ".")]
+    pub path: PathBuf,
+    /// Social history visibility policy.
+    #[arg(long, value_enum)]
+    pub social_history: Option<SocialHistoryArg>,
+    /// Code history visibility policy.
+    #[arg(long, value_enum)]
+    pub code_history: Option<CodeHistoryArg>,
+    /// Toggle Strict Signing Mode (`on` or `off`).
+    #[arg(long, value_enum)]
+    pub strict: Option<OnOff>,
+}
+
+#[derive(Debug, Args)]
+pub struct InviteArgs {
+    /// Path to teammate's exported public bundle JSON file.
+    pub member_bundle_path: PathBuf,
+    /// Repository role to grant to the invited member.
+    #[arg(long, value_enum)]
+    pub role: RoleArg,
+    /// Local repository directory path.
+    #[arg(long, default_value = ".")]
+    pub path: PathBuf,
+    /// Assert that social history is granted (requires repo policy `--social-history full`).
+    #[arg(long)]
+    pub grant_social_history: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct VerifyArgs {
+    /// Path to teammate's exported public bundle JSON file.
+    pub member_bundle_path: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct CloneArgs {
+    /// Repository UUID to clone.
+    pub repo_id: Uuid,
+    /// Destination directory path.
+    pub dir: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct PushArgs {
+    /// Optional `"knk güncelledim"` commit ping message sent after pushing.
+    #[arg(short = 'm', long = "message")]
+    pub message: Option<String>,
+    /// Local repository directory path.
+    #[arg(long, default_value = ".")]
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct PathArgs {
+    /// Local repository directory path.
+    #[arg(long, default_value = ".")]
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct PingArgs {
+    /// Encrypted message to post to the team feed.
+    pub message: String,
+    /// Optional Git commit OID to attach (posts a CommitPing instead of a ChatNote).
+    #[arg(long)]
+    pub commit: Option<String>,
+    /// Local repository directory path.
+    #[arg(long, default_value = ".")]
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct RevokeArgs {
+    /// 64-character hex `pubkey_hash` of the member to revoke.
+    pub pubkey_hash: String,
+    /// Local repository directory path.
+    #[arg(long, default_value = ".")]
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct SnapshotArgs {
+    /// Encrypted snapshot label.
+    #[arg(long, default_value = "snapshot")]
+    pub label: String,
+    /// Local repository directory path.
+    #[arg(long, default_value = ".")]
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct BackupExportArgs {
+    /// Output `.ngbak` archive path.
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Local repository directory path.
+    #[arg(long, default_value = ".")]
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct BackupRestoreArgs {
+    /// Path to `.ngbak` cold backup archive.
+    pub file: PathBuf,
+    /// Path to an active member's Recovery Kit file.
+    #[arg(long)]
+    pub recovery: PathBuf,
+    /// Target directory for the restored repository.
+    #[arg(long = "to")]
+    pub to: PathBuf,
+    /// Passphrase for the Recovery Kit (prompts if omitted).
+    #[arg(long)]
+    pub passphrase: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum SocialHistoryArg {
+    FromJoin,
+    Full,
+}
+
+impl From<SocialHistoryArg> for SocialHistoryPolicy {
+    fn from(value: SocialHistoryArg) -> Self {
+        match value {
+            SocialHistoryArg::FromJoin => Self::FromJoin,
+            SocialHistoryArg::Full => Self::Full,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CodeHistoryArg {
+    Full,
+    FreshBaseline,
+}
+
+impl From<CodeHistoryArg> for CodeHistoryPolicy {
+    fn from(value: CodeHistoryArg) -> Self {
+        match value {
+            CodeHistoryArg::Full => Self::Full,
+            CodeHistoryArg::FreshBaseline => Self::FreshBaseline,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum RoleArg {
+    Admin,
+    Member,
+    ReadOnly,
+}
+
+impl From<RoleArg> for Role {
+    fn from(value: RoleArg) -> Self {
+        match value {
+            RoleArg::Admin => Self::Admin,
+            RoleArg::Member => Self::Member,
+            RoleArg::ReadOnly => Self::ReadOnly,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum OnOff {
+    On,
+    Off,
+}
+
+/// Execute a parsed [`Cli`] command using `ctx` and return formatted human-readable output.
+pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError> {
+    let data_dir = cli.data_dir.unwrap_or_else(|| ctx.default_data_dir.clone());
+    let global_server = cli.server;
+
+    match cli.command {
+        Command::Identity { command } => match command {
+            IdentityCommand::Init(args) => {
+                let raw_server = match args.server.or(global_server) {
+                    Some(s) => s,
+                    None => load_server_url(&data_dir)?,
+                };
+                let server_url = normalize_server_url(&raw_server)?;
+                let client = build_client(&server_url, ctx, &data_dir);
+                let (bundle, _root) = client.init_identity(args.invite_code.as_deref()).await?;
+                save_server_url(&data_dir, &server_url)?;
+                Ok(format!(
+                    "identity initialized\nserver_url: {server_url}\npubkey_hash: {}\nreminder: run `ng identity export-recovery --out <path>` to back up your root identity",
+                    hex_encode(&bundle.pubkey_hash)
+                ))
+            }
+            IdentityCommand::ExportBundle(args) => {
+                let client = build_offline_client(ctx, &data_dir);
+                let bundle = client.export_member_invite_bundle()?;
+                let json = serde_json::to_vec_pretty(&bundle)?;
+                write_file_atomic(&args.out, &json)?;
+                Ok(format!(
+                    "invite bundle exported\nout: {}\npubkey_hash: {}",
+                    args.out.display(),
+                    hex_encode(&bundle.pubkey_hash())
+                ))
+            }
+            IdentityCommand::ExportRecovery(args) => {
+                let passphrase = read_passphrase(args.passphrase)?;
+                let client = build_offline_client(ctx, &data_dir);
+                let kit_bytes = client.export_recovery_kit(&passphrase)?;
+                write_file_atomic(&args.out, &kit_bytes)?;
+                Ok(format!(
+                    "recovery kit exported\nout: {}\nbytes: {}",
+                    args.out.display(),
+                    kit_bytes.len()
+                ))
+            }
+        },
+        Command::Repo { command } => match command {
+            RepoCommand::Init(args) => {
+                let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
+                let policy = RepoPolicy {
+                    social_history: args.social_history.into(),
+                    code_history: args.code_history.into(),
+                    strict_human_presence: args.strict,
+                };
+                let info = client.init_repo(&args.path, &args.name, policy).await?;
+                Ok(format!(
+                    "repository initialized\nrepo_id: {}\nrepo_name: {}\npath: {}\nepoch: {}\npolicy: {}",
+                    info.repo_id,
+                    info.repo_name,
+                    info.local_path.display(),
+                    info.epoch,
+                    format_policy(&info.policy)
+                ))
+            }
+            RepoCommand::Policy(args) => {
+                let client = build_offline_client(ctx, &data_dir);
+                let current = client.repo_info(&args.path)?;
+                if args.social_history.is_none()
+                    && args.code_history.is_none()
+                    && args.strict.is_none()
+                {
+                    return Ok(format!(
+                        "repo_id: {}\nepoch: {}\npolicy: {}",
+                        current.repo_id,
+                        current.epoch,
+                        format_policy(&current.policy)
+                    ));
+                }
+
+                let mut next_policy = current.policy;
+                if let Some(social) = args.social_history {
+                    next_policy.social_history = social.into();
+                }
+                if let Some(code) = args.code_history {
+                    next_policy.code_history = code.into();
+                }
+                if let Some(strict) = args.strict {
+                    next_policy.strict_human_presence = matches!(strict, OnOff::On);
+                }
+
+                let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
+                let new_epoch = client.update_repo_policy(&args.path, next_policy).await?;
+                Ok(format!(
+                    "repository policy updated\nrepo_id: {}\nepoch: {new_epoch}\npolicy: {}",
+                    current.repo_id,
+                    format_policy(&next_policy)
+                ))
+            }
+        },
+        Command::Invite(args) => {
+            let bundle = load_invite_bundle(&args.member_bundle_path)?;
+            let offline = build_offline_client(ctx, &data_dir);
+            let info = offline.repo_info(&args.path)?;
+            if args.grant_social_history && info.policy.social_history != SocialHistoryPolicy::Full
+            {
+                return Err(CliError::Unsupported(
+                    "--grant-social-history requires repository policy `--social-history full` (run `ng repo policy --social-history full` first); `ng-core::NetgroundClient::invite_member` enforces repo-level SocialHistoryPolicy"
+                        .into(),
+                ));
+            }
+            let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
+            let role: Role = args.role.into();
+            let new_epoch = client.invite_member(&args.path, &bundle, role).await?;
+            Ok(format!(
+                "member invited\nrepo_id: {}\nepoch: {new_epoch}\npubkey_hash: {}\nrole: {}",
+                info.repo_id,
+                hex_encode(&bundle.pubkey_hash()),
+                format_role(role)
+            ))
+        }
+        Command::Verify(args) => {
+            let bundle = load_invite_bundle(&args.member_bundle_path)?;
+            let client = build_offline_client(ctx, &data_dir);
+            let safety_number = client.verify_safety_number(&bundle.user_public)?;
+            Ok(format!(
+                "safety_number: {safety_number}\npubkey_hash: {}",
+                hex_encode(&bundle.pubkey_hash())
+            ))
+        }
+        Command::Clone(args) => {
+            let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
+            let summary = client.clone_repo(args.repo_id, &args.dir).await?;
+            Ok(format!(
+                "repository cloned\nrepo_id: {}\npath: {}\nepoch: {}\nmanifest_seq: {}\nnew_social_events: {}\nchecked_out_ref: {}\nchecked_out_commit: {}\nstate_root_fingerprint: {}",
+                summary.fetch.repo_id,
+                args.dir.display(),
+                summary.fetch.epoch,
+                summary
+                    .fetch
+                    .manifest_seq
+                    .map_or_else(|| "(none)".into(), |s| s.to_string()),
+                summary.fetch.new_social_events,
+                summary.checked_out_ref.as_deref().unwrap_or("(none)"),
+                summary
+                    .checked_out_commit
+                    .as_deref()
+                    .map(short_oid)
+                    .unwrap_or("(none)"),
+                summary
+                    .fetch
+                    .state_root_fingerprint
+                    .as_deref()
+                    .unwrap_or("(none)"),
+            ))
+        }
+        Command::Push(args) => {
+            let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
+            let receipt = client.push(&args.path, args.message).await?;
+            let mut out = format!(
+                "push complete\nrepo_id: {}\nepoch: {}\nmanifest_seq: {}\nuploaded_chunks: {}\nstate_root_fingerprint: {}",
+                receipt.repo_id,
+                receipt.epoch,
+                receipt.manifest_seq,
+                receipt.uploaded_chunks,
+                receipt.state_root_fingerprint
+            );
+            if let Some(ping_seq) = receipt.ping_seq {
+                out.push_str(&format!("\nping_seq: {ping_seq}"));
+            }
+            Ok(out)
+        }
+        Command::Fetch(args) => {
+            let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
+            let summary = client.fetch(&args.path).await?;
+            Ok(format!(
+                "fetch complete\nrepo_id: {}\nepoch: {}\nmanifest_seq: {}\nnew_social_events: {}\nstate_root_fingerprint: {}",
+                summary.repo_id,
+                summary.epoch,
+                summary
+                    .manifest_seq
+                    .map_or_else(|| "(none)".into(), |s| s.to_string()),
+                summary.new_social_events,
+                summary.state_root_fingerprint.as_deref().unwrap_or("(none)")
+            ))
+        }
+        Command::Pull(args) => {
+            let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
+            let summary = client.pull(&args.path).await?;
+            Ok(format!(
+                "pull complete\nrepo_id: {}\nepoch: {}\nmanifest_seq: {}\nnew_social_events: {}\nchecked_out_ref: {}\nchecked_out_commit: {}\nstate_root_fingerprint: {}",
+                summary.fetch.repo_id,
+                summary.fetch.epoch,
+                summary
+                    .fetch
+                    .manifest_seq
+                    .map_or_else(|| "(none)".into(), |s| s.to_string()),
+                summary.fetch.new_social_events,
+                summary.checked_out_ref.as_deref().unwrap_or("(none)"),
+                summary
+                    .checked_out_commit
+                    .as_deref()
+                    .map(short_oid)
+                    .unwrap_or("(none)"),
+                summary
+                    .fetch
+                    .state_root_fingerprint
+                    .as_deref()
+                    .unwrap_or("(none)"),
+            ))
+        }
+        Command::Ping(args) => {
+            let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
+            let seq = client
+                .send_ping(&args.path, &args.message, args.commit)
+                .await?;
+            Ok(format!("ping sent\nseq: {seq}\nmessage: {}", args.message))
+        }
+        Command::Feed(args) => {
+            let client = build_offline_client(ctx, &data_dir);
+            let items = client.read_feed(&args.path).await?;
+            let fingerprint = client.state_root_fingerprint(&args.path)?;
+            Ok(format_feed_output(
+                &items,
+                fingerprint.as_deref(),
+                Utc::now().timestamp(),
+            ))
+        }
+        Command::Member { command } => match command {
+            MemberCommand::Revoke(args) => {
+                let target_hash = parse_pubkey_hash_hex(&args.pubkey_hash)?;
+                let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
+                let new_epoch = client.revoke_member(&args.path, target_hash).await?;
+                Ok(format!(
+                    "member revoked\nepoch: {new_epoch}\npubkey_hash: {}",
+                    hex_encode(&target_hash)
+                ))
+            }
+        },
+        Command::Backup { command } => match command {
+            BackupCommand::Snapshot(args) => {
+                let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
+                let record = client
+                    .create_server_snapshot(&args.path, &args.label)
+                    .await?;
+                Ok(format!(
+                    "snapshot created\nsnapshot_id: {}\nrepo_id: {}\nmanifest_seq: {}\ncreated_at_unix: {}",
+                    record.snapshot_id,
+                    record.repo_id,
+                    record.manifest_seq,
+                    record.created_at_unix
+                ))
+            }
+            BackupCommand::Export(args) => {
+                let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
+                let summary = client.export_cold_backup(&args.path, &args.out).await?;
+                Ok(format!(
+                    "cold backup exported\nrepo_id: {}\nepoch: {}\nmanifest_seq: {}\nsocial_events: {}\nchunks: {}\nbytes: {}\nout: {}",
+                    summary.repo_id,
+                    summary.epoch,
+                    summary
+                        .manifest_seq
+                        .map_or_else(|| "(none)".into(), |s| s.to_string()),
+                    summary.social_event_count,
+                    summary.chunk_count,
+                    summary.archive_bytes,
+                    summary.out_file.display()
+                ))
+            }
+            BackupCommand::Restore(args) => {
+                let passphrase = read_passphrase(args.passphrase)?;
+                let recovery_bytes = std::fs::read(&args.recovery)?;
+                let client = build_offline_client(ctx, &data_dir);
+                let restored = client
+                    .restore_cold_backup_with_gate(
+                        &args.file,
+                        &recovery_bytes,
+                        &passphrase,
+                        &args.to,
+                    )
+                    .await?;
+                Ok(format!(
+                    "cold backup restored\nrepo_id: {}\nrepo_name: {}\nto: {}\nepoch: {}\nmanifest_seq: {}\nchecked_out_ref: {}\nchecked_out_commit: {}\nrestored_feed_items: {}",
+                    restored.repo_id,
+                    restored.repo_name,
+                    args.to.display(),
+                    restored.epoch,
+                    restored
+                        .manifest_seq
+                        .map_or_else(|| "(none)".into(), |s| s.to_string()),
+                    restored.checked_out_ref.as_deref().unwrap_or("(none)"),
+                    restored
+                        .checked_out_commit
+                        .as_deref()
+                        .map(short_oid)
+                        .unwrap_or("(none)"),
+                    restored.restored_feed_items.len()
+                ))
+            }
+        },
+    }
+}
+
+fn build_client(
+    server_url: &str,
+    ctx: &CliContext,
+    data_dir: &Path,
+) -> NetgroundClient<HttpWsTransport> {
+    let transport = HttpWsTransport::new(server_url);
+    NetgroundClient::new(
+        transport,
+        Arc::clone(&ctx.vault),
+        Arc::clone(&ctx.approval_gate),
+        data_dir,
+    )
+}
+
+fn build_offline_client(ctx: &CliContext, data_dir: &Path) -> NetgroundClient<HttpWsTransport> {
+    // `HttpWsTransport::new` does not open any network connection.
+    build_client("http://127.0.0.1:0", ctx, data_dir)
+}
+
+async fn build_authenticated_client(
+    server_override: Option<String>,
+    ctx: &CliContext,
+    data_dir: &Path,
+) -> Result<NetgroundClient<HttpWsTransport>, CliError> {
+    let raw_server = match server_override {
+        Some(s) => s,
+        None => load_server_url(data_dir)?,
+    };
+    let server_url = normalize_server_url(&raw_server)?;
+    let client = build_client(&server_url, ctx, data_dir);
+    client.authenticate().await?;
+    Ok(client)
+}
+
+fn config_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(CONFIG_FILE_NAME)
+}
+
+pub fn normalize_server_url(raw: &str) -> Result<String, CliError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let valid_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"));
+    if valid_scheme.is_none_or(|rest| rest.is_empty()) {
+        return Err(CliError::InvalidServerUrl(raw.to_owned()));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn save_server_url(data_dir: &Path, server_url: &str) -> Result<(), CliError> {
+    let normalized = normalize_server_url(server_url)?;
+    let payload = serde_json::json!({ "server_url": normalized });
+    let bytes = serde_json::to_vec_pretty(&payload)?;
+    write_file_atomic(&config_path(data_dir), &bytes)
+}
+
+pub fn load_server_url(data_dir: &Path) -> Result<String, CliError> {
+    let path = config_path(data_dir);
+    if !path.exists() {
+        return Err(CliError::MissingServerUrl);
+    }
+    let bytes = std::fs::read(&path)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let raw = value
+        .get("server_url")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(CliError::MissingServerUrl)?;
+    normalize_server_url(raw)
+}
+
+fn load_invite_bundle(path: &Path) -> Result<MemberInviteBundle, CliError> {
+    let bytes = std::fs::read(path)?;
+    serde_json::from_slice(&bytes).map_err(CliError::from)
+}
+
+fn read_passphrase(flag: Option<String>) -> Result<Zeroizing<String>, CliError> {
+    let pass = if let Some(p) = flag {
+        Zeroizing::new(p)
+    } else if let Ok(p) = std::env::var(RECOVERY_PASSPHRASE_ENV) {
+        Zeroizing::new(p)
+    } else {
+        let mut stderr = io::stderr();
+        stderr.write_all(b"Recovery passphrase: ")?;
+        stderr.flush()?;
+        let mut line = Zeroizing::new(String::new());
+        io::stdin().read_line(&mut line)?;
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+        Zeroizing::new(trimmed)
+    };
+    if pass.is_empty() {
+        return Err(CliError::InvalidArgument(
+            "recovery passphrase must not be empty".into(),
+        ));
+    }
+    Ok(pass)
+}
+
+pub fn parse_pubkey_hash_hex(raw: &str) -> Result<[u8; 32], CliError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 {
+        return Err(CliError::InvalidArgument(
+            "pubkey_hash must be exactly 64 hex characters".into(),
+        ));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = decode_hex_nibble(bytes[i * 2])?;
+        let lo = decode_hex_nibble(bytes[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn decode_hex_nibble(b: u8) -> Result<u8, CliError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(CliError::InvalidArgument(
+            "pubkey_hash contains non-hex character".into(),
+        )),
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn short_oid(oid: &str) -> &str {
+    let end = oid.len().min(8);
+    &oid[..end]
+}
+
+fn format_policy(policy: &RepoPolicy) -> String {
+    let social = match policy.social_history {
+        SocialHistoryPolicy::FromJoin => "from-join",
+        SocialHistoryPolicy::Full => "full",
+    };
+    let code = match policy.code_history {
+        CodeHistoryPolicy::Full => "full",
+        CodeHistoryPolicy::FreshBaseline => "fresh-baseline",
+    };
+    let strict = if policy.strict_human_presence {
+        "on"
+    } else {
+        "off"
+    };
+    format!("social_history={social} code_history={code} strict={strict}")
+}
+
+fn format_role(role: Role) -> &'static str {
+    match role {
+        Role::Admin => "admin",
+        Role::Member => "member",
+        Role::ReadOnly => "read-only",
+    }
+}
+
+pub fn format_relative_timestamp(event_unix: i64, now_unix: i64) -> String {
+    let delta = now_unix.saturating_sub(event_unix);
+    if delta < 0 {
+        "in future".into()
+    } else if delta < 60 {
+        format!("{delta}s ago")
+    } else if delta < 3600 {
+        format!("{}m ago", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h ago", delta / 3600)
+    } else {
+        format!("{}d ago", delta / 86_400)
+    }
+}
+
+pub fn format_feed_output(
+    items: &[DecryptedFeedItem],
+    state_root_fingerprint: Option<&str>,
+    now_unix: i64,
+) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "state_root_fingerprint: {}",
+        state_root_fingerprint.unwrap_or("(none)")
+    ));
+    if items.is_empty() {
+        lines.push("(no feed items)".into());
+        return lines.join("\n");
+    }
+
+    for item in items {
+        let rel = format_relative_timestamp(item.payload.created_at_unix, now_unix);
+        let author = if item.payload.author_display_hint.is_empty() {
+            hex_encode(&item.author_pubkey_hash[..8])
+        } else {
+            item.payload.author_display_hint.clone()
+        };
+        match &item.payload.kind {
+            SocialEventKind::CommitPing {
+                message,
+                commit_oid,
+                mentions,
+                ..
+            } => {
+                let mention_suffix = if mentions.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [mentions: {}]", mentions.join(", "))
+                };
+                lines.push(format!(
+                    "#{} [e{}] {} ({}) commit {} — {}{}",
+                    item.seq,
+                    item.epoch,
+                    author,
+                    rel,
+                    short_oid(commit_oid),
+                    message,
+                    mention_suffix
+                ));
+            }
+            SocialEventKind::ChatNote { message, mentions } => {
+                let mention_suffix = if mentions.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [mentions: {}]", mentions.join(", "))
+                };
+                lines.push(format!(
+                    "#{} [e{}] {} ({}) note — {}{}",
+                    item.seq, item.epoch, author, rel, message, mention_suffix
+                ));
+            }
+            SocialEventKind::ReviewComment {
+                commit_oid,
+                file_path,
+                start_line,
+                end_line,
+                body,
+                status,
+            } => {
+                lines.push(format!(
+                    "#{} [e{}] {} ({}) review {:?} {} {}:{}–{} — {}",
+                    item.seq,
+                    item.epoch,
+                    author,
+                    rel,
+                    status,
+                    short_oid(commit_oid),
+                    file_path,
+                    start_line,
+                    end_line,
+                    body
+                ));
+            }
+        }
+    }
+
+    lines.join("\n")
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ng-file");
+    let tmp_path = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+
+    let res = (|| -> Result<(), CliError> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use ng_social::{ReviewStatus, SocialEventPayload};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn parses_all_cli_subcommands() {
+        let repo_id = Uuid::new_v4().to_string();
+        let hash = "ab".repeat(32);
+        let cases: Vec<Vec<&str>> = vec![
+            vec![
+                "ng",
+                "identity",
+                "init",
+                "--server",
+                "http://127.0.0.1:8080",
+                "--invite-code",
+                "INV",
+            ],
+            vec!["ng", "identity", "export-bundle", "--out", "me.json"],
+            vec![
+                "ng",
+                "identity",
+                "export-recovery",
+                "--out",
+                "me.ngkit",
+                "--passphrase",
+                "pw",
+            ],
+            vec![
+                "ng",
+                "repo",
+                "init",
+                "MyRepo",
+                "--social-history",
+                "full",
+                "--code-history",
+                "fresh-baseline",
+                "--strict",
+            ],
+            vec![
+                "ng",
+                "repo",
+                "policy",
+                "--social-history",
+                "from-join",
+                "--code-history",
+                "full",
+                "--strict",
+                "off",
+            ],
+            vec![
+                "ng",
+                "invite",
+                "bob.json",
+                "--role",
+                "read-only",
+                "--grant-social-history",
+            ],
+            vec!["ng", "verify", "bob.json"],
+            vec!["ng", "clone", &repo_id, "dest"],
+            vec!["ng", "push", "-m", "knk güncelledim haberin olsun"],
+            vec!["ng", "fetch"],
+            vec!["ng", "pull"],
+            vec!["ng", "ping", "selam", "--commit", "0123456789abcdef"],
+            vec!["ng", "feed"],
+            vec!["ng", "member", "revoke", &hash],
+            vec!["ng", "backup", "snapshot", "--label", "v1"],
+            vec!["ng", "backup", "export", "--out", "repo.ngbak"],
+            vec![
+                "ng",
+                "backup",
+                "restore",
+                "repo.ngbak",
+                "--recovery",
+                "me.ngkit",
+                "--to",
+                "out_dir",
+            ],
+        ];
+        for args in cases {
+            assert!(
+                Cli::try_parse_from(&args).is_ok(),
+                "failed to parse {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_server_url_roundtrip_and_validation() {
+        let tmp = TempDir::new().unwrap();
+        assert!(matches!(
+            load_server_url(tmp.path()),
+            Err(CliError::MissingServerUrl)
+        ));
+        assert!(save_server_url(tmp.path(), "ftp://bad.example").is_err());
+        assert!(save_server_url(tmp.path(), "https://").is_err());
+
+        save_server_url(tmp.path(), "http://127.0.0.1:9000/").unwrap();
+        assert_eq!(
+            load_server_url(tmp.path()).unwrap(),
+            "http://127.0.0.1:9000"
+        );
+    }
+
+    #[test]
+    fn parses_pubkey_hash_hex_strictly() {
+        let hex = "0a".repeat(32);
+        let parsed = parse_pubkey_hash_hex(&hex).unwrap();
+        assert_eq!(parsed, [0x0a; 32]);
+        assert_eq!(parse_pubkey_hash_hex(&"0A".repeat(32)).unwrap(), [0x0a; 32]);
+        assert!(parse_pubkey_hash_hex("0a").is_err());
+        assert!(parse_pubkey_hash_hex(&"zz".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn formats_relative_timestamps_and_feed_variants() {
+        assert_eq!(format_relative_timestamp(100, 105), "5s ago");
+        assert_eq!(format_relative_timestamp(100, 220), "2m ago");
+        assert_eq!(format_relative_timestamp(100, 7300), "2h ago");
+        assert_eq!(format_relative_timestamp(100, 172_900), "2d ago");
+        assert_eq!(format_relative_timestamp(200, 100), "in future");
+
+        let empty = format_feed_output(&[], None, 1000);
+        assert!(empty.contains("state_root_fingerprint: (none)"));
+        assert!(empty.contains("(no feed items)"));
+
+        let items = vec![
+            DecryptedFeedItem {
+                seq: 1,
+                epoch: 0,
+                event_hash: [1; 32],
+                author_pubkey_hash: [2; 32],
+                payload: SocialEventPayload {
+                    author_display_hint: "alice123".into(),
+                    created_at_unix: 995,
+                    kind: SocialEventKind::CommitPing {
+                        message: "knk güncelledim".into(),
+                        commit_oid: "abcdef0123456789".into(),
+                        changed_files_count: 1,
+                        mentions: vec!["@bob".into()],
+                    },
+                },
+            },
+            DecryptedFeedItem {
+                seq: 2,
+                epoch: 0,
+                event_hash: [3; 32],
+                author_pubkey_hash: [4; 32],
+                payload: SocialEventPayload {
+                    author_display_hint: String::new(),
+                    created_at_unix: 880,
+                    kind: SocialEventKind::ChatNote {
+                        message: "eyw knk".into(),
+                        mentions: vec![],
+                    },
+                },
+            },
+            DecryptedFeedItem {
+                seq: 3,
+                epoch: 1,
+                event_hash: [5; 32],
+                author_pubkey_hash: [6; 32],
+                payload: SocialEventPayload {
+                    author_display_hint: "bob456".into(),
+                    created_at_unix: 1000,
+                    kind: SocialEventKind::ReviewComment {
+                        commit_oid: "1122334455667788".into(),
+                        file_path: "src/lib.rs".into(),
+                        start_line: 10,
+                        end_line: 12,
+                        body: "lgtm".into(),
+                        status: ReviewStatus::Lgtm,
+                    },
+                },
+            },
+        ];
+
+        let rendered = format_feed_output(&items, Some("deadbeefcafebabe"), 1000);
+        assert!(rendered.contains("state_root_fingerprint: deadbeefcafebabe"));
+        assert!(rendered.contains("commit abcdef01 — knk güncelledim [mentions: @bob]"));
+        assert!(rendered.contains("note — eyw knk"));
+        assert!(rendered.contains("review Lgtm 11223344 src/lib.rs:10–12 — lgtm"));
+    }
+
+    #[test]
+    fn read_passphrase_rejects_empty_flag() {
+        assert!(read_passphrase(Some(String::new())).is_err());
+        assert_eq!(
+            read_passphrase(Some("secret".into())).unwrap().as_str(),
+            "secret"
+        );
+    }
+}
