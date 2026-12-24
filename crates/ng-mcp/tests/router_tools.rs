@@ -34,6 +34,7 @@ struct MockTransport {
     state: Arc<RwLock<MockServerState>>,
     calls: Arc<AtomicUsize>,
     authed_user: Arc<RwLock<Option<[u8; 32]>>>,
+    fail_next_manifest_push: Arc<AtomicBool>,
 }
 
 impl MockTransport {
@@ -42,7 +43,12 @@ impl MockTransport {
             state,
             calls: Arc::new(AtomicUsize::new(0)),
             authed_user: Arc::new(RwLock::new(None)),
+            fail_next_manifest_push: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn set_fail_next_manifest_push(&self, fail: bool) {
+        self.fail_next_manifest_push.store(fail, Ordering::SeqCst);
     }
 
     fn reset_calls(&self) {
@@ -178,6 +184,9 @@ impl SyncTransport for MockTransport {
     ) -> Result<(), SyncError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let _ = self.require_auth()?;
+        if self.fail_next_manifest_push.swap(false, Ordering::SeqCst) {
+            return Err(SyncError::Network("simulated outage".into()));
+        }
         let mut st = self.state.write().unwrap();
         let list = st.manifests.entry(manifest.repo_id).or_default();
         let current = list.last().map(|m| m.seq).unwrap_or(0);
@@ -1020,4 +1029,131 @@ async fn router_uses_default_git_author_validates_paths_and_fails_closed_on_tamp
     assert!(matches!(err, McpError::AuditIntegrityFailed(_)));
     let status = inspect_repo_status(&env.repo_a_dir).unwrap();
     assert_eq!(status.untracked, vec!["NEW.txt".to_owned()]);
+}
+
+#[tokio::test]
+async fn router_truncates_oversized_unknown_tool_and_resource_audit_fields() {
+    let env = setup_env(false).await;
+    let router = McpRouter::new(
+        env.transport.clone(),
+        env.vault.clone(),
+        &env.state_dir,
+        env.policy.clone(),
+        env.audit.clone(),
+        Arc::new(DenyAllGate),
+    );
+
+    let big_tool = "x".repeat(1_536 * 1024);
+    let err = router
+        .call_tool("codex", &big_tool, json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, McpError::AccessDenied(_)),
+        "expected AccessDenied for oversized tool, got {err:?}"
+    );
+    let entries = env.audit.read_all().unwrap();
+    let tool_entry = entries.last().unwrap();
+    assert_eq!(tool_entry.decision, AuditDecision::BlockedByPolicy);
+    assert!(tool_entry.action.chars().count() <= 201);
+    assert!(tool_entry.detail.chars().count() <= 201);
+
+    let big_uri = format!("netground://unknown/{}", "y".repeat(1_536 * 1024));
+    let err = router.read_resource("codex", &big_uri).await.unwrap_err();
+    assert!(
+        matches!(err, McpError::AccessDenied(_)),
+        "expected AccessDenied for oversized URI, got {err:?}"
+    );
+    let entries = env.audit.read_all().unwrap();
+    assert_eq!(entries.len(), 2);
+    let res_entry = entries.last().unwrap();
+    assert_eq!(res_entry.decision, AuditDecision::BlockedByPolicy);
+    assert!(res_entry.action.chars().count() <= 201);
+    assert!(res_entry.detail.chars().count() <= 201);
+}
+
+#[tokio::test]
+async fn router_records_committed_oid_when_push_fails_after_local_commit() {
+    let env = setup_env(false).await;
+    env.policy
+        .grant_repo("codex", env.repo_a_id, AgentTier::WriteGuarded)
+        .unwrap();
+
+    let gate = Arc::new(CountingGate::new(true));
+    let router = McpRouter::new(
+        env.transport.clone(),
+        env.vault.clone(),
+        &env.state_dir,
+        env.policy.clone(),
+        env.audit.clone(),
+        gate.clone(),
+    );
+
+    env.transport.set_fail_next_manifest_push(true);
+    let err = router
+        .call_tool(
+            "codex",
+            "netground_commit_and_push",
+            json!({
+                "repo_id": env.repo_a_id,
+                "commit_message": "local before fail"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, McpError::Core(_)),
+        "expected Core push error, got {err:?}"
+    );
+    assert_eq!(gate.count(), 1);
+
+    let repo = gix::open(&env.repo_a_dir).unwrap();
+    let head_oid = repo.head_commit().unwrap().id.to_hex().to_string();
+    let entries = env.audit.read_all().unwrap();
+    let last = entries.last().unwrap();
+    assert_eq!(last.decision, AuditDecision::Failed);
+    let expected_prefix = format!("local commit {head_oid} created before push failure:");
+    assert!(
+        last.detail.contains(&expected_prefix),
+        "expected audit detail {:?} to contain {:?}",
+        last.detail,
+        expected_prefix
+    );
+}
+
+#[tokio::test]
+async fn router_rejects_hand_edited_admin_policy_through_call_tool() {
+    let env = setup_env(false).await;
+    let policy_json = format!(
+        r#"{{ "version": 1, "agents": [{{ "agent_id": "codex", "grants": [{{ "repo_id": "{}", "tier": "admin" }}] }}] }}"#,
+        env.repo_a_id
+    );
+    std::fs::write(env.policy.path(), policy_json).unwrap();
+
+    let router = McpRouter::new(
+        env.transport.clone(),
+        env.vault.clone(),
+        &env.state_dir,
+        env.policy.clone(),
+        env.audit.clone(),
+        Arc::new(DenyAllGate),
+    );
+
+    for (tool, args) in [
+        ("netground_repo_status", json!({ "repo_id": env.repo_a_id })),
+        ("netground_repo_list", json!({})),
+    ] {
+        let before = env.audit.read_all().unwrap().len();
+        let err = router.call_tool("codex", tool, args).await.unwrap_err();
+        assert!(
+            matches!(err, McpError::InvalidPolicy(_)),
+            "expected InvalidPolicy for {tool}, got {err:?}"
+        );
+        let entries = env.audit.read_all().unwrap();
+        assert_eq!(entries.len(), before + 1);
+        assert_eq!(
+            entries.last().unwrap().decision,
+            AuditDecision::BlockedByPolicy
+        );
+    }
 }

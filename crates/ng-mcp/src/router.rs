@@ -301,7 +301,10 @@ impl<T: SyncTransport> McpRouter<T> {
     ) -> Result<Value, McpError> {
         let audit_agent = normalize_audit_agent_id(agent_id);
         match name {
-            "netground_repo_list" => self.tool_repo_list(&audit_agent, agent_id, name, args),
+            "netground_repo_list" => {
+                self.tool_repo_list(&audit_agent, agent_id, name, args)
+                    .await
+            }
             "netground_repo_status" => {
                 self.tool_repo_status(&audit_agent, agent_id, name, args)
                     .await
@@ -339,16 +342,19 @@ impl<T: SyncTransport> McpRouter<T> {
                     .await
             }
             other => {
-                let err = McpError::AccessDenied(format!("unknown or forbidden MCP tool: {other}"));
+                let bounded = truncate_chars(other, MAX_AUDIT_DETAIL_CHARS);
+                let err =
+                    McpError::AccessDenied(format!("unknown or forbidden MCP tool: {bounded}"));
                 self.finish_err(
                     &audit_agent,
                     None,
-                    other,
+                    &bounded,
                     RequiredTier::Admin,
                     AuditDecision::BlockedByPolicy,
-                    format!("blocked unknown tool {other}"),
+                    format!("blocked unknown tool {bounded}"),
                     err,
                 )
+                .await
             }
         }
     }
@@ -356,9 +362,9 @@ impl<T: SyncTransport> McpRouter<T> {
     /// Read a policy-checked, audited MCP resource.
     pub async fn read_resource(&self, agent_id: &str, uri: &str) -> Result<Value, McpError> {
         let audit_agent = normalize_audit_agent_id(agent_id);
-        let action = format!("resource:{uri}");
+        let action = truncate_chars(&format!("resource:{uri}"), MAX_AUDIT_DETAIL_CHARS);
         match parse_resource_uri(uri) {
-            Some(ParsedResource::RepoList) => match self.build_granted_repo_list(agent_id) {
+            Some(ParsedResource::RepoList) => match self.build_granted_repo_list(agent_id).await {
                 Ok(val) => {
                     let count = val["repos"].as_array().map_or(0, Vec::len);
                     self.finish_ok(
@@ -370,6 +376,7 @@ impl<T: SyncTransport> McpRouter<T> {
                         format!("listed {count} granted repo(s)"),
                         val,
                     )
+                    .await
                 }
                 Err(err) => {
                     let decision = policy_or_failure_decision(&err);
@@ -383,6 +390,7 @@ impl<T: SyncTransport> McpRouter<T> {
                         detail,
                         err,
                     )
+                    .await
                 }
             },
             Some(ParsedResource::Status(repo_id)) => {
@@ -392,17 +400,21 @@ impl<T: SyncTransport> McpRouter<T> {
                     repo_id,
                     &action,
                     RequiredTier::Read,
-                )?;
+                )
+                .await?;
                 match self.build_repo_status(repo_id).await {
-                    Ok((repo_name, val)) => self.finish_ok(
-                        &audit_agent,
-                        Some(repo_id),
-                        &action,
-                        RequiredTier::Read,
-                        AuditDecision::Allowed,
-                        format!("read status for '{repo_name}'"),
-                        val,
-                    ),
+                    Ok((repo_name, val)) => {
+                        self.finish_ok(
+                            &audit_agent,
+                            Some(repo_id),
+                            &action,
+                            RequiredTier::Read,
+                            AuditDecision::Allowed,
+                            format!("read status for '{repo_name}'"),
+                            val,
+                        )
+                        .await
+                    }
                     Err(err) => {
                         let detail = err.to_string();
                         self.finish_err(
@@ -414,6 +426,7 @@ impl<T: SyncTransport> McpRouter<T> {
                             detail,
                             err,
                         )
+                        .await
                     }
                 }
             }
@@ -424,7 +437,8 @@ impl<T: SyncTransport> McpRouter<T> {
                     repo_id,
                     &action,
                     RequiredTier::Read,
-                )?;
+                )
+                .await?;
                 match self.build_team_feed(repo_id, DEFAULT_FEED_LIMIT).await {
                     Ok((repo_name, val)) => {
                         let count = val["events"].as_array().map_or(0, Vec::len);
@@ -437,6 +451,7 @@ impl<T: SyncTransport> McpRouter<T> {
                             format!("read {count} feed event(s) for '{repo_name}'"),
                             val,
                         )
+                        .await
                     }
                     Err(err) => {
                         let detail = err.to_string();
@@ -449,25 +464,29 @@ impl<T: SyncTransport> McpRouter<T> {
                             detail,
                             err,
                         )
+                        .await
                     }
                 }
             }
             None => {
-                let err = McpError::AccessDenied(format!("unknown or disallowed resource: {uri}"));
+                let bounded = truncate_chars(uri, MAX_AUDIT_DETAIL_CHARS);
+                let err =
+                    McpError::AccessDenied(format!("unknown or disallowed resource: {bounded}"));
                 self.finish_err(
                     &audit_agent,
                     None,
                     &action,
                     RequiredTier::Read,
                     AuditDecision::BlockedByPolicy,
-                    format!("blocked resource {uri}"),
+                    format!("blocked resource {bounded}"),
                     err,
                 )
+                .await
             }
         }
     }
 
-    fn tool_repo_list(
+    async fn tool_repo_list(
         &self,
         audit_agent: &str,
         agent_id: &str,
@@ -478,18 +497,20 @@ impl<T: SyncTransport> McpRouter<T> {
             Ok(v) => v,
             Err(err) => {
                 let detail = err.to_string();
-                return self.finish_err(
-                    audit_agent,
-                    None,
-                    action,
-                    RequiredTier::Read,
-                    AuditDecision::Failed,
-                    detail,
-                    err,
-                );
+                return self
+                    .finish_err(
+                        audit_agent,
+                        None,
+                        action,
+                        RequiredTier::Read,
+                        AuditDecision::Failed,
+                        detail,
+                        err,
+                    )
+                    .await;
             }
         };
-        match self.build_granted_repo_list(agent_id) {
+        match self.build_granted_repo_list(agent_id).await {
             Ok(val) => {
                 let count = val["repos"].as_array().map_or(0, Vec::len);
                 self.finish_ok(
@@ -501,6 +522,7 @@ impl<T: SyncTransport> McpRouter<T> {
                     format!("listed {count} granted repo(s)"),
                     val,
                 )
+                .await
             }
             Err(err) => {
                 let decision = policy_or_failure_decision(&err);
@@ -514,6 +536,7 @@ impl<T: SyncTransport> McpRouter<T> {
                     detail,
                     err,
                 )
+                .await
             }
         }
     }
@@ -525,33 +548,39 @@ impl<T: SyncTransport> McpRouter<T> {
         action: &str,
         args: Value,
     ) -> Result<Value, McpError> {
-        let repo_id =
-            self.authorize_repo_tool(audit_agent, agent_id, action, RequiredTier::Read, &args)?;
+        let repo_id = self
+            .authorize_repo_tool(audit_agent, agent_id, action, RequiredTier::Read, &args)
+            .await?;
         let _: RepoIdArgs = match parse_args(args) {
             Ok(v) => v,
             Err(err) => {
                 let detail = err.to_string();
-                return self.finish_err(
+                return self
+                    .finish_err(
+                        audit_agent,
+                        Some(repo_id),
+                        action,
+                        RequiredTier::Read,
+                        AuditDecision::Failed,
+                        detail,
+                        err,
+                    )
+                    .await;
+            }
+        };
+        match self.build_repo_status(repo_id).await {
+            Ok((repo_name, val)) => {
+                self.finish_ok(
                     audit_agent,
                     Some(repo_id),
                     action,
                     RequiredTier::Read,
-                    AuditDecision::Failed,
-                    detail,
-                    err,
-                );
+                    AuditDecision::Allowed,
+                    format!("inspected status for '{repo_name}'"),
+                    val,
+                )
+                .await
             }
-        };
-        match self.build_repo_status(repo_id).await {
-            Ok((repo_name, val)) => self.finish_ok(
-                audit_agent,
-                Some(repo_id),
-                action,
-                RequiredTier::Read,
-                AuditDecision::Allowed,
-                format!("inspected status for '{repo_name}'"),
-                val,
-            ),
             Err(err) => {
                 let detail = err.to_string();
                 self.finish_err(
@@ -563,6 +592,7 @@ impl<T: SyncTransport> McpRouter<T> {
                     detail,
                     err,
                 )
+                .await
             }
         }
     }
@@ -574,21 +604,24 @@ impl<T: SyncTransport> McpRouter<T> {
         action: &str,
         args: Value,
     ) -> Result<Value, McpError> {
-        let repo_id =
-            self.authorize_repo_tool(audit_agent, agent_id, action, RequiredTier::Read, &args)?;
+        let repo_id = self
+            .authorize_repo_tool(audit_agent, agent_id, action, RequiredTier::Read, &args)
+            .await?;
         let parsed: RepoDiffArgs = match parse_args(args) {
             Ok(v) => v,
             Err(err) => {
                 let detail = err.to_string();
-                return self.finish_err(
-                    audit_agent,
-                    Some(repo_id),
-                    action,
-                    RequiredTier::Read,
-                    AuditDecision::Failed,
-                    detail,
-                    err,
-                );
+                return self
+                    .finish_err(
+                        audit_agent,
+                        Some(repo_id),
+                        action,
+                        RequiredTier::Read,
+                        AuditDecision::Failed,
+                        detail,
+                        err,
+                    )
+                    .await;
             }
         };
         let res = async {
@@ -621,15 +654,18 @@ impl<T: SyncTransport> McpRouter<T> {
         }
         .await;
         match res {
-            Ok((repo_name, diff_len, val)) => self.finish_ok(
-                audit_agent,
-                Some(repo_id),
-                action,
-                RequiredTier::Read,
-                AuditDecision::Allowed,
-                format!("computed diff ({diff_len} bytes) for '{repo_name}'"),
-                val,
-            ),
+            Ok((repo_name, diff_len, val)) => {
+                self.finish_ok(
+                    audit_agent,
+                    Some(repo_id),
+                    action,
+                    RequiredTier::Read,
+                    AuditDecision::Allowed,
+                    format!("computed diff ({diff_len} bytes) for '{repo_name}'"),
+                    val,
+                )
+                .await
+            }
             Err(err) => {
                 let detail = err.to_string();
                 self.finish_err(
@@ -641,6 +677,7 @@ impl<T: SyncTransport> McpRouter<T> {
                     detail,
                     err,
                 )
+                .await
             }
         }
     }
@@ -652,21 +689,24 @@ impl<T: SyncTransport> McpRouter<T> {
         action: &str,
         args: Value,
     ) -> Result<Value, McpError> {
-        let repo_id =
-            self.authorize_repo_tool(audit_agent, agent_id, action, RequiredTier::Read, &args)?;
+        let repo_id = self
+            .authorize_repo_tool(audit_agent, agent_id, action, RequiredTier::Read, &args)
+            .await?;
         let parsed: TeamFeedArgs = match parse_args(args) {
             Ok(v) => v,
             Err(err) => {
                 let detail = err.to_string();
-                return self.finish_err(
-                    audit_agent,
-                    Some(repo_id),
-                    action,
-                    RequiredTier::Read,
-                    AuditDecision::Failed,
-                    detail,
-                    err,
-                );
+                return self
+                    .finish_err(
+                        audit_agent,
+                        Some(repo_id),
+                        action,
+                        RequiredTier::Read,
+                        AuditDecision::Failed,
+                        detail,
+                        err,
+                    )
+                    .await;
             }
         };
         let limit = parsed
@@ -685,6 +725,7 @@ impl<T: SyncTransport> McpRouter<T> {
                     format!("read {count} feed event(s) for '{repo_name}'"),
                     val,
                 )
+                .await
             }
             Err(err) => {
                 let detail = err.to_string();
@@ -697,6 +738,7 @@ impl<T: SyncTransport> McpRouter<T> {
                     detail,
                     err,
                 )
+                .await
             }
         }
     }
@@ -708,21 +750,24 @@ impl<T: SyncTransport> McpRouter<T> {
         action: &str,
         args: Value,
     ) -> Result<Value, McpError> {
-        let repo_id =
-            self.authorize_repo_tool(audit_agent, agent_id, action, RequiredTier::Read, &args)?;
+        let repo_id = self
+            .authorize_repo_tool(audit_agent, agent_id, action, RequiredTier::Read, &args)
+            .await?;
         let _: RepoIdArgs = match parse_args(args) {
             Ok(v) => v,
             Err(err) => {
                 let detail = err.to_string();
-                return self.finish_err(
-                    audit_agent,
-                    Some(repo_id),
-                    action,
-                    RequiredTier::Read,
-                    AuditDecision::Failed,
-                    detail,
-                    err,
-                );
+                return self
+                    .finish_err(
+                        audit_agent,
+                        Some(repo_id),
+                        action,
+                        RequiredTier::Read,
+                        AuditDecision::Failed,
+                        detail,
+                        err,
+                    )
+                    .await;
             }
         };
         let res = async {
@@ -743,15 +788,18 @@ impl<T: SyncTransport> McpRouter<T> {
         }
         .await;
         match res {
-            Ok((repo_name, new_events, val)) => self.finish_ok(
-                audit_agent,
-                Some(repo_id),
-                action,
-                RequiredTier::Read,
-                AuditDecision::Allowed,
-                format!("fetched updates for '{repo_name}' ({new_events} new social event(s))"),
-                val,
-            ),
+            Ok((repo_name, new_events, val)) => {
+                self.finish_ok(
+                    audit_agent,
+                    Some(repo_id),
+                    action,
+                    RequiredTier::Read,
+                    AuditDecision::Allowed,
+                    format!("fetched updates for '{repo_name}' ({new_events} new social event(s))"),
+                    val,
+                )
+                .await
+            }
             Err(err) => {
                 let detail = err.to_string();
                 self.finish_err(
@@ -763,6 +811,7 @@ impl<T: SyncTransport> McpRouter<T> {
                     detail,
                     err,
                 )
+                .await
             }
         }
     }
@@ -774,21 +823,24 @@ impl<T: SyncTransport> McpRouter<T> {
         action: &str,
         args: Value,
     ) -> Result<Value, McpError> {
-        let repo_id =
-            self.authorize_repo_tool(audit_agent, agent_id, action, RequiredTier::Read, &args)?;
+        let repo_id = self
+            .authorize_repo_tool(audit_agent, agent_id, action, RequiredTier::Read, &args)
+            .await?;
         let _: RepoIdArgs = match parse_args(args) {
             Ok(v) => v,
             Err(err) => {
                 let detail = err.to_string();
-                return self.finish_err(
-                    audit_agent,
-                    Some(repo_id),
-                    action,
-                    RequiredTier::Read,
-                    AuditDecision::Failed,
-                    detail,
-                    err,
-                );
+                return self
+                    .finish_err(
+                        audit_agent,
+                        Some(repo_id),
+                        action,
+                        RequiredTier::Read,
+                        AuditDecision::Failed,
+                        detail,
+                        err,
+                    )
+                    .await;
             }
         };
         let res = async {
@@ -820,15 +872,18 @@ impl<T: SyncTransport> McpRouter<T> {
         }
         .await;
         match res {
-            Ok((repo_name, count, val)) => self.finish_ok(
-                audit_agent,
-                Some(repo_id),
-                action,
-                RequiredTier::Read,
-                AuditDecision::Allowed,
-                format!("listed {count} snapshot(s) for '{repo_name}'"),
-                val,
-            ),
+            Ok((repo_name, count, val)) => {
+                self.finish_ok(
+                    audit_agent,
+                    Some(repo_id),
+                    action,
+                    RequiredTier::Read,
+                    AuditDecision::Allowed,
+                    format!("listed {count} snapshot(s) for '{repo_name}'"),
+                    val,
+                )
+                .await
+            }
             Err(err) => {
                 let detail = err.to_string();
                 self.finish_err(
@@ -840,6 +895,7 @@ impl<T: SyncTransport> McpRouter<T> {
                     detail,
                     err,
                 )
+                .await
             }
         }
     }
@@ -851,25 +907,28 @@ impl<T: SyncTransport> McpRouter<T> {
         action: &str,
         args: Value,
     ) -> Result<Value, McpError> {
-        let repo_id =
-            self.authorize_repo_tool(audit_agent, agent_id, action, RequiredTier::Draft, &args)?;
+        let repo_id = self
+            .authorize_repo_tool(audit_agent, agent_id, action, RequiredTier::Draft, &args)
+            .await?;
         let parsed: DraftCommitArgs = match parse_args(args) {
             Ok(v) => v,
             Err(err) => {
                 let detail = err.to_string();
-                return self.finish_err(
-                    audit_agent,
-                    Some(repo_id),
-                    action,
-                    RequiredTier::Draft,
-                    AuditDecision::Failed,
-                    detail,
-                    err,
-                );
+                return self
+                    .finish_err(
+                        audit_agent,
+                        Some(repo_id),
+                        action,
+                        RequiredTier::Draft,
+                        AuditDecision::Failed,
+                        detail,
+                        err,
+                    )
+                    .await;
             }
         };
         // Fail closed before creating a local commit if the audit log is unreadable/corrupt.
-        self.audit.read_all()?;
+        self.verify_audit_log().await?;
         let res = async {
             validate_non_empty("message", &parsed.message)?;
             validate_optional_paths(parsed.paths.as_deref())?;
@@ -905,15 +964,18 @@ impl<T: SyncTransport> McpRouter<T> {
         }
         .await;
         match res {
-            Ok((repo_name, oid, changed, val)) => self.finish_ok(
-                audit_agent,
-                Some(repo_id),
-                action,
-                RequiredTier::Draft,
-                AuditDecision::Allowed,
-                format!("draft commit {oid} ({changed} file(s)) on '{repo_name}'"),
-                val,
-            ),
+            Ok((repo_name, oid, changed, val)) => {
+                self.finish_ok(
+                    audit_agent,
+                    Some(repo_id),
+                    action,
+                    RequiredTier::Draft,
+                    AuditDecision::Allowed,
+                    format!("draft commit {oid} ({changed} file(s)) on '{repo_name}'"),
+                    val,
+                )
+                .await
+            }
             Err(err) => {
                 let detail = err.to_string();
                 self.finish_err(
@@ -925,6 +987,7 @@ impl<T: SyncTransport> McpRouter<T> {
                     detail,
                     err,
                 )
+                .await
             }
         }
     }
@@ -936,31 +999,35 @@ impl<T: SyncTransport> McpRouter<T> {
         action: &str,
         args: Value,
     ) -> Result<Value, McpError> {
-        let repo_id = self.authorize_repo_tool(
-            audit_agent,
-            agent_id,
-            action,
-            RequiredTier::WriteGuarded,
-            &args,
-        )?;
+        let repo_id = self
+            .authorize_repo_tool(
+                audit_agent,
+                agent_id,
+                action,
+                RequiredTier::WriteGuarded,
+                &args,
+            )
+            .await?;
         let parsed: CommitAndPushArgs = match parse_args(args) {
             Ok(v) => v,
             Err(err) => {
                 let detail = err.to_string();
-                return self.finish_err(
-                    audit_agent,
-                    Some(repo_id),
-                    action,
-                    RequiredTier::WriteGuarded,
-                    AuditDecision::Failed,
-                    detail,
-                    err,
-                );
+                return self
+                    .finish_err(
+                        audit_agent,
+                        Some(repo_id),
+                        action,
+                        RequiredTier::WriteGuarded,
+                        AuditDecision::Failed,
+                        detail,
+                        err,
+                    )
+                    .await;
             }
         };
 
         // Fail closed before any commit/approval/network I/O if the audit log is unreadable/corrupt.
-        self.audit.read_all()?;
+        self.verify_audit_log().await?;
 
         let (entry, repo_name) = match (|| -> Result<_, McpError> {
             if parsed.paths.is_some() && parsed.commit_message.is_none() {
@@ -978,15 +1045,17 @@ impl<T: SyncTransport> McpRouter<T> {
             Ok(v) => v,
             Err(err) => {
                 let detail = err.to_string();
-                return self.finish_err(
-                    audit_agent,
-                    Some(repo_id),
-                    action,
-                    RequiredTier::WriteGuarded,
-                    AuditDecision::Failed,
-                    detail,
-                    err,
-                );
+                return self
+                    .finish_err(
+                        audit_agent,
+                        Some(repo_id),
+                        action,
+                        RequiredTier::WriteGuarded,
+                        AuditDecision::Failed,
+                        detail,
+                        err,
+                    )
+                    .await;
             }
         };
 
@@ -1001,24 +1070,25 @@ impl<T: SyncTransport> McpRouter<T> {
         self.require_human_approval(audit_agent, repo_id, action, &repo_name, &approval_action)
             .await?;
 
+        let mut committed_oid: Option<String> = None;
         let res = async {
             let committed = if let Some(commit_msg) = parsed.commit_message.clone() {
                 let path = entry.local_path.clone();
                 let paths = parsed.paths.clone();
-                Some(
-                    tokio::task::spawn_blocking(move || {
-                        let (author_name, author_email) = read_git_author(&path);
-                        create_worktree_commit(
-                            &path,
-                            &commit_msg,
-                            &author_name,
-                            &author_email,
-                            paths.as_deref(),
-                        )
-                    })
-                    .await
-                    .map_err(|e| McpError::Protocol(format!("commit task failed: {e}")))??,
-                )
+                let (oid, count) = tokio::task::spawn_blocking(move || {
+                    let (author_name, author_email) = read_git_author(&path);
+                    create_worktree_commit(
+                        &path,
+                        &commit_msg,
+                        &author_name,
+                        &author_email,
+                        paths.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|e| McpError::Protocol(format!("commit task failed: {e}")))??;
+                committed_oid = Some(oid.clone());
+                Some((oid, count))
             } else {
                 None
             };
@@ -1026,7 +1096,7 @@ impl<T: SyncTransport> McpRouter<T> {
                 .client
                 .push(&entry.local_path, parsed.ping_message.clone())
                 .await?;
-            let (committed_oid, changed_files_count) = match committed {
+            let (oid_out, changed_files_count) = match committed {
                 Some((oid, count)) => (Some(oid), Some(count)),
                 None => (None, None),
             };
@@ -1043,7 +1113,7 @@ impl<T: SyncTransport> McpRouter<T> {
                 json!({
                     "repo_id": receipt.repo_id,
                     "repo_name": repo_name,
-                    "committed_oid": committed_oid,
+                    "committed_oid": oid_out,
                     "changed_files_count": changed_files_count,
                     "epoch": receipt.epoch,
                     "manifest_seq": receipt.manifest_seq,
@@ -1055,17 +1125,23 @@ impl<T: SyncTransport> McpRouter<T> {
         }
         .await;
         match res {
-            Ok((detail, val)) => self.finish_ok(
-                audit_agent,
-                Some(repo_id),
-                action,
-                RequiredTier::WriteGuarded,
-                AuditDecision::Approved,
-                detail,
-                val,
-            ),
+            Ok((detail, val)) => {
+                self.finish_ok(
+                    audit_agent,
+                    Some(repo_id),
+                    action,
+                    RequiredTier::WriteGuarded,
+                    AuditDecision::Approved,
+                    detail,
+                    val,
+                )
+                .await
+            }
             Err(err) => {
-                let detail = err.to_string();
+                let detail = match committed_oid {
+                    Some(oid) => format!("local commit {oid} created before push failure: {err}"),
+                    None => err.to_string(),
+                };
                 self.finish_err(
                     audit_agent,
                     Some(repo_id),
@@ -1075,6 +1151,7 @@ impl<T: SyncTransport> McpRouter<T> {
                     detail,
                     err,
                 )
+                .await
             }
         }
     }
@@ -1086,31 +1163,35 @@ impl<T: SyncTransport> McpRouter<T> {
         action: &str,
         args: Value,
     ) -> Result<Value, McpError> {
-        let repo_id = self.authorize_repo_tool(
-            audit_agent,
-            agent_id,
-            action,
-            RequiredTier::WriteGuarded,
-            &args,
-        )?;
+        let repo_id = self
+            .authorize_repo_tool(
+                audit_agent,
+                agent_id,
+                action,
+                RequiredTier::WriteGuarded,
+                &args,
+            )
+            .await?;
         let parsed: SendPingArgs = match parse_args(args) {
             Ok(v) => v,
             Err(err) => {
                 let detail = err.to_string();
-                return self.finish_err(
-                    audit_agent,
-                    Some(repo_id),
-                    action,
-                    RequiredTier::WriteGuarded,
-                    AuditDecision::Failed,
-                    detail,
-                    err,
-                );
+                return self
+                    .finish_err(
+                        audit_agent,
+                        Some(repo_id),
+                        action,
+                        RequiredTier::WriteGuarded,
+                        AuditDecision::Failed,
+                        detail,
+                        err,
+                    )
+                    .await;
             }
         };
 
         // Fail closed before approval/network I/O if the audit log is unreadable/corrupt.
-        self.audit.read_all()?;
+        self.verify_audit_log().await?;
 
         let (entry, repo_name) = match (|| -> Result<_, McpError> {
             validate_non_empty("message", &parsed.message)?;
@@ -1122,15 +1203,17 @@ impl<T: SyncTransport> McpRouter<T> {
             Ok(v) => v,
             Err(err) => {
                 let detail = err.to_string();
-                return self.finish_err(
-                    audit_agent,
-                    Some(repo_id),
-                    action,
-                    RequiredTier::WriteGuarded,
-                    AuditDecision::Failed,
-                    detail,
-                    err,
-                );
+                return self
+                    .finish_err(
+                        audit_agent,
+                        Some(repo_id),
+                        action,
+                        RequiredTier::WriteGuarded,
+                        AuditDecision::Failed,
+                        detail,
+                        err,
+                    )
+                    .await;
             }
         };
 
@@ -1147,19 +1230,22 @@ impl<T: SyncTransport> McpRouter<T> {
             .send_ping(&entry.local_path, &parsed.message, parsed.commit_oid)
             .await
         {
-            Ok(seq) => self.finish_ok(
-                audit_agent,
-                Some(repo_id),
-                action,
-                RequiredTier::WriteGuarded,
-                AuditDecision::Approved,
-                format!("sent ping seq={seq} to '{repo_name}': \"{preview}\""),
-                json!({
-                    "repo_id": repo_id,
-                    "repo_name": repo_name,
-                    "seq": seq,
-                }),
-            ),
+            Ok(seq) => {
+                self.finish_ok(
+                    audit_agent,
+                    Some(repo_id),
+                    action,
+                    RequiredTier::WriteGuarded,
+                    AuditDecision::Approved,
+                    format!("sent ping seq={seq} to '{repo_name}': \"{preview}\""),
+                    json!({
+                        "repo_id": repo_id,
+                        "repo_name": repo_name,
+                        "seq": seq,
+                    }),
+                )
+                .await
+            }
             Err(err) => {
                 let err = McpError::Core(err);
                 let detail = err.to_string();
@@ -1172,6 +1258,7 @@ impl<T: SyncTransport> McpRouter<T> {
                     detail,
                     err,
                 )
+                .await
             }
         }
     }
@@ -1183,31 +1270,35 @@ impl<T: SyncTransport> McpRouter<T> {
         action: &str,
         args: Value,
     ) -> Result<Value, McpError> {
-        let repo_id = self.authorize_repo_tool(
-            audit_agent,
-            agent_id,
-            action,
-            RequiredTier::WriteGuarded,
-            &args,
-        )?;
+        let repo_id = self
+            .authorize_repo_tool(
+                audit_agent,
+                agent_id,
+                action,
+                RequiredTier::WriteGuarded,
+                &args,
+            )
+            .await?;
         let parsed: BackupCreateArgs = match parse_args(args) {
             Ok(v) => v,
             Err(err) => {
                 let detail = err.to_string();
-                return self.finish_err(
-                    audit_agent,
-                    Some(repo_id),
-                    action,
-                    RequiredTier::WriteGuarded,
-                    AuditDecision::Failed,
-                    detail,
-                    err,
-                );
+                return self
+                    .finish_err(
+                        audit_agent,
+                        Some(repo_id),
+                        action,
+                        RequiredTier::WriteGuarded,
+                        AuditDecision::Failed,
+                        detail,
+                        err,
+                    )
+                    .await;
             }
         };
 
         // Fail closed before approval/network I/O if the audit log is unreadable/corrupt.
-        self.audit.read_all()?;
+        self.verify_audit_log().await?;
 
         let (entry, repo_name) = match (|| -> Result<_, McpError> {
             validate_optional_non_empty("label", parsed.label.as_deref())?;
@@ -1218,15 +1309,17 @@ impl<T: SyncTransport> McpRouter<T> {
             Ok(v) => v,
             Err(err) => {
                 let detail = err.to_string();
-                return self.finish_err(
-                    audit_agent,
-                    Some(repo_id),
-                    action,
-                    RequiredTier::WriteGuarded,
-                    AuditDecision::Failed,
-                    detail,
-                    err,
-                );
+                return self
+                    .finish_err(
+                        audit_agent,
+                        Some(repo_id),
+                        action,
+                        RequiredTier::WriteGuarded,
+                        AuditDecision::Failed,
+                        detail,
+                        err,
+                    )
+                    .await;
             }
         };
 
@@ -1245,26 +1338,29 @@ impl<T: SyncTransport> McpRouter<T> {
             .create_server_snapshot(&entry.local_path, &effective_label)
             .await
         {
-            Ok(rec) => self.finish_ok(
-                audit_agent,
-                Some(repo_id),
-                action,
-                RequiredTier::WriteGuarded,
-                AuditDecision::Approved,
-                format!(
-                    "created snapshot {} for '{repo_name}' (label=\"{}\")",
-                    rec.snapshot_id,
-                    truncate_chars(&effective_label, 60)
-                ),
-                json!({
-                    "snapshot_id": rec.snapshot_id,
-                    "repo_id": rec.repo_id,
-                    "repo_name": repo_name,
-                    "manifest_seq": rec.manifest_seq,
-                    "created_at_unix": rec.created_at_unix,
-                    "label": effective_label,
-                }),
-            ),
+            Ok(rec) => {
+                self.finish_ok(
+                    audit_agent,
+                    Some(repo_id),
+                    action,
+                    RequiredTier::WriteGuarded,
+                    AuditDecision::Approved,
+                    format!(
+                        "created snapshot {} for '{repo_name}' (label=\"{}\")",
+                        rec.snapshot_id,
+                        truncate_chars(&effective_label, 60)
+                    ),
+                    json!({
+                        "snapshot_id": rec.snapshot_id,
+                        "repo_id": rec.repo_id,
+                        "repo_name": repo_name,
+                        "manifest_seq": rec.manifest_seq,
+                        "created_at_unix": rec.created_at_unix,
+                        "label": effective_label,
+                    }),
+                )
+                .await
+            }
             Err(err) => {
                 let err = McpError::Core(err);
                 let detail = err.to_string();
@@ -1277,6 +1373,7 @@ impl<T: SyncTransport> McpRouter<T> {
                     detail,
                     err,
                 )
+                .await
             }
         }
     }
@@ -1293,15 +1390,18 @@ impl<T: SyncTransport> McpRouter<T> {
     ) -> Result<(), McpError> {
         match self.approval_gate.request_approval(approval_action).await {
             Ok(true) => Ok(()),
-            Ok(false) => self.finish_err(
-                audit_agent,
-                Some(repo_id),
-                action,
-                RequiredTier::WriteGuarded,
-                AuditDecision::DeniedByHuman,
-                format!("human denied {action} on '{repo_name}'"),
-                McpError::ApprovalDenied,
-            ),
+            Ok(false) => {
+                self.finish_err(
+                    audit_agent,
+                    Some(repo_id),
+                    action,
+                    RequiredTier::WriteGuarded,
+                    AuditDecision::DeniedByHuman,
+                    format!("human denied {action} on '{repo_name}'"),
+                    McpError::ApprovalDenied,
+                )
+                .await
+            }
             Err(err) => {
                 let err = McpError::Core(err);
                 let detail = format!("approval gate failed: {err}");
@@ -1314,11 +1414,12 @@ impl<T: SyncTransport> McpRouter<T> {
                     detail,
                     err,
                 )
+                .await
             }
         }
     }
 
-    fn authorize_repo_tool(
+    async fn authorize_repo_tool(
         &self,
         audit_agent: &str,
         agent_id: &str,
@@ -1330,22 +1431,25 @@ impl<T: SyncTransport> McpRouter<T> {
             Ok(id) => id,
             Err(err) => {
                 let detail = err.to_string();
-                return self.finish_err(
-                    audit_agent,
-                    None,
-                    action,
-                    required,
-                    AuditDecision::Failed,
-                    detail,
-                    err,
-                );
+                return self
+                    .finish_err(
+                        audit_agent,
+                        None,
+                        action,
+                        required,
+                        AuditDecision::Failed,
+                        detail,
+                        err,
+                    )
+                    .await;
             }
         };
-        self.authorize_then_audit(audit_agent, agent_id, repo_id, action, required)?;
+        self.authorize_then_audit(audit_agent, agent_id, repo_id, action, required)
+            .await?;
         Ok(repo_id)
     }
 
-    fn authorize_then_audit(
+    async fn authorize_then_audit(
         &self,
         audit_agent: &str,
         agent_id: &str,
@@ -1353,7 +1457,13 @@ impl<T: SyncTransport> McpRouter<T> {
         action: &str,
         required: RequiredTier,
     ) -> Result<AgentTier, McpError> {
-        match self.policy.authorize(agent_id, repo_id, required) {
+        let policy = Arc::clone(&self.policy);
+        let agent = agent_id.to_owned();
+        let auth_res =
+            tokio::task::spawn_blocking(move || policy.authorize(&agent, repo_id, required))
+                .await
+                .map_err(|e| McpError::InvalidPolicy(format!("policy task failed: {e}")))?;
+        match auth_res {
             Ok(tier) => Ok(tier),
             Err(err) => {
                 let detail = err.to_string();
@@ -1366,12 +1476,17 @@ impl<T: SyncTransport> McpRouter<T> {
                     detail,
                     err,
                 )
+                .await
             }
         }
     }
 
-    fn build_granted_repo_list(&self, agent_id: &str) -> Result<Value, McpError> {
-        let policies = self.policy.list_grants(Some(agent_id))?;
+    async fn build_granted_repo_list(&self, agent_id: &str) -> Result<Value, McpError> {
+        let policy = Arc::clone(&self.policy);
+        let agent = agent_id.to_owned();
+        let policies = tokio::task::spawn_blocking(move || policy.list_grants(Some(&agent)))
+            .await
+            .map_err(|e| McpError::InvalidPolicy(format!("policy task failed: {e}")))??;
         let grants: HashMap<Uuid, AgentTier> = policies
             .into_iter()
             .flat_map(|p| p.grants)
@@ -1477,8 +1592,16 @@ impl<T: SyncTransport> McpRouter<T> {
             .unwrap_or_else(|_| entry.repo_name.clone())
     }
 
+    async fn verify_audit_log(&self) -> Result<(), McpError> {
+        let audit = Arc::clone(&self.audit);
+        tokio::task::spawn_blocking(move || audit.read_all())
+            .await
+            .map_err(|e| McpError::AuditIntegrityFailed(format!("audit task failed: {e}")))??;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn finish_ok(
+    async fn finish_ok(
         &self,
         agent_id: &str,
         repo_id: Option<Uuid>,
@@ -1488,12 +1611,13 @@ impl<T: SyncTransport> McpRouter<T> {
         detail: String,
         value: Value,
     ) -> Result<Value, McpError> {
-        self.record_audit(agent_id, repo_id, action, required_tier, decision, detail)?;
+        self.record_audit(agent_id, repo_id, action, required_tier, decision, detail)
+            .await?;
         Ok(value)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish_err<R>(
+    async fn finish_err<R>(
         &self,
         agent_id: &str,
         repo_id: Option<Uuid>,
@@ -1504,11 +1628,12 @@ impl<T: SyncTransport> McpRouter<T> {
         err: McpError,
     ) -> Result<R, McpError> {
         // Fail closed if the audit log itself cannot be verified/appended.
-        self.record_audit(agent_id, repo_id, action, required_tier, decision, detail)?;
+        self.record_audit(agent_id, repo_id, action, required_tier, decision, detail)
+            .await?;
         Err(err)
     }
 
-    fn record_audit(
+    async fn record_audit(
         &self,
         agent_id: &str,
         repo_id: Option<Uuid>,
@@ -1517,16 +1642,20 @@ impl<T: SyncTransport> McpRouter<T> {
         decision: AuditDecision,
         detail: String,
     ) -> Result<(), McpError> {
-        self.audit.append(AuditEntry {
+        let entry = AuditEntry {
             seq: 0,
             timestamp_unix: Utc::now().timestamp(),
-            agent_id: agent_id.to_owned(),
+            agent_id: truncate_chars(agent_id, MAX_AUDIT_DETAIL_CHARS),
             repo_id,
-            action: action.to_owned(),
+            action: truncate_chars(action, MAX_AUDIT_DETAIL_CHARS),
             required_tier: required_tier.as_str().to_owned(),
             decision,
             detail: truncate_chars(&detail, MAX_AUDIT_DETAIL_CHARS),
-        })?;
+        };
+        let audit = Arc::clone(&self.audit);
+        tokio::task::spawn_blocking(move || audit.append(entry))
+            .await
+            .map_err(|e| McpError::AuditIntegrityFailed(format!("audit task failed: {e}")))??;
         Ok(())
     }
 }
