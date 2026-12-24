@@ -6,6 +6,7 @@ use thiserror::Error;
 pub mod chunks;
 pub mod git_bridge;
 pub mod manifest;
+pub mod worktree;
 
 pub use chunks::{
     decrypt_and_join_pack, split_and_encrypt_pack, EncryptedBlobChunk, MAX_CHUNK_BYTES,
@@ -17,6 +18,10 @@ pub use git_bridge::{
 pub use manifest::{
     create_signed_manifest, verify_and_decrypt_manifest, verify_manifest_signature,
     ManifestPayload, PackRecord, SignedManifest, MANIFEST_SIG_DOMAIN,
+};
+pub use worktree::{
+    compute_repo_diff, create_worktree_commit, inspect_repo_status, RepoWorktreeStatus,
+    MAX_DIFF_OUTPUT_BYTES,
 };
 
 /// Errors returned by Netground VCS chunking, manifest, and Git bridge operations.

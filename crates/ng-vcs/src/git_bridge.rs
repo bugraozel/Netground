@@ -14,8 +14,8 @@ use crate::VcsError;
 
 const BUNDLE_MAGIC: &[u8; 8] = b"NGOBJ01\0";
 const MIN_OBJECT_RECORD_BYTES: usize = 1 + 20 + 1 + 8;
-const MAX_TREE_DEPTH: usize = 256;
-const MAX_TREE_ENTRIES: usize = 100_000;
+pub(crate) const MAX_TREE_DEPTH: usize = 256;
+pub(crate) const MAX_TREE_ENTRIES: usize = 100_000;
 
 /// Walk all objects reachable from local branches (`refs/heads/*`) and tags (`refs/tags/*`)
 /// excluding `known_oids`, and encode them into a deterministic length-prefixed bundle.
@@ -393,7 +393,7 @@ fn validate_and_map_refs(
     Ok(mapped)
 }
 
-fn collect_tree_entries(
+pub(crate) fn collect_tree_entries(
     repo: &gix::Repository,
     root_tree: gix::Tree<'_>,
     out: &mut Vec<(PathBuf, EntryKind, ObjectId)>,
@@ -510,7 +510,10 @@ fn verify_object_graph_closure(
     Ok(())
 }
 
-fn ensure_no_symlink_components(workdir: &Path, rel_path: &Path) -> Result<(), VcsError> {
+pub(crate) fn ensure_no_symlink_components(
+    workdir: &Path,
+    rel_path: &Path,
+) -> Result<(), VcsError> {
     let mut current = workdir.to_path_buf();
     for component in rel_path.components() {
         current.push(component);
@@ -530,7 +533,7 @@ fn ensure_no_symlink_components(workdir: &Path, rel_path: &Path) -> Result<(), V
     Ok(())
 }
 
-fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -545,16 +548,21 @@ fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
     false
 }
 
-fn validate_entry_name(name: &str) -> Result<(), VcsError> {
+pub(crate) fn is_internal_repo_entry(name: &str) -> bool {
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    trimmed.eq_ignore_ascii_case(".git")
+        || trimmed.eq_ignore_ascii_case(".netground")
+        || is_git_short_name_alias(trimmed)
+        || is_netground_short_name_alias(trimmed)
+}
+
+pub(crate) fn validate_entry_name(name: &str) -> Result<(), VcsError> {
     let trimmed = name.trim_end_matches(['.', ' ']);
     if trimmed != name
         || trimmed.is_empty()
         || trimmed == "."
         || trimmed == ".."
-        || trimmed.eq_ignore_ascii_case(".git")
-        || trimmed.eq_ignore_ascii_case(".netground")
-        || is_git_short_name_alias(trimmed)
-        || is_netground_short_name_alias(trimmed)
+        || is_internal_repo_entry(trimmed)
         || is_windows_reserved_name(trimmed)
         || name.contains('/')
         || name.contains('\\')
