@@ -393,7 +393,8 @@ impl McpPolicyStore {
     }
 }
 
-fn normalize_agent_id(raw: &str) -> Result<String, McpError> {
+/// Validate and normalize an MCP `agent_id` to lowercase ASCII `[a-z0-9._-]`.
+pub fn normalize_agent_id(raw: &str) -> Result<String, McpError> {
     let normalized = raw.trim().to_ascii_lowercase();
     if normalized.is_empty() {
         return Err(McpError::InvalidPolicy("agent_id must not be empty".into()));

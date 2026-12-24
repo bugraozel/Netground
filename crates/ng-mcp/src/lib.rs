@@ -5,6 +5,7 @@ use ng_vcs::VcsError;
 use thiserror::Error;
 
 pub mod audit;
+pub mod client_config;
 pub mod policy;
 pub mod protocol;
 pub mod router;
@@ -15,8 +16,13 @@ pub use audit::{
     derive_audit_key, AuditDecision, AuditEntry, EncryptedAuditLog, AUDIT_KEY_DOMAIN,
     AUDIT_LOG_FILE_NAME,
 };
+pub use client_config::{
+    generate_client_config, merge_json_mcp_config, GeneratedClientConfig, McpClientKind,
+    DEFAULT_MCP_SERVER_NAME,
+};
 pub use policy::{
-    AgentPolicy, AgentTier, McpPolicyStore, RepoGrant, RequiredTier, POLICY_FILE_NAME,
+    normalize_agent_id, AgentPolicy, AgentTier, McpPolicyStore, RepoGrant, RequiredTier,
+    POLICY_FILE_NAME,
 };
 pub use protocol::{
     handle_jsonrpc_message, MAX_JSONRPC_FRAME_BYTES, MCP_PROTOCOL_VERSION, MCP_VERSION,
