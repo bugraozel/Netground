@@ -1,13 +1,60 @@
 //! Encrypted Git-compatible chunk packing, repo manifests, and gitoxide bridge for Netground.
 
-use blake3 as _;
-use chrono as _;
-use gix as _;
-use ng_crypto as _;
-use postcard as _;
-use serde as _;
-use thiserror as _;
-use uuid as _;
-use zeroize as _;
+use ng_crypto::CryptoError;
+use thiserror::Error;
 
-pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;
+pub mod chunks;
+pub mod git_bridge;
+pub mod manifest;
+
+pub use chunks::{
+    decrypt_and_join_pack, split_and_encrypt_pack, EncryptedBlobChunk, MAX_CHUNK_BYTES,
+};
+pub use git_bridge::{
+    checkout_ref_to_worktree, export_git_objects_bundle, import_git_objects_bundle,
+};
+pub use manifest::{
+    create_signed_manifest, verify_and_decrypt_manifest, ManifestPayload, PackRecord,
+    SignedManifest, MANIFEST_SIG_DOMAIN,
+};
+
+/// Errors returned by Netground VCS chunking, manifest, and Git bridge operations.
+#[derive(Debug, Error)]
+pub enum VcsError {
+    #[error("crypto error: {0}")]
+    Crypto(#[from] CryptoError),
+    #[error("serialization error: {0}")]
+    Serialization(String),
+    #[error("missing chunk: {0}")]
+    MissingChunk(String),
+    #[error("missing epoch key for epoch {0}")]
+    MissingEpochKey(u64),
+    #[error("chunk integrity mismatch: expected {expected}, got {actual}")]
+    ChunkIntegrityMismatch { expected: String, actual: String },
+    #[error("chunk epoch mismatch: expected {expected}, got {actual}")]
+    ChunkEpochMismatch { expected: u64, actual: u64 },
+    #[error("manifest epoch mismatch: expected {expected}, got {actual}")]
+    ManifestEpochMismatch { expected: u64, actual: u64 },
+    #[error("invalid bundle format: {0}")]
+    InvalidBundle(String),
+    #[error("object id mismatch: expected {expected}, got {actual}")]
+    ObjectIdMismatch { expected: String, actual: String },
+    #[error("invalid ref name: {0}")]
+    InvalidRefName(String),
+    #[error("invalid path in tree: {0}")]
+    InvalidPath(String),
+    #[error("git error: {0}")]
+    Git(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
