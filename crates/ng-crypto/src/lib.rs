@@ -1,20 +1,40 @@
 //! Hybrid Post-Quantum Cryptography primitives and identity/epoch state for Netground.
 
-// Workspace bootstrap references to verify dependency linkage until Task 1 implements modules.
-use argon2 as _;
-use blake3 as _;
-use chacha20poly1305 as _;
+use thiserror::Error;
+
+// Retained until Tasks 2-3 consume these dependencies in library modules.
 use chrono as _;
-use ed25519_dalek as _;
-use ml_dsa as _;
-use ml_kem as _;
 use postcard as _;
-use rand as _;
-use serde as _;
 use serde_json as _;
-use thiserror as _;
-use uuid as _;
-use x25519_dalek as _;
-use zeroize as _;
+
+pub mod hybrid_kem;
+pub mod hybrid_sig;
+pub mod identity;
+
+pub use hybrid_kem::{HybridKemCiphertext, HybridKemKeypair, HybridKemPublicKey};
+pub use hybrid_sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
+pub use identity::{
+    format_safety_number, Argon2Params, DeviceIdentity, DevicePublicBundle, RecoveryKit,
+    UserPublicBundle, UserRootIdentity,
+};
 
 pub const PROTOCOL_VERSION: u8 = 1;
+
+/// Errors returned by Netground cryptographic operations.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum CryptoError {
+    #[error("AEAD authentication failed")]
+    AuthenticationFailed,
+    #[error("invalid hybrid signature")]
+    InvalidSignature,
+    #[error("invalid key length or encoding")]
+    InvalidKeyLength,
+    #[error("hybrid KEM operation failed")]
+    KemFailure,
+    #[error("key derivation failed")]
+    KdfError,
+    #[error("failed to decrypt recovery kit")]
+    RecoveryDecryptFailed,
+    #[error("serialization error: {0}")]
+    Serialization(String),
+}
