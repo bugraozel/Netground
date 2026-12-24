@@ -11,8 +11,12 @@ ng-vcs = { workspace = true }
 ng-social = { workspace = true }
 ng-sync = { workspace = true }
 ng-core = { workspace = true }
+axum = { workspace = true }
+blake3 = { workspace = true }
 chrono = { workspace = true }
+futures-util = { workspace = true }
 gix = { workspace = true }
+rand = { workspace = true }
 tokio = { workspace = true }
 zeroize = { workspace = true }
 serde = { workspace = true }

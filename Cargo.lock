@@ -2840,7 +2840,10 @@ name = "ng-mcp"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
+ "blake3",
  "chrono",
+ "futures-util",
  "gix",
  "ng-core",
  "ng-crypto",
@@ -2848,6 +2851,7 @@ dependencies = [
  "ng-sync",
  "ng-vcs",
  "postcard",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "tempfile",

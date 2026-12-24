@@ -6,7 +6,10 @@ use thiserror::Error;
 
 pub mod audit;
 pub mod policy;
+pub mod protocol;
 pub mod router;
+pub mod transport_http;
+pub mod transport_stdio;
 
 pub use audit::{
     derive_audit_key, AuditDecision, AuditEntry, EncryptedAuditLog, AUDIT_KEY_DOMAIN,
@@ -15,7 +18,14 @@ pub use audit::{
 pub use policy::{
     AgentPolicy, AgentTier, McpPolicyStore, RepoGrant, RequiredTier, POLICY_FILE_NAME,
 };
+pub use protocol::{
+    handle_jsonrpc_message, MAX_JSONRPC_FRAME_BYTES, MCP_PROTOCOL_VERSION, MCP_VERSION,
+};
 pub use router::{McpResourceDescriptor, McpResourceTemplate, McpRouter, McpToolDescriptor};
+pub use transport_http::{
+    bind_http_mcp_server, build_http_mcp_router, HttpMcpConfig, RunningHttpMcp,
+};
+pub use transport_stdio::serve_stdio;
 
 /// Errors returned by `ng-mcp` policy, audit, router, and transport operations.
 #[derive(Debug, Error)]
