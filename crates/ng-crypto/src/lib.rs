@@ -7,10 +7,17 @@ use chrono as _;
 use postcard as _;
 use serde_json as _;
 
+pub mod envelope;
+pub mod epoch;
 pub mod hybrid_kem;
 pub mod hybrid_sig;
 pub mod identity;
 
+pub use envelope::{
+    open_envelope, seal_envelope, unwrap_secret, wrap_secret_for_recipient, AadContext,
+    EncryptedEnvelope, ObjectType, WrappedKeySlot,
+};
+pub use epoch::{CodeHistoryPolicy, SocialEpochKey, SocialHistoryPolicy, VcsEpochKey};
 pub use hybrid_kem::{HybridKemCiphertext, HybridKemKeypair, HybridKemPublicKey};
 pub use hybrid_sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
 pub use identity::{
@@ -18,7 +25,7 @@ pub use identity::{
     UserPublicBundle, UserRootIdentity,
 };
 
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Errors returned by Netground cryptographic operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]

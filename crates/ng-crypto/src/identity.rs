@@ -2,7 +2,7 @@
 
 use crate::hybrid_kem::{HybridKemKeypair, HybridKemPublicKey};
 use crate::hybrid_sig::{HybridSigningKeypair, HybridVerifyingKey};
-use crate::{CryptoError, PROTOCOL_VERSION};
+use crate::CryptoError;
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
     aead::{Aead, Payload},
@@ -15,6 +15,7 @@ use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const RECOVERY_KIT_MAGIC: &[u8; 4] = b"NGRK";
+const RECOVERY_KIT_VERSION: u8 = 1;
 const RECOVERY_KIT_AAD_PREFIX: &[u8] = b"netground-v1-recovery-kit";
 const RECOVERY_SALT_LEN: usize = 16;
 const RECOVERY_NONCE_LEN: usize = 24;
@@ -239,7 +240,7 @@ impl RecoveryKit {
 
         let mut header = Vec::with_capacity(RECOVERY_HEADER_LEN);
         header.extend_from_slice(RECOVERY_KIT_MAGIC);
-        header.push(PROTOCOL_VERSION);
+        header.push(RECOVERY_KIT_VERSION);
         header.extend_from_slice(&params.m_cost_kib.to_le_bytes());
         header.extend_from_slice(&params.t_cost.to_le_bytes());
         header.extend_from_slice(&params.p_cost.to_le_bytes());
@@ -280,7 +281,7 @@ impl RecoveryKit {
         }
 
         let (header, ciphertext) = bytes.split_at(RECOVERY_HEADER_LEN);
-        if &header[0..4] != RECOVERY_KIT_MAGIC || header[4] != PROTOCOL_VERSION {
+        if &header[0..4] != RECOVERY_KIT_MAGIC || header[4] != RECOVERY_KIT_VERSION {
             return Err(CryptoError::RecoveryDecryptFailed);
         }
 

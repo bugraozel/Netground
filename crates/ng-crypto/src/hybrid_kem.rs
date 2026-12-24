@@ -66,6 +66,14 @@ impl HybridKemPublicKey {
         Ok((ct, shared_secret))
     }
 
+    /// Compute a deterministic, domain-separated 32-byte hash of this KEM public key.
+    pub fn key_hash(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"netground-v1-kem-pubkey-hash\0");
+        self.feed_canonical_bytes(&mut hasher);
+        *hasher.finalize().as_bytes()
+    }
+
     pub(crate) fn feed_canonical_bytes(&self, hasher: &mut blake3::Hasher) {
         hasher.update(&self.x25519_pk);
         let len = u32::try_from(self.mlkem_ek.len()).unwrap_or(u32::MAX);
