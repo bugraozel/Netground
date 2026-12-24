@@ -5,12 +5,20 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[[bin]]
+name = "netground-server"
+path = "src/main.rs"
+
 [dependencies]
 ng-crypto = { workspace = true }
 ng-vcs = { workspace = true }
 ng-social = { workspace = true }
 ng-sync = { workspace = true }
 axum = { workspace = true }
+blake3 = { workspace = true }
+futures-util = { workspace = true }
+postcard = { workspace = true }
+rand = { workspace = true }
 sqlx = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }

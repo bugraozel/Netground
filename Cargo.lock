@@ -2834,12 +2834,16 @@ name = "ng-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "blake3",
  "chrono",
  "clap",
+ "futures-util",
  "ng-crypto",
  "ng-social",
  "ng-sync",
  "ng-vcs",
+ "postcard",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "sqlx",
