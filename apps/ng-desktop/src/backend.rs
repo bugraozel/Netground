@@ -320,18 +320,8 @@ impl DesktopBackend {
 
     /// Validate, normalize, and atomically persist `server_url` to `<data_dir>/config.json`.
     pub fn set_server_url(&self, server_url: &str) -> Result<String, DesktopBackendError> {
-        let allow_insecure_http = read_allow_insecure_http(&self.data_dir);
-        let normalized = normalize_server_url(server_url, allow_insecure_http)?;
-        let payload = if allow_insecure_http {
-            serde_json::json!({
-                "server_url": normalized,
-                "allow_insecure_http": true,
-            })
-        } else {
-            serde_json::json!({ "server_url": normalized })
-        };
-        let bytes = serde_json::to_vec_pretty(&payload)?;
-        write_file_atomic(&self.data_dir.join(CONFIG_FILE_NAME), &bytes, false)?;
+        let (normalized, persist_allow) = resolve_server_url_for_write(&self.data_dir, server_url)?;
+        write_server_config_checked(&self.data_dir, &normalized, persist_allow)?;
         Ok(normalized)
     }
 
@@ -379,11 +369,10 @@ impl DesktopBackend {
         server_url: &str,
         invite_code: Option<&str>,
     ) -> Result<IdentityOverview, DesktopBackendError> {
-        let allow_insecure_http = read_allow_insecure_http(&self.data_dir);
-        let normalized = normalize_server_url(server_url, allow_insecure_http)?;
-        let client = self.build_client(&normalized, allow_insecure_http)?;
+        let (normalized, persist_allow) = resolve_server_url_for_write(&self.data_dir, server_url)?;
+        let client = self.build_client(&normalized, persist_allow)?;
         let (bundle, _root) = client.init_identity(invite_code).await?;
-        self.set_server_url(&normalized)?;
+        write_server_config_checked(&self.data_dir, &normalized, persist_allow)?;
         let pubkey_hash = hex_encode(&bundle.pubkey_hash);
         let short_fingerprint = pubkey_hash.chars().take(16).collect();
         let has_root_identity = self.vault.load_root_identity()?.is_some();
@@ -1782,17 +1771,40 @@ pub fn read_server_config(data_dir: &Path) -> Option<(String, bool)> {
     load_server_config(data_dir).ok().flatten()
 }
 
-fn read_allow_insecure_http(data_dir: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(data_dir.join(CONFIG_FILE_NAME)) else {
-        return false;
+fn resolve_server_url_for_write(
+    data_dir: &Path,
+    server_url: &str,
+) -> Result<(String, bool), DesktopBackendError> {
+    let existing_opt_in = match load_server_config(data_dir).ok().flatten() {
+        Some((saved_url, true)) if validate_server_url(&saved_url, false).is_err() => {
+            Some(saved_url)
+        }
+        _ => None,
     };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return false;
+    let allow_for_target = existing_opt_in.as_deref().is_some_and(|saved_url| {
+        validate_server_url(server_url, true).is_ok_and(|candidate| candidate == saved_url)
+    });
+    let normalized = normalize_server_url(server_url, allow_for_target)?;
+    let persist_allow = allow_for_target && validate_server_url(&normalized, false).is_err();
+    Ok((normalized, persist_allow))
+}
+
+fn write_server_config_checked(
+    data_dir: &Path,
+    normalized_url: &str,
+    allow_insecure_http: bool,
+) -> Result<(), DesktopBackendError> {
+    let persist_allow = allow_insecure_http && validate_server_url(normalized_url, false).is_err();
+    let payload = if persist_allow {
+        serde_json::json!({
+            "server_url": normalized_url,
+            "allow_insecure_http": true,
+        })
+    } else {
+        serde_json::json!({ "server_url": normalized_url })
     };
-    value
-        .get("allow_insecure_http")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
+    let bytes = serde_json::to_vec_pretty(&payload)?;
+    write_file_atomic(&data_dir.join(CONFIG_FILE_NAME), &bytes, false)
 }
 
 fn load_server_config(data_dir: &Path) -> Result<Option<(String, bool)>, DesktopBackendError> {

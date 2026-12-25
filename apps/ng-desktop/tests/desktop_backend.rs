@@ -1359,4 +1359,52 @@ async fn server_url_enforces_https_for_non_loopback_unless_config_opts_in() {
         ng_desktop::read_server_config(backend.data_dir()),
         Some(("http://192.168.1.50:8443".to_owned(), true))
     );
+
+    // Re-saving the exact same opted-in remote http:// URL preserves allow_insecure_http: true.
+    assert_eq!(
+        backend.set_server_url("http://192.168.1.50:8443/").unwrap(),
+        "http://192.168.1.50:8443"
+    );
+    let same_cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+    assert_eq!(same_cfg["allow_insecure_http"], true);
+
+    // Opt-in MUST NOT be inherited by a different remote http:// host.
+    let diff_set_err = backend
+        .set_server_url("http://192.168.1.99:8443")
+        .unwrap_err();
+    assert!(
+        matches!(diff_set_err, DesktopBackendError::InvalidServerUrl(ref msg) if msg.contains("https://")),
+        "expected InvalidServerUrl for different remote http host, got {diff_set_err:?}"
+    );
+    let diff_init_err = backend
+        .init_identity("http://192.168.1.99:8443", None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(diff_init_err, DesktopBackendError::InvalidServerUrl(ref msg) if msg.contains("https://")),
+        "expected InvalidServerUrl on init_identity for different remote http host, got {diff_init_err:?}"
+    );
+
+    // Switching to https:// clears allow_insecure_http from config.json.
+    assert_eq!(
+        backend.set_server_url("https://sync.team.dev/").unwrap(),
+        "https://sync.team.dev"
+    );
+    let https_cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+    assert!(
+        https_cfg.get("allow_insecure_http").is_none(),
+        "expected allow_insecure_http to be cleared after switching to https://, got {https_cfg}"
+    );
+    assert_eq!(
+        ng_desktop::read_server_config(backend.data_dir()),
+        Some(("https://sync.team.dev".to_owned(), false))
+    );
+
+    // Switching back to the previously opted-in remote http:// URL is now rejected.
+    assert!(matches!(
+        backend.set_server_url("http://192.168.1.50:8443"),
+        Err(DesktopBackendError::InvalidServerUrl(_))
+    ));
 }

@@ -1155,7 +1155,8 @@ fn save_server_config(
     allow_insecure_http: bool,
 ) -> Result<(), CliError> {
     let normalized = normalize_server_url_with_policy(server_url, allow_insecure_http)?;
-    let payload = if allow_insecure_http {
+    let persist_allow = allow_insecure_http && validate_server_url(&normalized, false).is_err();
+    let payload = if persist_allow {
         serde_json::json!({
             "server_url": normalized,
             "allow_insecure_http": true,
@@ -1959,6 +1960,45 @@ mod tests {
             load_server_url(tmp.path()),
             Err(CliError::InvalidServerUrl(_))
         ));
+    }
+
+    #[test]
+    fn save_server_config_omits_allow_insecure_http_when_not_required() {
+        let tmp = TempDir::new().unwrap();
+
+        // Even if allow_insecure_http is true, https:// and loopback http:// never persist it.
+        save_server_config(tmp.path(), "https://sync.team.dev/", true).unwrap();
+        let https_cfg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(config_path(tmp.path())).unwrap()).unwrap();
+        assert_eq!(https_cfg["server_url"], "https://sync.team.dev");
+        assert!(
+            https_cfg.get("allow_insecure_http").is_none(),
+            "https:// must not persist allow_insecure_http: {https_cfg}"
+        );
+
+        save_server_config(tmp.path(), "http://127.0.0.1:8443/", true).unwrap();
+        let loopback_cfg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(config_path(tmp.path())).unwrap()).unwrap();
+        assert_eq!(loopback_cfg["server_url"], "http://127.0.0.1:8443");
+        assert!(
+            loopback_cfg.get("allow_insecure_http").is_none(),
+            "loopback http:// must not persist allow_insecure_http: {loopback_cfg}"
+        );
+
+        // Switching from an opted-in remote http:// URL to https:// clears allow_insecure_http.
+        save_server_config(tmp.path(), "http://192.168.1.50:8443/", true).unwrap();
+        let remote_cfg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(config_path(tmp.path())).unwrap()).unwrap();
+        assert_eq!(remote_cfg["allow_insecure_http"], true);
+
+        save_server_config(tmp.path(), "https://sync.team.dev/", false).unwrap();
+        let cleared_cfg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(config_path(tmp.path())).unwrap()).unwrap();
+        assert_eq!(cleared_cfg["server_url"], "https://sync.team.dev");
+        assert!(
+            cleared_cfg.get("allow_insecure_http").is_none(),
+            "switching to https:// must clear allow_insecure_http: {cleared_cfg}"
+        );
     }
 
     #[tokio::test]
