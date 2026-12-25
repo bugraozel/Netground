@@ -2,7 +2,7 @@
 //! `RepoSyncMode` in `repos.json`, offline identity init, and P2P node seed persistence.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ng_core::{
@@ -327,18 +327,27 @@ fn init_identity_local_and_p2p_node_seed_work_offline() {
     assert_eq!(*seed_second, *seed_first);
 
     // Reject wrong-length seed file.
-    std::fs::write(&seed_path, [0x55u8; 16]).unwrap();
+    write_seed_fixture(&seed_path, &[0x55u8; 16]);
     assert!(matches!(
         load_or_create_p2p_node_seed(state_dir.path()),
-        Err(CoreError::Store(_))
+        Err(CoreError::Store(ref msg)) if msg.contains("expected 32 bytes")
     ));
 
     // Reject all-zero seed file.
-    std::fs::write(&seed_path, [0u8; 32]).unwrap();
+    write_seed_fixture(&seed_path, &[0u8; 32]);
     assert!(matches!(
         load_or_create_p2p_node_seed(state_dir.path()),
-        Err(CoreError::Store(_))
+        Err(CoreError::Store(ref msg)) if msg.contains("all zeros")
     ));
+}
+
+fn write_seed_fixture(path: &Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 }
 
 #[test]
@@ -387,7 +396,7 @@ fn load_or_create_p2p_node_seed_rejects_oversized_non_regular_and_symlink() {
     let seed_path = state_dir.path().join("p2p_node.seed");
 
     // Oversized file (64 KiB) must be rejected cleanly with bounded 33-byte read.
-    std::fs::write(&seed_path, vec![0xABu8; 64 * 1024]).unwrap();
+    write_seed_fixture(&seed_path, &vec![0xABu8; 64 * 1024]);
     let err = load_or_create_p2p_node_seed(state_dir.path()).unwrap_err();
     match err {
         CoreError::Store(msg) => {
@@ -409,11 +418,10 @@ fn load_or_create_p2p_node_seed_rejects_oversized_non_regular_and_symlink() {
 
     // Valid target referenced via symlink must be rejected.
     let target_path = state_dir.path().join("real.seed");
-    std::fs::write(&target_path, [0x42u8; 32]).unwrap();
+    write_seed_fixture(&target_path, &[0x42u8; 32]);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::os::unix::fs::symlink(&target_path, &seed_path).unwrap();
         let err = load_or_create_p2p_node_seed(state_dir.path()).unwrap_err();
         assert!(matches!(
