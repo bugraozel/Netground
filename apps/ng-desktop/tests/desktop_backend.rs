@@ -2,12 +2,15 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ng_core::{load_repo_state, save_repo_state, AllowAllGate, MemoryVault, SecretVault};
+use ng_core::{
+    load_repo_state, save_repo_state, AllowAllGate, CoreError, MemoryVault, SecretVault,
+};
 use ng_crypto::{CodeHistoryPolicy, RepoPolicy, Role, SocialHistoryPolicy};
-use ng_desktop::{DesktopBackend, RepoPolicyView, WorkspaceOverview};
+use ng_desktop::{DesktopBackend, DesktopBackendError, RepoPolicyView, WorkspaceOverview};
 use ng_mcp::{AgentTier, AuditDecision, AuditEntry, EncryptedAuditLog, McpClientKind};
 use ng_server::{build_router, ServerConfig};
 use ng_social::ReviewStatus;
+use ng_sync::SyncError;
 use ng_vcs::create_worktree_commit;
 use sqlx::Row as _;
 use tempfile::TempDir;
@@ -291,25 +294,53 @@ async fn crypto_proof_is_honest_for_unsigned_dirty_unpushed_signed_and_tampered_
     assert!(!proof_unpushed_explicit.verified);
     assert!(!proof_unpushed_explicit.key_commitment_verified);
 
-    // 6. Tampered manifest signature in repo.bin -> MUST NOT report verified!
-    let mut state = load_repo_state(&repo_dir).unwrap();
-    state
+    // 6a. Tampered manifest signature with stale pin hash -> MUST NOT report verified!
+    let original_state = load_repo_state(&repo_dir).unwrap();
+    let mut tampered_sig_stale_pin = original_state.clone();
+    tampered_sig_stale_pin
         .latest_manifest
         .as_mut()
         .unwrap()
         .signature
         .ed25519_sig[0] ^= 0xFF;
-    save_repo_state(&repo_dir, &state).unwrap();
+    save_repo_state(&repo_dir, &tampered_sig_stale_pin).unwrap();
 
-    let proof_tampered = alice
+    let proof_stale_pin = alice
         .get_crypto_proof(repo_id, Some(&pushed.commit_oid))
         .unwrap();
-    assert!(!proof_tampered.verified);
-    assert!(!proof_tampered.key_commitment_verified);
-    assert_ne!(
-        proof_tampered.status_label,
-        "Doğrulandı (Ed25519 + ML-DSA-65)"
-    );
+    assert!(!proof_stale_pin.verified);
+    assert!(!proof_stale_pin.key_commitment_verified);
+    assert_eq!(proof_stale_pin.status_label, "Doğrulama Başarısız");
+
+    // 6b. Tampered manifest signature with updated pin hash -> reaches live verify_and_decrypt_manifest!
+    let mut tampered_sig_matching_pin = original_state.clone();
+    let sig_manifest = tampered_sig_matching_pin.latest_manifest.as_mut().unwrap();
+    sig_manifest.signature.ed25519_sig[0] ^= 0xFF;
+    let new_sig_hash = sig_manifest.state_hash();
+    tampered_sig_matching_pin.pin.manifest_hash = new_sig_hash;
+    save_repo_state(&repo_dir, &tampered_sig_matching_pin).unwrap();
+
+    let proof_bad_sig = alice
+        .get_crypto_proof(repo_id, Some(&pushed.commit_oid))
+        .unwrap();
+    assert!(!proof_bad_sig.verified);
+    assert!(!proof_bad_sig.key_commitment_verified);
+    assert_eq!(proof_bad_sig.status_label, "Doğrulama Başarısız");
+
+    // 6c. Tampered CMT-4 key_commitment with updated pin hash -> rejected cleanly!
+    let mut tampered_cmt = original_state;
+    let cmt_manifest = tampered_cmt.latest_manifest.as_mut().unwrap();
+    cmt_manifest.encrypted_payload.key_commitment[0] ^= 0xFF;
+    let new_cmt_hash = cmt_manifest.state_hash();
+    tampered_cmt.pin.manifest_hash = new_cmt_hash;
+    save_repo_state(&repo_dir, &tampered_cmt).unwrap();
+
+    let proof_bad_cmt = alice
+        .get_crypto_proof(repo_id, Some(&pushed.commit_oid))
+        .unwrap();
+    assert!(!proof_bad_cmt.verified);
+    assert!(!proof_bad_cmt.key_commitment_verified);
+    assert_eq!(proof_bad_cmt.status_label, "Doğrulama Başarısız");
 }
 
 #[tokio::test]
@@ -630,4 +661,126 @@ async fn backup_snapshot_restore_policy_revoke_and_mcp_hub_roundtrip() {
 
     assert!(alice.revoke_mcp_grant("claude", repo_id).unwrap());
     assert!(alice.list_mcp_grants(Some("claude")).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn readonly_member_cannot_post_social_events_and_review_validation_rejects_bad_inputs() {
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (alice, _av) = make_backend(tmp.path().join("alice-data"));
+    let (reader, _rv) = make_backend(tmp.path().join("reader-data"));
+    let alice_repo = tmp.path().join("alice-repo");
+    let reader_repo = tmp.path().join("reader-repo");
+    std::fs::create_dir_all(&alice_repo).unwrap();
+
+    alice.init_identity(&server.url, None).await.unwrap();
+    reader.init_identity(&server.url, None).await.unwrap();
+
+    let ws = alice
+        .init_repo(&alice_repo, "RoleGuardRepo", default_full_policy())
+        .await
+        .unwrap();
+    let repo_id = ws.repo_id;
+
+    std::fs::create_dir_all(alice_repo.join("src")).unwrap();
+    std::fs::write(alice_repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let pushed = alice
+        .commit_and_push(
+            repo_id,
+            "initial commit",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Validation rejects malformed commit_oid and unsafe file_path before hitting server.
+    for bad_oid in ["abc", "not-hex", &"a".repeat(41)] {
+        let err = alice
+            .send_review_comment(
+                repo_id,
+                bad_oid.into(),
+                "src/main.rs".into(),
+                1,
+                1,
+                "bad oid".into(),
+                ReviewStatus::CommentOnly,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DesktopBackendError::InvalidArgument(_)));
+    }
+    for bad_path in [
+        "../secret.rs",
+        "/abs/path.rs",
+        "src\\main.rs",
+        ".git/config",
+        ".netground/repo.bin",
+        "src/bad\nname.rs",
+    ] {
+        let err = alice
+            .send_review_comment(
+                repo_id,
+                pushed.commit_oid.clone(),
+                bad_path.into(),
+                1,
+                1,
+                "bad path".into(),
+                ReviewStatus::CommentOnly,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DesktopBackendError::InvalidArgument(_)));
+    }
+
+    // Invite reader as ReadOnly and clone.
+    let reader_invite = reader.export_invite_bundle(None).unwrap();
+    alice
+        .invite_member(repo_id, &reader_invite, Role::ReadOnly)
+        .await
+        .unwrap();
+    reader.clone_repo(repo_id, &reader_repo).await.unwrap();
+
+    // All three social send paths must fail locally with Forbidden before signing/pushing.
+    let err_chat = reader
+        .send_channel_message(repo_id, "genel", "nope")
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_chat,
+        DesktopBackendError::Core(CoreError::Sync(SyncError::Forbidden))
+    ));
+
+    let err_ping = reader
+        .send_commit_ping(repo_id, "nope", Some(pushed.commit_oid.clone()))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_ping,
+        DesktopBackendError::Core(CoreError::Sync(SyncError::Forbidden))
+    ));
+
+    let err_review = reader
+        .send_review_comment(
+            repo_id,
+            pushed.commit_oid,
+            "src/main.rs".into(),
+            1,
+            1,
+            "nope".into(),
+            ReviewStatus::Lgtm,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_review,
+        DesktopBackendError::Core(CoreError::Sync(SyncError::Forbidden))
+    ));
+
+    // Confirm server feed remained empty.
+    alice.fetch_repo(repo_id).await.unwrap();
+    let msgs = alice.read_channel_messages(repo_id, None).await.unwrap();
+    assert!(msgs.is_empty());
 }

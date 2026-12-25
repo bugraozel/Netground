@@ -898,6 +898,16 @@ impl<T: SyncTransport> NetgroundClient<T> {
             )
             .await?;
         }
+        let current_epoch_bundle = state.current_epoch()?;
+        let self_hash = root_public.pubkey_hash();
+        let can_post = current_epoch_bundle
+            .members
+            .iter()
+            .find(|m| m.user_pubkey_hash == self_hash)
+            .is_some_and(|m| matches!(m.role, Role::Admin | Role::Member));
+        if !can_post {
+            return Err(CoreError::Sync(SyncError::Forbidden));
+        }
         let (_vcs_keys, social_keys) =
             backup::unwrap_all_epoch_keys_for_kem(&state.epochs, &device.kem)?;
         self.sync_social_events(&mut state, &social_keys).await?;

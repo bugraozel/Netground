@@ -35,8 +35,11 @@ use zeroize::Zeroizing;
 const CONFIG_FILE_NAME: &str = "config.json";
 const MAX_CHANNEL_NAME_LEN: usize = 48;
 const MAX_INLINE_COMMIT_REFS: usize = 16;
+const MAX_INLINE_COMMIT_LOOKUPS: usize = 16;
 const MIN_INLINE_HASH_LEN: usize = 6;
 const MAX_INLINE_HASH_LEN: usize = 40;
+const MIN_REVIEW_OID_LEN: usize = 4;
+const MAX_REVIEW_OID_LEN: usize = 40;
 const MAX_PALETTE_RESULTS: usize = 50;
 const MAX_PALETTE_FILES_PER_REPO: usize = 20;
 const MAX_PALETTE_COMMITS_PER_REPO: usize = 30;
@@ -626,13 +629,20 @@ impl DesktopBackend {
         &self,
         repo_id: Uuid,
     ) -> Result<Vec<ChannelInfo>, DesktopBackendError> {
-        let messages = self.read_channel_messages(repo_id, None).await?;
+        let repo_path = self.resolve_repo_path(repo_id)?;
+        let client = self.build_offline_client();
+        let items = client.read_feed(&repo_path).await?;
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for &default_name in DEFAULT_CHANNELS {
             counts.insert(default_name.to_owned(), 0);
         }
-        for msg in messages {
-            *counts.entry(msg.channel).or_insert(0) += 1;
+        for item in items {
+            let channel = match item.payload.kind {
+                SocialEventKind::CommitPing { message, .. }
+                | SocialEventKind::ChatNote { message, .. } => parse_channel_prefix(&message).0,
+                SocialEventKind::ReviewComment { .. } => "genel".to_owned(),
+            };
+            *counts.entry(channel).or_insert(0) += 1;
         }
 
         let mut out = Vec::with_capacity(counts.len());
@@ -789,6 +799,8 @@ impl DesktopBackend {
         body: String,
         status: ReviewStatus,
     ) -> Result<u64, DesktopBackendError> {
+        let commit_oid = validate_review_commit_oid(&commit_oid)?;
+        let file_path = validate_review_file_path(&file_path)?;
         if body.trim().is_empty() {
             return Err(DesktopBackendError::InvalidArgument(
                 "review comment body must not be empty".to_owned(),
@@ -1623,13 +1635,51 @@ fn parse_channel_prefix(text: &str) -> (String, String) {
     ("genel".to_owned(), text.to_owned())
 }
 
-fn extract_short_commit_refs(repo_path: &Path, text: &str) -> Vec<CommitSummary> {
+fn validate_review_commit_oid(raw: &str) -> Result<String, DesktopBackendError> {
+    if !(MIN_REVIEW_OID_LEN..=MAX_REVIEW_OID_LEN).contains(&raw.len())
+        || !raw.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(DesktopBackendError::InvalidArgument(format!(
+            "invalid commit_oid '{raw}': expected {MIN_REVIEW_OID_LEN}..={MAX_REVIEW_OID_LEN} ASCII hex characters"
+        )));
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
+fn validate_review_file_path(raw: &str) -> Result<String, DesktopBackendError> {
+    if raw.is_empty() {
+        return Err(DesktopBackendError::InvalidArgument(
+            "review file_path must not be empty".to_owned(),
+        ));
+    }
+    if raw.starts_with('/') || raw.contains('\\') || raw.chars().any(|c| c.is_control()) {
+        return Err(DesktopBackendError::InvalidArgument(format!(
+            "invalid review file_path '{raw}'"
+        )));
+    }
+    for segment in raw.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." || segment.contains(':') {
+            return Err(DesktopBackendError::InvalidArgument(format!(
+                "invalid review file_path '{raw}'"
+            )));
+        }
+        let lower = segment.to_ascii_lowercase();
+        if lower == ".git" || lower == ".netground" {
+            return Err(DesktopBackendError::InvalidArgument(format!(
+                "review file_path cannot reference internal directory '{segment}'"
+            )));
+        }
+    }
+    Ok(raw.to_owned())
+}
+
+fn extract_short_commit_candidates(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let mut seen_oids = HashSet::new();
+    let mut candidates = Vec::new();
+    let mut seen_prefixes = HashSet::new();
     let mut idx = 0usize;
 
-    while idx < bytes.len() && out.len() < MAX_INLINE_COMMIT_REFS {
+    while idx < bytes.len() && candidates.len() < MAX_INLINE_COMMIT_LOOKUPS {
         if bytes[idx] != b'#' {
             idx += 1;
             continue;
@@ -1652,18 +1702,33 @@ fn extract_short_commit_refs(repo_path: &Path, text: &str) -> Vec<CommitSummary>
             && (MIN_INLINE_HASH_LEN..=MAX_INLINE_HASH_LEN).contains(&hex_len)
         {
             if let Some(token) = text.get(start..end) {
-                if let Ok(ShortHashResolution::Unique(summary)) =
-                    resolve_short_commit_hash(repo_path, token)
-                {
-                    if seen_oids.insert(summary.oid.clone()) {
-                        out.push(summary);
-                    }
+                let prefix = token.to_ascii_lowercase();
+                if seen_prefixes.insert(prefix.clone()) {
+                    candidates.push(prefix);
                 }
             }
         }
         idx = end.max(start);
     }
 
+    candidates
+}
+
+fn extract_short_commit_refs(repo_path: &Path, text: &str) -> Vec<CommitSummary> {
+    let mut out = Vec::new();
+    let mut seen_oids = HashSet::new();
+    for prefix in extract_short_commit_candidates(text) {
+        if out.len() >= MAX_INLINE_COMMIT_REFS {
+            break;
+        }
+        if let Ok(ShortHashResolution::Unique(summary)) =
+            resolve_short_commit_hash(repo_path, &prefix)
+        {
+            if seen_oids.insert(summary.oid.clone()) {
+                out.push(summary);
+            }
+        }
+    }
     out
 }
 
@@ -1744,4 +1809,64 @@ fn write_file_atomic(
         let _ = std::fs::remove_file(&tmp_path);
     }
     write_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_short_commit_candidates_deduplicates_and_caps_lookups() {
+        let repeated = "#abcdef #ABCDEF #abcdef foo#123456 ##987654 #abcde #abcdefg #123456";
+        assert_eq!(
+            extract_short_commit_candidates(repeated),
+            vec!["abcdef", "123456"]
+        );
+
+        let many: String = (0..30)
+            .map(|i| format!("#{i:06x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let candidates = extract_short_commit_candidates(&many);
+        assert_eq!(candidates.len(), MAX_INLINE_COMMIT_LOOKUPS);
+        assert_eq!(candidates[0], "000000");
+        assert_eq!(candidates[MAX_INLINE_COMMIT_LOOKUPS - 1], "00000f");
+    }
+
+    #[test]
+    fn validate_review_inputs_rejects_invalid_oid_and_paths() {
+        assert_eq!(validate_review_commit_oid("AbCd1234").unwrap(), "abcd1234");
+        for bad_oid in ["", "abc", "zzzz", "a1b2c3\n", &"a".repeat(41)] {
+            assert!(
+                validate_review_commit_oid(bad_oid).is_err(),
+                "expected invalid oid error for {bad_oid:?}"
+            );
+        }
+
+        assert_eq!(
+            validate_review_file_path("src/main.rs").unwrap(),
+            "src/main.rs"
+        );
+        for bad_path in [
+            "",
+            "/etc/passwd",
+            "src\\main.rs",
+            "../secret.rs",
+            "src/../main.rs",
+            "./main.rs",
+            "src//main.rs",
+            "src/main.rs/",
+            ".git/config",
+            ".GIT/HEAD",
+            ".netground/repo.bin",
+            "src/a\0b.rs",
+            "src/a\nb.rs",
+            "C:/foo.rs",
+        ] {
+            assert!(
+                validate_review_file_path(bad_path).is_err(),
+                "expected invalid path error for {bad_path:?}"
+            );
+        }
+    }
 }
