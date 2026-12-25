@@ -3,11 +3,12 @@
 //!
 //! Every command name and parameter matches `apps/ng-desktop/ui/src/bridge.js` 1:1
 //! (Tauri 2 maps frontend camelCase keys to Rust `snake_case` parameter names).
-//! Raw secrets are never logged or returned, and bad inputs produce clean `Err(String)` values.
+//! Heavy CPU/crypto, git, and disk operations are offloaded via `spawn_blocking`
+//! so the UI/WebView thread is never stalled. Raw secrets are never logged or
+//! returned, and bad inputs produce clean `Err(String)` values.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use ng_core::{load_repo_state, LocalStore, RepoPolicyPatch};
 use ng_crypto::{CodeHistoryPolicy, RepoPolicy, Role, SocialHistoryPolicy};
@@ -34,8 +35,6 @@ use crate::backend::{
     WorkspaceOverview,
 };
 
-const SHUTDOWN_UNWRAP_TIMEOUT: Duration = Duration::from_millis(500);
-const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DEFAULT_COMMIT_HISTORY_LIMIT: usize = 50;
 
 /// Tauri-managed application state hosting the backend service, live approval bridge,
@@ -71,9 +70,10 @@ impl AppState {
         }
     }
 
-    /// Signal background tasks to stop, release backend references, and shut down
-    /// [`DesktopApprovalBridge`] so `<data_dir>/desktop_approval.json` is deleted cleanly
-    /// and any waiting MCP caller fails closed immediately.
+    /// Signal background tasks to stop, release backend references, and tear down
+    /// [`DesktopApprovalBridge`] deterministically so `<data_dir>/desktop_approval.json`
+    /// is deleted immediately and any waiting MCP caller fails closed — even if another
+    /// `Arc<DesktopBackend>` clone is still alive.
     ///
     /// Safe to invoke more than once.
     pub fn shutdown(&self) {
@@ -93,24 +93,8 @@ impl AppState {
             .lock()
             .ok()
             .and_then(|mut guard| guard.take());
-        if let Some(mut bridge) = maybe_bridge {
-            let deadline = Instant::now() + SHUTDOWN_UNWRAP_TIMEOUT;
-            loop {
-                match Arc::try_unwrap(bridge) {
-                    Ok(owned) => {
-                        owned.shutdown();
-                        break;
-                    }
-                    Err(still_shared) => {
-                        if Instant::now() >= deadline {
-                            drop(still_shared);
-                            break;
-                        }
-                        bridge = still_shared;
-                        std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
-                    }
-                }
-            }
+        if let Some(bridge) = maybe_bridge {
+            bridge.teardown();
         }
     }
 
@@ -153,11 +137,31 @@ fn err_str(err: impl std::fmt::Display) -> String {
     err.to_string()
 }
 
-fn require_non_empty_path<'a>(raw: &'a str, label: &str) -> Result<&'a Path, String> {
+fn validate_non_empty_path(raw: String, label: &str) -> Result<PathBuf, String> {
     if raw.trim().is_empty() {
         return Err(format!("{label} must not be empty"));
     }
-    Ok(Path::new(raw))
+    Ok(PathBuf::from(raw))
+}
+
+async fn run_blocking<F, T>(f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+async fn run_blocking_async<Fut, F, T>(f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
+    T: Send + 'static,
+{
+    let handle = tokio::runtime::Handle::current();
+    run_blocking(move || handle.block_on(f())).await
 }
 
 fn resolve_tracked_repo_for_ai(
@@ -203,30 +207,36 @@ pub async fn init_identity(
 }
 
 #[tauri::command]
-pub fn export_invite_bundle(
+pub async fn export_invite_bundle(
     state: State<'_, AppState>,
     out_path: Option<String>,
 ) -> Result<String, String> {
     let backend = state.backend()?;
-    let dest = match out_path.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => Some(Path::new(raw)),
-        _ => None,
-    };
-    backend.export_invite_bundle(dest).map_err(err_str)
+    run_blocking(move || {
+        let dest = match out_path.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(Path::new(raw)),
+            _ => None,
+        };
+        backend.export_invite_bundle(dest).map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn export_recovery_kit(
+pub async fn export_recovery_kit(
     state: State<'_, AppState>,
     passphrase: String,
     out_path: String,
 ) -> Result<PathBuf, String> {
     let passphrase = Zeroizing::new(passphrase);
-    let dest = require_non_empty_path(&out_path, "out_path")?;
+    let dest = validate_non_empty_path(out_path, "out_path")?;
     let backend = state.backend()?;
-    backend
-        .export_recovery_kit(passphrase.as_str(), dest)
-        .map_err(err_str)
+    run_blocking(move || {
+        backend
+            .export_recovery_kit(passphrase.as_str(), &dest)
+            .map_err(err_str)
+    })
+    .await
 }
 
 // --- Repos & VCS ---
@@ -238,10 +248,10 @@ pub async fn init_repo(
     repo_name: String,
     policy: RepoPolicy,
 ) -> Result<WorkspaceItem, String> {
-    let repo_path = require_non_empty_path(&path, "path")?;
+    let repo_path = validate_non_empty_path(path, "path")?;
     let backend = state.backend()?;
     backend
-        .init_repo(repo_path, &repo_name, policy)
+        .init_repo(&repo_path, &repo_name, policy)
         .await
         .map_err(err_str)
 }
@@ -252,85 +262,100 @@ pub async fn clone_repo(
     repo_id: Uuid,
     dest_path: String,
 ) -> Result<PullView, String> {
-    let dest = require_non_empty_path(&dest_path, "dest_path")?;
+    let dest = validate_non_empty_path(dest_path, "dest_path")?;
     let backend = state.backend()?;
-    backend.clone_repo(repo_id, dest).await.map_err(err_str)
+    backend.clone_repo(repo_id, &dest).await.map_err(err_str)
 }
 
 #[tauri::command]
-pub fn list_repo_files(
+pub async fn list_repo_files(
     state: State<'_, AppState>,
     repo_id: Uuid,
     rev: Option<String>,
 ) -> Result<Vec<TreeFileEntry>, String> {
     let backend = state.backend()?;
-    backend
-        .list_repo_files(repo_id, rev.as_deref())
-        .map_err(err_str)
+    run_blocking(move || {
+        backend
+            .list_repo_files(repo_id, rev.as_deref())
+            .map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn read_repo_file(
+pub async fn read_repo_file(
     state: State<'_, AppState>,
     repo_id: Uuid,
     rel_path: String,
     rev: Option<String>,
 ) -> Result<FileContentView, String> {
     let backend = state.backend()?;
-    backend
-        .read_repo_file(repo_id, &rel_path, rev.as_deref())
-        .map_err(err_str)
+    run_blocking(move || {
+        backend
+            .read_repo_file(repo_id, &rel_path, rev.as_deref())
+            .map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn get_repo_status(
+pub async fn get_repo_status(
     state: State<'_, AppState>,
     repo_id: Uuid,
 ) -> Result<RepoWorktreeStatus, String> {
     let backend = state.backend()?;
-    backend.get_repo_status(repo_id).map_err(err_str)
+    run_blocking(move || backend.get_repo_status(repo_id).map_err(err_str)).await
 }
 
 #[tauri::command]
-pub fn get_repo_diff(
+pub async fn get_repo_diff(
     state: State<'_, AppState>,
     repo_id: Uuid,
     base_rev: Option<String>,
     target_rev: Option<String>,
 ) -> Result<String, String> {
     let backend = state.backend()?;
-    backend
-        .get_repo_diff(repo_id, base_rev.as_deref(), target_rev.as_deref())
-        .map_err(err_str)
+    run_blocking(move || {
+        backend
+            .get_repo_diff(repo_id, base_rev.as_deref(), target_rev.as_deref())
+            .map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn get_commit_history(
+pub async fn get_commit_history(
     state: State<'_, AppState>,
     repo_id: Uuid,
     rev: Option<String>,
     limit: Option<usize>,
 ) -> Result<Vec<CommitSummary>, String> {
     let backend = state.backend()?;
-    backend
-        .get_commit_history(
-            repo_id,
-            rev.as_deref(),
-            limit.unwrap_or(DEFAULT_COMMIT_HISTORY_LIMIT),
-        )
-        .map_err(err_str)
+    run_blocking(move || {
+        backend
+            .get_commit_history(
+                repo_id,
+                rev.as_deref(),
+                limit.unwrap_or(DEFAULT_COMMIT_HISTORY_LIMIT),
+            )
+            .map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn get_crypto_proof(
+pub async fn get_crypto_proof(
     state: State<'_, AppState>,
     repo_id: Uuid,
     commit_oid: Option<String>,
 ) -> Result<CryptoProofView, String> {
     let backend = state.backend()?;
-    backend
-        .get_crypto_proof(repo_id, commit_oid.as_deref())
-        .map_err(err_str)
+    run_blocking(move || {
+        backend
+            .get_crypto_proof(repo_id, commit_oid.as_deref())
+            .map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -377,7 +402,8 @@ pub async fn list_channels(
     repo_id: Uuid,
 ) -> Result<Vec<ChannelInfo>, String> {
     let backend = state.backend()?;
-    backend.list_channels(repo_id).await.map_err(err_str)
+    run_blocking_async(move || async move { backend.list_channels(repo_id).await.map_err(err_str) })
+        .await
 }
 
 #[tauri::command]
@@ -387,10 +413,13 @@ pub async fn read_channel_messages(
     channel_filter: Option<String>,
 ) -> Result<Vec<ChannelMessageView>, String> {
     let backend = state.backend()?;
-    backend
-        .read_channel_messages(repo_id, channel_filter.as_deref())
-        .await
-        .map_err(err_str)
+    run_blocking_async(move || async move {
+        backend
+            .read_channel_messages(repo_id, channel_filter.as_deref())
+            .await
+            .map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -443,12 +472,12 @@ pub async fn send_review_comment(
 }
 
 #[tauri::command]
-pub fn list_repo_members(
+pub async fn list_repo_members(
     state: State<'_, AppState>,
     repo_id: Uuid,
 ) -> Result<Vec<MemberVerificationView>, String> {
     let backend = state.backend()?;
-    backend.list_repo_members(repo_id).map_err(err_str)
+    run_blocking(move || backend.list_repo_members(repo_id).map_err(err_str)).await
 }
 
 #[tauri::command]
@@ -457,7 +486,8 @@ pub async fn search_palette(
     query: String,
 ) -> Result<Vec<PaletteItem>, String> {
     let backend = state.backend()?;
-    backend.search_palette(&query).await.map_err(err_str)
+    run_blocking_async(move || async move { backend.search_palette(&query).await.map_err(err_str) })
+        .await
 }
 
 // --- Backup & Security ---
@@ -490,12 +520,15 @@ pub async fn export_cold_backup(
     repo_id: Uuid,
     out_file: String,
 ) -> Result<BackupExportView, String> {
-    let dest = require_non_empty_path(&out_file, "out_file")?;
+    let dest = validate_non_empty_path(out_file, "out_file")?;
     let backend = state.backend()?;
-    backend
-        .export_cold_backup(repo_id, dest)
-        .await
-        .map_err(err_str)
+    run_blocking_async(move || async move {
+        backend
+            .export_cold_backup(repo_id, &dest)
+            .await
+            .map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -507,14 +540,17 @@ pub async fn restore_cold_backup(
     dest_dir: String,
 ) -> Result<RestoredRepoView, String> {
     let passphrase = Zeroizing::new(passphrase);
-    let backup = require_non_empty_path(&backup_file, "backup_file")?;
-    let kit = require_non_empty_path(&recovery_kit_path, "recovery_kit_path")?;
-    let dest = require_non_empty_path(&dest_dir, "dest_dir")?;
+    let backup = validate_non_empty_path(backup_file, "backup_file")?;
+    let kit = validate_non_empty_path(recovery_kit_path, "recovery_kit_path")?;
+    let dest = validate_non_empty_path(dest_dir, "dest_dir")?;
     let backend = state.backend()?;
-    backend
-        .restore_cold_backup(backup, kit, passphrase.as_str(), dest)
-        .await
-        .map_err(err_str)
+    run_blocking_async(move || async move {
+        backend
+            .restore_cold_backup(&backup, &kit, passphrase.as_str(), &dest)
+            .await
+            .map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -560,59 +596,71 @@ pub async fn revoke_member(
 // --- MCP & Live Approvals ---
 
 #[tauri::command]
-pub fn get_mcp_config(
+pub async fn get_mcp_config(
     state: State<'_, AppState>,
     client: McpClientKind,
     ng_binary_path: Option<String>,
 ) -> Result<McpConfigView, String> {
     let backend = state.backend()?;
-    let bin = match ng_binary_path.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => Some(Path::new(raw)),
-        _ => None,
-    };
-    Ok(backend.get_mcp_config(client, bin))
+    run_blocking(move || {
+        let bin = match ng_binary_path.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(Path::new(raw)),
+            _ => None,
+        };
+        Ok(backend.get_mcp_config(client, bin))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn list_mcp_grants(
+pub async fn list_mcp_grants(
     state: State<'_, AppState>,
     agent_id: Option<String>,
 ) -> Result<Vec<AgentPolicy>, String> {
     let backend = state.backend()?;
-    backend
-        .list_mcp_grants(agent_id.as_deref())
-        .map_err(err_str)
+    run_blocking(move || {
+        backend
+            .list_mcp_grants(agent_id.as_deref())
+            .map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn set_mcp_grant(
+pub async fn set_mcp_grant(
     state: State<'_, AppState>,
     agent_id: String,
     repo_id: Uuid,
     tier: AgentTier,
 ) -> Result<(), String> {
     let backend = state.backend()?;
-    backend
-        .set_mcp_grant(&agent_id, repo_id, tier)
-        .map_err(err_str)
+    run_blocking(move || {
+        backend
+            .set_mcp_grant(&agent_id, repo_id, tier)
+            .map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn revoke_mcp_grant(
+pub async fn revoke_mcp_grant(
     state: State<'_, AppState>,
     agent_id: String,
     repo_id: Uuid,
 ) -> Result<bool, String> {
     let backend = state.backend()?;
-    backend
-        .revoke_mcp_grant(&agent_id, repo_id)
-        .map_err(err_str)
+    run_blocking(move || {
+        backend
+            .revoke_mcp_grant(&agent_id, repo_id)
+            .map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn read_mcp_audit(state: State<'_, AppState>) -> Result<Vec<AuditEntry>, String> {
+pub async fn read_mcp_audit(state: State<'_, AppState>) -> Result<Vec<AuditEntry>, String> {
     let backend = state.backend()?;
-    backend.read_mcp_audit().map_err(err_str)
+    run_blocking(move || backend.read_mcp_audit().map_err(err_str)).await
 }
 
 #[tauri::command]
@@ -636,16 +684,21 @@ pub fn resolve_approval(
 // --- AI Review & Drafting Assistant ---
 
 #[tauri::command]
-pub fn ai_build_context_preview(
+pub async fn ai_build_context_preview(
     state: State<'_, AppState>,
     repo_id: Uuid,
     selected_paths: Vec<String>,
     include_diff: bool,
 ) -> Result<AiContextPreview, String> {
     let backend = state.backend()?;
-    let (repo_path, repo_name) = resolve_tracked_repo_for_ai(backend.data_dir(), repo_id)?;
-    AiAssistant::build_context_preview(&repo_path, &repo_name, &selected_paths, include_diff)
-        .map_err(err_str)
+    let data_dir = backend.data_dir().to_path_buf();
+    drop(backend);
+    run_blocking(move || {
+        let (repo_path, repo_name) = resolve_tracked_repo_for_ai(&data_dir, repo_id)?;
+        AiAssistant::build_context_preview(&repo_path, &repo_name, &selected_paths, include_diff)
+            .map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -659,7 +712,10 @@ pub async fn ai_run_assistant(
     prompt: String,
 ) -> Result<AiResponse, String> {
     let backend = state.backend()?;
-    let (repo_path, repo_name) = resolve_tracked_repo_for_ai(backend.data_dir(), repo_id)?;
+    let data_dir = backend.data_dir().to_path_buf();
+    drop(backend);
+    let (repo_path, repo_name) =
+        run_blocking(move || resolve_tracked_repo_for_ai(&data_dir, repo_id)).await?;
     AiAssistant::run_assistant(
         &config,
         &repo_path,

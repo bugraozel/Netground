@@ -958,3 +958,74 @@ async fn live_mcp_ipc_approval_bridge_approves_and_denies_with_encrypted_audit()
         .shutdown();
     assert!(!discovery_path.exists());
 }
+
+#[tokio::test]
+async fn app_state_shutdown_tears_down_bridge_and_denies_inflight_request_while_backend_clone_lives(
+) {
+    use std::time::Duration;
+
+    use ng_core::{ApprovalAction, HumanApprovalGate as _};
+    use ng_desktop::AppState;
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let bridge = Arc::new(DesktopApprovalBridge::start(&data_dir).expect("start approval bridge"));
+    let discovery_path = data_dir.join(DESKTOP_APPROVAL_FILE);
+    assert!(discovery_path.exists());
+    let mut rx = bridge.subscribe();
+
+    let backend = Arc::new(
+        DesktopBackend::new(
+            &data_dir,
+            Arc::new(MemoryVault::new()) as Arc<dyn SecretVault>,
+            Arc::new(AllowAllGate),
+        )
+        .with_approval_bridge(Arc::clone(&bridge)),
+    );
+    // Keep an extra Arc<DesktopBackend> clone alive simulating an in-flight command.
+    let alive_backend_clone = Arc::clone(&backend);
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let app_state = AppState::new(backend, Arc::clone(&bridge), shutdown_tx);
+
+    let gate = DesktopIpcApprovalGate::new(&data_dir, "claude");
+    let inflight = tokio::spawn(async move {
+        gate.request_approval(&ApprovalAction::Push {
+            repo_name: "shutdown-demo".to_owned(),
+            message: Some("waiting".to_owned()),
+        })
+        .await
+    });
+
+    let pending = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("approval request must arrive")
+        .expect("broadcast channel must stay open");
+    assert_eq!(pending.agent_id, "claude");
+    assert_eq!(bridge.list_pending().len(), 1);
+
+    // Tear down AppState while alive_backend_clone and bridge Arcs are still held.
+    app_state.shutdown();
+
+    assert!(*shutdown_rx.borrow());
+    assert!(
+        !discovery_path.exists(),
+        "desktop_approval.json must be deleted deterministically on AppState::shutdown()"
+    );
+    assert!(bridge.list_pending().is_empty());
+
+    let approved = tokio::time::timeout(Duration::from_secs(5), inflight)
+        .await
+        .expect("in-flight approval request must unblock immediately on teardown")
+        .expect("task join")
+        .expect("gate fails closed with Ok(false)");
+    assert!(!approved, "in-flight approval must fail closed (false)");
+
+    // Second shutdown call is idempotent.
+    app_state.shutdown();
+    drop(alive_backend_clone);
+    drop(bridge);
+    drop(rx);
+}

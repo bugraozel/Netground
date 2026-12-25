@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -122,8 +123,8 @@ pub struct DesktopApprovalBridge {
     pid: u32,
     discovery_path: PathBuf,
     inner: Arc<BridgeInner>,
-    task: Option<JoinHandle<()>>,
-    cleaned_up: bool,
+    task: Mutex<Option<JoinHandle<()>>>,
+    cleaned_up: AtomicBool,
 }
 
 impl std::fmt::Debug for DesktopApprovalBridge {
@@ -218,8 +219,8 @@ impl DesktopApprovalBridge {
             pid,
             discovery_path,
             inner,
-            task: Some(task),
-            cleaned_up: false,
+            task: Mutex::new(Some(task)),
+            cleaned_up: AtomicBool::new(false),
         })
     }
 
@@ -269,15 +270,16 @@ impl DesktopApprovalBridge {
     }
 
     /// Stop the background server, fail closed on pending requests, and clean up the discovery file.
-    pub fn shutdown(mut self) {
+    pub fn shutdown(self) {
         self.teardown();
     }
 
-    fn teardown(&mut self) {
-        if self.cleaned_up {
+    /// Idempotently stop the background server, fail closed on pending requests, and delete the
+    /// discovery file without requiring unique ownership of `self`.
+    pub fn teardown(&self) {
+        if self.cleaned_up.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.cleaned_up = true;
 
         let drained: Vec<PendingEntry> = if let Ok(mut pending) = self.inner.pending.lock() {
             pending.closed = true;
@@ -288,8 +290,12 @@ impl DesktopApprovalBridge {
         for entry in drained {
             let _ = entry.responder.send(false);
         }
-        self.inner.shutdown.notify_one();
-        let _ = self.task.take();
+        self.inner.shutdown.notify_waiters();
+        if let Ok(mut guard) = self.task.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
         remove_discovery_if_owned(&self.discovery_path, self.addr, self.pid);
     }
 }
