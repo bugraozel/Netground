@@ -839,3 +839,309 @@ fn strip_js_comments_handles_regex_with_backticks_and_quotes() {
         "if (proof.verified == true) {}"
     ));
 }
+
+fn camel_to_snake(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for (idx, ch) in name.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if idx > 0 {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_bridge_commands_and_args(
+    bridge_js: &str,
+) -> (
+    std::collections::BTreeMap<String, String>,
+    std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // 1. Parse `export const COMMANDS = Object.freeze({ KEY: "cmd_name", ... });`
+    let marker = "export const COMMANDS = Object.freeze({";
+    let start = bridge_js
+        .find(marker)
+        .expect("bridge.js must define export const COMMANDS = Object.freeze({...})");
+    let after = start + marker.len();
+    let end = bridge_js[after..]
+        .find("});")
+        .map(|off| after + off)
+        .expect("bridge.js COMMANDS block must close with });");
+    let block = &bridge_js[after..end];
+
+    let mut key_to_cmd = BTreeMap::new();
+    for line in block.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        let Some((key, rest)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = key.trim().to_owned();
+        let val = rest
+            .trim()
+            .trim_end_matches(',')
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_owned();
+        assert!(
+            !key.is_empty() && !val.is_empty(),
+            "bad COMMANDS entry: {trimmed}"
+        );
+        assert!(
+            key_to_cmd.insert(key.clone(), val).is_none(),
+            "duplicate COMMANDS key: {key}"
+        );
+    }
+
+    // 2. Parse every `invokeCommand(COMMANDS.<KEY>[, { ... }])` call.
+    let mut cmd_args: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let call_marker = "invokeCommand(";
+    let mut cursor = 0usize;
+    while let Some(rel) = bridge_js[cursor..].find(call_marker) {
+        let call_start = cursor + rel + call_marker.len();
+        cursor = call_start;
+        let rest = bridge_js[call_start..].trim_start();
+        // Skip function definition `export async function invokeCommand(command, args = {})`.
+        if rest.starts_with("command") {
+            continue;
+        }
+        assert!(
+            rest.starts_with("COMMANDS."),
+            "bridge.js invokeCommand must use COMMANDS.<KEY>, found: {}",
+            rest.lines().next().unwrap_or("")
+        );
+        let after_prefix = &rest["COMMANDS.".len()..];
+        let key_len = after_prefix
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after_prefix.len());
+        let key = &after_prefix[..key_len];
+        let cmd_name = key_to_cmd
+            .get(key)
+            .unwrap_or_else(|| panic!("bridge.js references unknown COMMANDS.{key}"))
+            .clone();
+
+        let after_key = after_prefix[key_len..].trim_start();
+        let mut args = BTreeSet::new();
+        if let Some(after_comma) = after_key.strip_prefix(',') {
+            let arg_expr = after_comma.trim_start();
+            if let Some(after_brace) = arg_expr.strip_prefix('{') {
+                let close = after_brace
+                    .find('}')
+                    .expect("unclosed object literal in invokeCommand");
+                for token in after_brace[..close].split(',') {
+                    let field = token.trim();
+                    if field.is_empty() {
+                        continue;
+                    }
+                    let js_key = field.split(':').next().unwrap().trim();
+                    if !js_key.is_empty() {
+                        args.insert(camel_to_snake(js_key));
+                    }
+                }
+            }
+        }
+        cmd_args.insert(cmd_name, args);
+    }
+
+    (key_to_cmd, cmd_args)
+}
+
+fn parse_tauri_commands(
+    src: &str,
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // Strip line comments so doc mentions of `#[tauri::command]` are never mistaken for attributes.
+    let stripped: String = src
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let src = stripped.as_str();
+
+    let mut commands = BTreeMap::new();
+    let attr = "#[tauri::command]";
+    let mut cursor = 0usize;
+    while let Some(rel) = src[cursor..].find(attr) {
+        let after_attr = cursor + rel + attr.len();
+        cursor = after_attr;
+        let rest = &src[after_attr..];
+        let Some(fn_rel) = rest.find("fn ") else {
+            continue;
+        };
+        let fn_start = after_attr + fn_rel + "fn ".len();
+        let name_end = src[fn_start..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map(|off| fn_start + off)
+            .expect("unterminated #[tauri::command] fn name");
+        let name = src[fn_start..name_end].to_owned();
+
+        let open_paren = src[name_end..]
+            .find('(')
+            .map(|off| name_end + off)
+            .expect("missing '(' in #[tauri::command] fn");
+        let mut depth = 0usize;
+        let mut close_paren = None;
+        for (off, ch) in src[open_paren..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_paren = Some(open_paren + off);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close_paren = close_paren.expect("unclosed parameter list in #[tauri::command] fn");
+        let param_list = &src[open_paren + 1..close_paren];
+
+        let mut params = BTreeSet::new();
+        let mut top_level = String::new();
+        let mut angle_depth = 0usize;
+        for ch in param_list.chars() {
+            match ch {
+                '<' => angle_depth += 1,
+                '>' => angle_depth = angle_depth.saturating_sub(1),
+                ',' if angle_depth == 0 => top_level.push('\n'),
+                _ if angle_depth == 0 => top_level.push(ch),
+                _ => {}
+            }
+        }
+        for raw_param in top_level.lines() {
+            let trimmed = raw_param.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((param_name, param_type)) = trimmed.split_once(':') else {
+                continue;
+            };
+            let clean_type = param_type.trim();
+            if clean_type == "State" || clean_type.ends_with("::State") {
+                continue;
+            }
+            let clean_name = param_name.trim().trim_start_matches("mut ").trim();
+            params.insert(clean_name.to_owned());
+        }
+
+        assert!(
+            commands.insert(name.clone(), params).is_none(),
+            "duplicate #[tauri::command] fn {name}"
+        );
+    }
+
+    commands
+}
+
+fn parse_generate_handler_commands(main_rs: &str) -> std::collections::BTreeSet<String> {
+    use std::collections::BTreeSet;
+
+    let marker = "tauri::generate_handler![";
+    let start = main_rs
+        .find(marker)
+        .expect("main.rs must register commands via tauri::generate_handler![...]");
+    let after = start + marker.len();
+    let end = main_rs[after..]
+        .find(']')
+        .map(|off| after + off)
+        .expect("unclosed tauri::generate_handler![");
+    let mut set = BTreeSet::new();
+    for entry in main_rs[after..end].split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let no_comment = trimmed
+            .lines()
+            .filter(|l| !l.trim().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let clean = no_comment.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let ident = clean.rsplit("::").next().unwrap().trim().to_owned();
+        assert!(
+            set.insert(ident.clone()),
+            "duplicate command in generate_handler!: {ident}"
+        );
+    }
+    set
+}
+
+#[test]
+fn bridge_commands_match_tauri_commands_and_handler_registration() {
+    use std::collections::BTreeSet;
+
+    let root = app_root();
+    let bridge_js =
+        fs::read_to_string(root.join("ui/src/bridge.js")).expect("bridge.js must exist");
+    let tauri_commands_rs = fs::read_to_string(root.join("src/tauri_commands.rs"))
+        .expect("src/tauri_commands.rs must exist");
+    let main_rs = fs::read_to_string(root.join("src/main.rs")).expect("src/main.rs must exist");
+
+    // Ensure no JS file outside bridge.js touches window.__TAURI__.core.invoke directly.
+    let mut js_files = Vec::new();
+    collect_ui_files(&root.join("ui/src"), &mut js_files);
+    for path in js_files {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "ui/src/bridge.js" {
+            continue;
+        }
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(
+            !content.contains("__TAURI__"),
+            "{rel}: must route all Tauri IPC through ui/src/bridge.js"
+        );
+    }
+
+    let (key_to_cmd, bridge_args) = parse_bridge_commands_and_args(&bridge_js);
+    let bridge_cmds: BTreeSet<String> = key_to_cmd.values().cloned().collect();
+    assert_eq!(
+        bridge_cmds.len(),
+        39,
+        "expected 39 canonical bridge commands"
+    );
+
+    let invoked_cmds: BTreeSet<String> = bridge_args.keys().cloned().collect();
+    assert_eq!(
+        bridge_cmds, invoked_cmds,
+        "every COMMANDS entry in bridge.js must have a matching invokeCommand wrapper"
+    );
+
+    let rust_cmds_map = parse_tauri_commands(&tauri_commands_rs);
+    let rust_cmds: BTreeSet<String> = rust_cmds_map.keys().cloned().collect();
+    assert_eq!(
+        bridge_cmds, rust_cmds,
+        "bridge.js COMMANDS and src/tauri_commands.rs #[tauri::command] sets must match 1:1"
+    );
+
+    let handler_cmds = parse_generate_handler_commands(&main_rs);
+    assert_eq!(
+        rust_cmds, handler_cmds,
+        "src/tauri_commands.rs #[tauri::command] functions and main.rs tauri::generate_handler! must match 1:1"
+    );
+
+    for (cmd, js_arg_names) in &bridge_args {
+        let rust_param_names = rust_cmds_map.get(cmd).unwrap();
+        assert_eq!(
+            js_arg_names, rust_param_names,
+            "argument name mismatch for command '{cmd}': bridge={js_arg_names:?}, rust={rust_param_names:?}"
+        );
+    }
+}

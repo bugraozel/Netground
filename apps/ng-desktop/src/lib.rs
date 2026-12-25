@@ -2,6 +2,7 @@
 
 pub mod ai_assistant;
 pub mod backend;
+pub mod tauri_commands;
 
 pub use ai_assistant::{
     AiAssistant, AiContextFileSummary, AiContextPreview, AiEndpointConfig, AiProviderKind,
@@ -13,6 +14,7 @@ pub use backend::{
     MemberVerificationView, PaletteItem, PullView, PushReceiptView, RepoPolicyView,
     RestoredRepoView, SnapshotView, WorkspaceItem, WorkspaceOverview, DEFAULT_CHANNELS,
 };
+pub use tauri_commands::{AppState, RepoPolicyPatchInput};
 
 /// Alias for [`DesktopBackendError`] shared across desktop backend and AI assistant modules.
 pub type DesktopError = DesktopBackendError;

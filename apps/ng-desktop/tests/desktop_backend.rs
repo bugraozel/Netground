@@ -7,10 +7,13 @@ use ng_core::{
 };
 use ng_crypto::{CodeHistoryPolicy, RepoPolicy, Role, SocialHistoryPolicy};
 use ng_desktop::{DesktopBackend, DesktopBackendError, RepoPolicyView, WorkspaceOverview};
-use ng_mcp::{AgentTier, AuditDecision, AuditEntry, EncryptedAuditLog, McpClientKind};
+use ng_mcp::{
+    AgentTier, AuditDecision, AuditEntry, DesktopApprovalBridge, DesktopIpcApprovalGate,
+    EncryptedAuditLog, McpClientKind, McpError, McpPolicyStore, McpRouter, DESKTOP_APPROVAL_FILE,
+};
 use ng_server::{build_router, ServerConfig};
 use ng_social::ReviewStatus;
-use ng_sync::SyncError;
+use ng_sync::{HttpWsTransport, SyncError, SyncTransport as _};
 use ng_vcs::create_worktree_commit;
 use sqlx::Row as _;
 use tempfile::TempDir;
@@ -783,4 +786,175 @@ async fn readonly_member_cannot_post_social_events_and_review_validation_rejects
     alice.fetch_repo(repo_id).await.unwrap();
     let msgs = alice.read_channel_messages(repo_id, None).await.unwrap();
     assert!(msgs.is_empty());
+}
+
+#[tokio::test]
+async fn live_mcp_ipc_approval_bridge_approves_and_denies_with_encrypted_audit() {
+    use std::time::Duration;
+
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("alice-data");
+    let repo_dir = tmp.path().join("alice-repo");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let bridge = Arc::new(DesktopApprovalBridge::start(&data_dir).expect("start approval bridge"));
+    let discovery_path = data_dir.join(DESKTOP_APPROVAL_FILE);
+    assert!(discovery_path.exists());
+    let mut rx = bridge.subscribe();
+
+    let vault = Arc::new(MemoryVault::new());
+    let alice = DesktopBackend::new(
+        &data_dir,
+        Arc::clone(&vault) as Arc<dyn SecretVault>,
+        Arc::new(AllowAllGate),
+    )
+    .with_approval_bridge(Arc::clone(&bridge));
+
+    alice.init_identity(&server.url, None).await.unwrap();
+    let ws = alice
+        .init_repo(&repo_dir, "McpLiveRepo", default_full_policy())
+        .await
+        .unwrap();
+    let repo_id = ws.repo_id;
+
+    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+    std::fs::write(repo_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    alice
+        .commit_and_push(
+            repo_id,
+            "seed mcp repo",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    alice
+        .set_mcp_grant("claude", repo_id, AgentTier::WriteGuarded)
+        .unwrap();
+
+    let device = vault.load_device_identity().unwrap().unwrap();
+    let root_public = vault.load_root_public().unwrap().unwrap();
+    let transport = HttpWsTransport::new(&server.url);
+    transport
+        .authenticate(root_public.pubkey_hash(), &device.signing)
+        .await
+        .unwrap();
+
+    let router = Arc::new(McpRouter::new(
+        transport,
+        Arc::clone(&vault) as Arc<dyn SecretVault>,
+        &data_dir,
+        Arc::new(McpPolicyStore::new(&data_dir)),
+        Arc::new(EncryptedAuditLog::from_device(&data_dir, &device)),
+        Arc::new(DesktopIpcApprovalGate::new(&data_dir, "claude")),
+    ));
+
+    // Path 1: WriteGuarded call approved live via DesktopApprovalBridge.
+    let router_approve = Arc::clone(&router);
+    let approve_task = tokio::spawn(async move {
+        router_approve
+            .call_tool(
+                "claude",
+                "netground_send_ping",
+                serde_json::json!({
+                    "repo_id": repo_id,
+                    "message": "knk onaylandi"
+                }),
+            )
+            .await
+    });
+
+    let pending_req = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("approval event must arrive")
+        .expect("broadcast channel must stay open");
+    assert_eq!(pending_req.agent_id, "claude");
+    assert_eq!(bridge.list_pending().len(), 1);
+    assert_eq!(alice.get_overview().await.unwrap().pending_approvals, 1);
+
+    bridge.respond(pending_req.request_id, true).unwrap();
+    let approve_res = tokio::time::timeout(Duration::from_secs(5), approve_task)
+        .await
+        .expect("approved tool call must finish")
+        .expect("task join");
+    assert!(approve_res.is_ok(), "expected Ok, got {approve_res:?}");
+    assert!(bridge.list_pending().is_empty());
+    assert_eq!(alice.get_overview().await.unwrap().pending_approvals, 0);
+
+    alice.fetch_repo(repo_id).await.unwrap();
+    let msgs_after_approve = alice
+        .read_channel_messages(repo_id, Some("genel"))
+        .await
+        .unwrap();
+    assert!(msgs_after_approve
+        .iter()
+        .any(|m| m.message == "knk onaylandi" && m.verified));
+
+    // Path 2: WriteGuarded call denied live via DesktopApprovalBridge.
+    let router_deny = Arc::clone(&router);
+    let deny_task = tokio::spawn(async move {
+        router_deny
+            .call_tool(
+                "claude",
+                "netground_send_ping",
+                serde_json::json!({
+                    "repo_id": repo_id,
+                    "message": "knk reddedildi"
+                }),
+            )
+            .await
+    });
+
+    let denied_req = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("second approval event must arrive")
+        .expect("broadcast channel must stay open");
+    assert_eq!(denied_req.agent_id, "claude");
+    assert_eq!(alice.get_overview().await.unwrap().pending_approvals, 1);
+
+    bridge.respond(denied_req.request_id, false).unwrap();
+    let deny_res = tokio::time::timeout(Duration::from_secs(5), deny_task)
+        .await
+        .expect("denied tool call must finish")
+        .expect("task join");
+    assert!(
+        matches!(deny_res, Err(McpError::ApprovalDenied)),
+        "expected ApprovalDenied, got {deny_res:?}"
+    );
+    assert!(bridge.list_pending().is_empty());
+
+    alice.fetch_repo(repo_id).await.unwrap();
+    let msgs_after_deny = alice
+        .read_channel_messages(repo_id, Some("genel"))
+        .await
+        .unwrap();
+    assert!(
+        !msgs_after_deny
+            .iter()
+            .any(|m| m.message == "knk reddedildi"),
+        "denied ping must never reach server feed"
+    );
+
+    // Verify encrypted audit log recorded both Approved and DeniedByHuman decisions.
+    let audit_entries = alice.read_mcp_audit().unwrap();
+    assert_eq!(audit_entries.len(), 2);
+    assert_eq!(audit_entries[0].agent_id, "claude");
+    assert_eq!(audit_entries[0].action, "netground_send_ping");
+    assert_eq!(audit_entries[0].decision, AuditDecision::Approved);
+    assert_eq!(audit_entries[1].agent_id, "claude");
+    assert_eq!(audit_entries[1].action, "netground_send_ping");
+    assert_eq!(audit_entries[1].decision, AuditDecision::DeniedByHuman);
+
+    // Shutdown cleanly removes desktop_approval.json.
+    drop(rx);
+    drop(alice);
+    Arc::try_unwrap(bridge)
+        .expect("all bridge clones dropped")
+        .shutdown();
+    assert!(!discovery_path.exists());
 }
