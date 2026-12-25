@@ -340,3 +340,106 @@ fn init_identity_local_and_p2p_node_seed_work_offline() {
         Err(CoreError::Store(_))
     ));
 }
+
+#[test]
+fn load_or_create_p2p_node_seed_is_race_free_across_threads() {
+    let state_dir = TempDir::new().unwrap();
+    let thread_count = 8usize;
+    let barrier = Arc::new(std::sync::Barrier::new(thread_count));
+    let mut handles = Vec::with_capacity(thread_count);
+
+    for _ in 0..thread_count {
+        let dir = state_dir.path().to_path_buf();
+        let gate = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            gate.wait();
+            load_or_create_p2p_node_seed(&dir)
+        }));
+    }
+
+    let seeds: Vec<[u8; 32]> = handles
+        .into_iter()
+        .map(|h| *h.join().unwrap().unwrap())
+        .collect();
+    let winning = seeds[0];
+    assert!(winning.iter().any(|&b| b != 0));
+    for (idx, seed) in seeds.iter().enumerate() {
+        assert_eq!(*seed, winning, "thread {idx} observed a divergent seed");
+    }
+
+    let on_disk = std::fs::read(state_dir.path().join("p2p_node.seed")).unwrap();
+    assert_eq!(on_disk.as_slice(), &winning);
+
+    let leftovers: Vec<_> = std::fs::read_dir(state_dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "unexpected temp files left behind: {leftovers:?}"
+    );
+}
+
+#[test]
+fn load_or_create_p2p_node_seed_rejects_oversized_non_regular_and_symlink() {
+    let state_dir = TempDir::new().unwrap();
+    let seed_path = state_dir.path().join("p2p_node.seed");
+
+    // Oversized file (64 KiB) must be rejected cleanly with bounded 33-byte read.
+    std::fs::write(&seed_path, vec![0xABu8; 64 * 1024]).unwrap();
+    let err = load_or_create_p2p_node_seed(state_dir.path()).unwrap_err();
+    match err {
+        CoreError::Store(msg) => {
+            assert!(msg.contains("expected 32 bytes"), "unexpected error: {msg}");
+            assert!(msg.contains("33+"), "expected bounded read marker: {msg}");
+        }
+        other => panic!("expected CoreError::Store, got {other:?}"),
+    }
+    std::fs::remove_file(&seed_path).unwrap();
+
+    // Directory (non-regular file) must be rejected cleanly.
+    std::fs::create_dir(&seed_path).unwrap();
+    let err = load_or_create_p2p_node_seed(state_dir.path()).unwrap_err();
+    assert!(matches!(
+        err,
+        CoreError::Store(ref msg) if msg.contains("non-regular")
+    ));
+    std::fs::remove_dir(&seed_path).unwrap();
+
+    // Valid target referenced via symlink must be rejected.
+    let target_path = state_dir.path().join("real.seed");
+    std::fs::write(&target_path, [0x42u8; 32]).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target_path, &seed_path).unwrap();
+        let err = load_or_create_p2p_node_seed(state_dir.path()).unwrap_err();
+        assert!(matches!(
+            err,
+            CoreError::Store(ref msg) if msg.contains("symlink")
+        ));
+        std::fs::remove_file(&seed_path).unwrap();
+
+        // Group/other readable mode must be rejected on Unix.
+        std::fs::copy(&target_path, &seed_path).unwrap();
+        std::fs::set_permissions(&seed_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = load_or_create_p2p_node_seed(state_dir.path()).unwrap_err();
+        assert!(matches!(
+            err,
+            CoreError::Store(ref msg) if msg.contains("insecure permissions")
+        ));
+    }
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_file(&target_path, &seed_path).is_ok() {
+            let err = load_or_create_p2p_node_seed(state_dir.path()).unwrap_err();
+            assert!(matches!(
+                err,
+                CoreError::Store(ref msg)
+                    if msg.contains("symlink") || msg.contains("reparse point")
+            ));
+        }
+    }
+}

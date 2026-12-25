@@ -1,7 +1,7 @@
 //! Local public identity metadata, repository registry, pins, and cached encrypted epoch bundles.
 
 use std::collections::HashSet;
-use std::io::{ErrorKind, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use ng_crypto::{verify_epoch_bundle, CryptoError, EpochBundle, RepoPolicy};
@@ -307,42 +307,194 @@ fn decode_repo_state(bytes: &[u8]) -> Result<LocalRepoState, CoreError> {
 
 /// Load or generate the 32-byte persistent P2P node secret seed at `<state_dir>/p2p_node.seed`.
 ///
-/// Newly created seeds are generated from the OS CSPRNG, checked to be non-zero, and written
-/// atomically with `0o600` permissions on Unix. Existing files with length != 32 or all-zero
-/// bytes are rejected.
+/// Newly created seeds are generated from the OS CSPRNG, checked to be non-zero, written to a
+/// unique `0o600` temp file (on Unix), and published atomically without overwrite via `hard_link`
+/// (falling back to `create_new` on filesystems returning `ErrorKind::Unsupported`). Existing
+/// entries are checked against symlinks/reparse points, non-regular files, and insecure Unix
+/// permissions (`mode & 0o077 != 0`), then read with a bounded 33-byte limit directly into a
+/// `Zeroizing` buffer.
 pub fn load_or_create_p2p_node_seed(state_dir: &Path) -> Result<Zeroizing<[u8; 32]>, CoreError> {
     let path = state_dir.join(P2P_NODE_SEED_FILE);
-    match std::fs::read(&path) {
-        Ok(raw) => {
-            let raw = Zeroizing::new(raw);
-            if raw.len() != P2P_NODE_SEED_LEN {
-                return Err(CoreError::Store(format!(
-                    "corrupt {P2P_NODE_SEED_FILE}: expected {P2P_NODE_SEED_LEN} bytes, got {}",
-                    raw.len()
-                )));
+    if let Some(seed) = read_existing_p2p_node_seed(&path)? {
+        return Ok(seed);
+    }
+    create_new_p2p_node_seed(state_dir, &path)
+}
+
+fn read_existing_p2p_node_seed(path: &Path) -> Result<Option<Zeroizing<[u8; 32]>>, CoreError> {
+    let pre_meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CoreError::Io(err)),
+    };
+    validate_p2p_seed_metadata(&pre_meta)?;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CoreError::Io(err)),
+    };
+    validate_p2p_seed_metadata(&file.metadata()?)?;
+
+    let mut buf = Zeroizing::new([0u8; P2P_NODE_SEED_LEN + 1]);
+    let mut limited = file.take(buf.len() as u64);
+    let mut filled = 0usize;
+    loop {
+        match limited.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                filled += n;
+                if filled == buf.len() {
+                    break;
+                }
             }
-            let mut seed = Zeroizing::new([0u8; P2P_NODE_SEED_LEN]);
-            seed.copy_from_slice(&raw);
-            if seed.iter().all(|&b| b == 0) {
-                return Err(CoreError::Store(format!(
-                    "corrupt {P2P_NODE_SEED_FILE}: seed must not be all zeros"
-                )));
-            }
-            Ok(seed)
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(CoreError::Io(err)),
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let mut seed = Zeroizing::new([0u8; P2P_NODE_SEED_LEN]);
-            rand::rng().fill(&mut *seed);
-            if seed.iter().all(|&b| b == 0) {
-                return Err(CoreError::Store(
-                    "CSPRNG produced an all-zero P2P node seed".into(),
-                ));
-            }
-            write_file_atomic_with_mode(&path, seed.as_slice(), Some(0o600))?;
-            Ok(seed)
+    }
+    if filled != P2P_NODE_SEED_LEN {
+        return Err(CoreError::Store(format!(
+            "corrupt {P2P_NODE_SEED_FILE}: expected {P2P_NODE_SEED_LEN} bytes, got {filled}{}",
+            if filled > P2P_NODE_SEED_LEN { "+" } else { "" }
+        )));
+    }
+    let mut seed = Zeroizing::new([0u8; P2P_NODE_SEED_LEN]);
+    seed.copy_from_slice(&buf[..P2P_NODE_SEED_LEN]);
+    if seed.iter().all(|&b| b == 0) {
+        return Err(CoreError::Store(format!(
+            "corrupt {P2P_NODE_SEED_FILE}: seed must not be all zeros"
+        )));
+    }
+    Ok(Some(seed))
+}
+
+fn validate_p2p_seed_metadata(meta: &std::fs::Metadata) -> Result<(), CoreError> {
+    if meta.file_type().is_symlink() {
+        return Err(CoreError::Store(format!(
+            "refusing symlink for {P2P_NODE_SEED_FILE}"
+        )));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(CoreError::Store(format!(
+                "refusing reparse point for {P2P_NODE_SEED_FILE}"
+            )));
+        }
+    }
+    if !meta.file_type().is_file() {
+        return Err(CoreError::Store(format!(
+            "refusing non-regular file for {P2P_NODE_SEED_FILE}"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(CoreError::Store(format!(
+                "insecure permissions on {P2P_NODE_SEED_FILE}: mode {mode:04o} allows group/other access"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn create_new_p2p_node_seed(
+    state_dir: &Path,
+    path: &Path,
+) -> Result<Zeroizing<[u8; 32]>, CoreError> {
+    std::fs::create_dir_all(state_dir)?;
+    let mut seed = Zeroizing::new([0u8; P2P_NODE_SEED_LEN]);
+    rand::rng().fill(&mut *seed);
+    if seed.iter().all(|&b| b == 0) {
+        return Err(CoreError::Store(
+            "CSPRNG produced an all-zero P2P node seed".into(),
+        ));
+    }
+
+    let tmp_path = state_dir.join(format!(".{P2P_NODE_SEED_FILE}.{}.tmp", Uuid::new_v4()));
+    let write_res = (|| -> Result<(), CoreError> {
+        let mut file = open_create_new_secret_file(&tmp_path)?;
+        file.write_all(seed.as_slice())?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    let link_res = std::fs::hard_link(&tmp_path, path);
+    let _ = std::fs::remove_file(&tmp_path);
+    match link_res {
+        Ok(()) => Ok(seed),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => read_winning_p2p_node_seed(path),
+        Err(err) if err.kind() == ErrorKind::Unsupported => {
+            create_seed_without_hard_link(path, seed)
         }
         Err(err) => Err(CoreError::Io(err)),
     }
+}
+
+fn create_seed_without_hard_link(
+    path: &Path,
+    seed: Zeroizing<[u8; 32]>,
+) -> Result<Zeroizing<[u8; 32]>, CoreError> {
+    let mut file = match open_create_new_secret_file(path) {
+        Ok(file) => file,
+        Err(CoreError::Io(err)) if err.kind() == ErrorKind::AlreadyExists => {
+            return read_winning_p2p_node_seed(path);
+        }
+        Err(err) => return Err(err),
+    };
+    let write_res = (|| -> Result<(), CoreError> {
+        file.write_all(seed.as_slice())?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(seed)
+}
+
+fn read_winning_p2p_node_seed(path: &Path) -> Result<Zeroizing<[u8; 32]>, CoreError> {
+    read_existing_p2p_node_seed(path)?.ok_or_else(|| {
+        CoreError::Store(format!(
+            "{P2P_NODE_SEED_FILE} disappeared while resolving concurrent creation"
+        ))
+    })
+}
+
+fn open_create_new_secret_file(path: &Path) -> Result<std::fs::File, CoreError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 pub(crate) fn verify_epoch_chain(

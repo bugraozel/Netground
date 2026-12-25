@@ -3877,6 +3877,7 @@ dependencies = [
  "chrono",
  "gix",
  "keyring",
+ "libc",
  "ng-crypto",
  "ng-social",
  "ng-sync",
