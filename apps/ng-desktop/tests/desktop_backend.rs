@@ -1029,3 +1029,260 @@ async fn app_state_shutdown_tears_down_bridge_and_denies_inflight_request_while_
     drop(bridge);
     drop(rx);
 }
+
+#[tokio::test]
+async fn commit_and_push_preflights_auth_role_and_strict_gate_before_creating_local_commit() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use ng_core::{ApprovalAction, HumanApprovalGate};
+
+    struct CountingGate {
+        allow: AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    impl HumanApprovalGate for CountingGate {
+        fn request_approval<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _action: &'life1 ApprovalAction,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, CoreError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let allowed = self.allow.load(Ordering::SeqCst);
+            Box::pin(async move { Ok(allowed) })
+        }
+    }
+
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let alice_data = tmp.path().join("alice-data");
+    let alice_repo = tmp.path().join("alice-repo");
+    let reader_data = tmp.path().join("reader-data");
+    let reader_repo = tmp.path().join("reader-repo");
+    std::fs::create_dir_all(&alice_repo).unwrap();
+
+    let gate = Arc::new(CountingGate {
+        allow: AtomicBool::new(true),
+        calls: AtomicUsize::new(0),
+    });
+    let alice_vault = Arc::new(MemoryVault::new());
+    let alice = DesktopBackend::new(
+        &alice_data,
+        Arc::clone(&alice_vault) as Arc<dyn SecretVault>,
+        Arc::clone(&gate) as Arc<dyn HumanApprovalGate>,
+    );
+
+    alice.init_identity(&server.url, None).await.unwrap();
+    let ws = alice
+        .init_repo(
+            &alice_repo,
+            "StrictRepo",
+            RepoPolicy {
+                social_history: SocialHistoryPolicy::Full,
+                code_history: CodeHistoryPolicy::Full,
+                strict_human_presence: true,
+            },
+        )
+        .await
+        .unwrap();
+    let repo_id = ws.repo_id;
+
+    // Seed initial commit (approved once).
+    std::fs::write(alice_repo.join("app.txt"), "v1\n").unwrap();
+    let first = alice
+        .commit_and_push(
+            repo_id,
+            "initial",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+
+    // Deny approval with dirty worktree -> error AND HEAD untouched (no orphan local commit).
+    std::fs::write(alice_repo.join("app.txt"), "v2-denied\n").unwrap();
+    gate.allow.store(false, Ordering::SeqCst);
+    let denied_err = alice
+        .commit_and_push(
+            repo_id,
+            "should not commit",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        denied_err,
+        DesktopBackendError::Core(CoreError::ApprovalDenied)
+    ));
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
+    let status_after_deny = alice.get_repo_status(repo_id).unwrap();
+    assert_eq!(
+        status_after_deny.head_oid.as_deref(),
+        Some(first.commit_oid.as_str())
+    );
+    assert_eq!(status_after_deny.modified, vec!["app.txt"]);
+
+    // Re-allow approval -> commits and pushes cleanly with exactly one additional prompt.
+    gate.allow.store(true, Ordering::SeqCst);
+    let second = alice
+        .commit_and_push(
+            repo_id,
+            "second",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_ne!(second.commit_oid, first.commit_oid);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 3);
+
+    // ReadOnly member attempting commit_and_push with dirty worktree -> Forbidden AND HEAD unchanged.
+    let (reader, _rv) = make_backend(reader_data);
+    reader.init_identity(&server.url, None).await.unwrap();
+    let reader_invite = reader.export_invite_bundle(None).unwrap();
+    alice
+        .invite_member(repo_id, &reader_invite, Role::ReadOnly)
+        .await
+        .unwrap();
+    reader.clone_repo(repo_id, &reader_repo).await.unwrap();
+    std::fs::write(reader_repo.join("app.txt"), "v3-readonly\n").unwrap();
+    let ro_err = reader
+        .commit_and_push(
+            repo_id,
+            "readonly edit",
+            "Reader",
+            "reader@example.invalid",
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        ro_err,
+        DesktopBackendError::Core(CoreError::Sync(SyncError::Forbidden))
+    ));
+    let ro_status = reader.get_repo_status(repo_id).unwrap();
+    assert_eq!(
+        ro_status.head_oid.as_deref(),
+        Some(second.commit_oid.as_str())
+    );
+    assert_eq!(ro_status.modified, vec!["app.txt"]);
+}
+
+#[tokio::test]
+async fn get_overview_and_search_palette_skip_corrupt_repos() {
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (alice, _av) = make_backend(tmp.path().join("alice-data"));
+    let healthy_repo = tmp.path().join("healthy-repo");
+    let corrupt_repo = tmp.path().join("corrupt-repo");
+    let empty_epoch_repo = tmp.path().join("empty-epoch-repo");
+    std::fs::create_dir_all(&healthy_repo).unwrap();
+    std::fs::create_dir_all(&corrupt_repo).unwrap();
+    std::fs::create_dir_all(&empty_epoch_repo).unwrap();
+
+    alice.init_identity(&server.url, None).await.unwrap();
+    let healthy = alice
+        .init_repo(&healthy_repo, "HealthyRepo", default_full_policy())
+        .await
+        .unwrap();
+    let corrupt = alice
+        .init_repo(&corrupt_repo, "CorruptRepo", default_full_policy())
+        .await
+        .unwrap();
+    let empty_ep = alice
+        .init_repo(&empty_epoch_repo, "EmptyEpochRepo", default_full_policy())
+        .await
+        .unwrap();
+
+    // Corrupt Repo B's repo.bin with invalid bytes and clear Repo C's epochs.
+    std::fs::write(
+        corrupt_repo.join(".netground").join("repo.bin"),
+        b"not-a-valid-repo-bin",
+    )
+    .unwrap();
+    let mut empty_state = load_repo_state(&empty_epoch_repo).unwrap();
+    empty_state.epochs.clear();
+    save_repo_state(&empty_epoch_repo, &empty_state).unwrap();
+
+    let overview = alice.get_overview().await.unwrap();
+    assert_eq!(overview.workspaces.len(), 1);
+    assert_eq!(overview.workspaces[0].repo_id, healthy.repo_id);
+
+    let all_items = alice.search_palette("").await.unwrap();
+    assert!(all_items
+        .iter()
+        .any(|i| i.kind == "repo" && i.repo_id == healthy.repo_id));
+    assert!(!all_items
+        .iter()
+        .any(|i| i.repo_id == corrupt.repo_id || i.repo_id == empty_ep.repo_id));
+
+    let healthy_hits = alice.search_palette("healthy").await.unwrap();
+    assert!(healthy_hits
+        .iter()
+        .any(|i| i.kind == "repo" && i.repo_id == healthy.repo_id));
+}
+
+#[tokio::test]
+async fn get_commit_diff_handles_root_and_non_root_commits() {
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (alice, _av) = make_backend(tmp.path().join("alice-data"));
+    let repo_dir = tmp.path().join("diff-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    alice.init_identity(&server.url, None).await.unwrap();
+    let ws = alice
+        .init_repo(&repo_dir, "DiffRepo", default_full_policy())
+        .await
+        .unwrap();
+    let repo_id = ws.repo_id;
+
+    std::fs::write(repo_dir.join("hello.txt"), "first line\n").unwrap();
+    let root = alice
+        .commit_and_push(
+            repo_id,
+            "root commit",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    std::fs::write(repo_dir.join("hello.txt"), "second line\n").unwrap();
+    let second = alice
+        .commit_and_push(
+            repo_id,
+            "second commit",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let root_diff = alice.get_commit_diff(repo_id, &root.commit_oid).unwrap();
+    assert!(root_diff.contains("--- /dev/null\n+++ b/hello.txt\n"));
+    assert!(root_diff.contains("+first line\n"));
+    assert!(!root_diff.contains("-second line"));
+
+    let second_diff = alice.get_commit_diff(repo_id, &second.commit_oid).unwrap();
+    assert!(second_diff.contains("-first line\n+second line\n"));
+}

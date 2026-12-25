@@ -24,6 +24,7 @@ export const COMMANDS = Object.freeze({
   READ_REPO_FILE: "read_repo_file",
   GET_REPO_STATUS: "get_repo_status",
   GET_REPO_DIFF: "get_repo_diff",
+  GET_COMMIT_DIFF: "get_commit_diff",
   GET_COMMIT_HISTORY: "get_commit_history",
   GET_CRYPTO_PROOF: "get_crypto_proof",
   COMMIT_AND_PUSH: "commit_and_push",
@@ -165,6 +166,10 @@ export function getRepoStatus(repoId) {
 
 export function getRepoDiff(repoId, baseRev = null, targetRev = null) {
   return invokeCommand(COMMANDS.GET_REPO_DIFF, { repoId, baseRev, targetRev });
+}
+
+export function getCommitDiff(repoId, commitOid) {
+  return invokeCommand(COMMANDS.GET_COMMIT_DIFF, { repoId, commitOid });
 }
 
 export function getCommitHistory(repoId, rev = null, limit = 50) {

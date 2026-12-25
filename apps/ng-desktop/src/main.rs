@@ -354,6 +354,7 @@ fn main() {
             tauri_commands::read_repo_file,
             tauri_commands::get_repo_status,
             tauri_commands::get_repo_diff,
+            tauri_commands::get_commit_diff,
             tauri_commands::get_commit_history,
             tauri_commands::get_crypto_proof,
             tauri_commands::commit_and_push,

@@ -92,7 +92,6 @@ pub fn compute_repo_diff(
     target_rev: Option<&str>,
 ) -> Result<String, VcsError> {
     let repo = gix::open(repo_path).map_err(|e| VcsError::Git(e.to_string()))?;
-    let object_hash = repo.object_hash();
 
     let base_snapshot = match base_rev {
         Some(rev) => resolve_rev_to_tree_snapshot(&repo, rev)?,
@@ -120,15 +119,65 @@ pub fn compute_repo_diff(
         }
     };
 
+    diff_snapshots(
+        &repo,
+        &base_snapshot,
+        target_snapshot.as_ref(),
+        target_wt.as_ref(),
+    )
+}
+
+/// Compute a bounded unified diff for a single commit relative to its first parent,
+/// or relative to the empty tree when `commit_oid` is a root commit (0 parents).
+///
+/// Uses the same binary detection, oversized-file notice, and [`MAX_DIFF_OUTPUT_BYTES`] truncation
+/// rules as [`compute_repo_diff`].
+pub fn compute_commit_diff(repo_path: &Path, commit_oid: &str) -> Result<String, VcsError> {
+    if commit_oid.is_empty() || commit_oid.contains('\0') {
+        return Err(VcsError::Git(format!(
+            "invalid commit revision: {commit_oid:?}"
+        )));
+    }
+    let repo = gix::open(repo_path).map_err(|e| VcsError::Git(e.to_string()))?;
+    let id = repo
+        .rev_parse_single(commit_oid)
+        .map_err(|e| VcsError::Git(format!("cannot resolve commit {commit_oid:?}: {e}")))?;
+    let commit = id
+        .object()
+        .map_err(|e| VcsError::Git(e.to_string()))?
+        .peel_to_commit()
+        .map_err(|e| VcsError::Git(format!("revision {commit_oid:?} is not a commit: {e}")))?;
+    let target_tree = commit.tree().map_err(|e| VcsError::Git(e.to_string()))?;
+    let target_snapshot = tree_to_snapshot(&repo, target_tree)?;
+    let first_parent_oid = commit
+        .decode()
+        .map_err(|e| VcsError::Git(e.to_string()))?
+        .parents()
+        .next();
+    let base_snapshot = match first_parent_oid {
+        Some(parent_oid) => load_commit_tree_snapshot(&repo, parent_oid)?,
+        None => TreeSnapshot::default(),
+    };
+
+    diff_snapshots(&repo, &base_snapshot, Some(&target_snapshot), None)
+}
+
+fn diff_snapshots(
+    repo: &gix::Repository,
+    base_snapshot: &TreeSnapshot,
+    target_snapshot: Option<&TreeSnapshot>,
+    target_wt: Option<&BTreeMap<String, PathBuf>>,
+) -> Result<String, VcsError> {
+    let object_hash = repo.object_hash();
     let mut all_paths = BTreeSet::new();
     for key in base_snapshot.files.keys() {
         all_paths.insert(key.as_str());
     }
-    if let Some(ref snapshot) = target_snapshot {
+    if let Some(snapshot) = target_snapshot {
         for key in snapshot.files.keys() {
             all_paths.insert(key.as_str());
         }
-    } else if let Some(ref wt) = target_wt {
+    } else if let Some(wt) = target_wt {
         for key in wt.keys() {
             all_paths.insert(key.as_str());
         }
@@ -138,27 +187,27 @@ pub fn compute_repo_diff(
     for rel in all_paths {
         let base_entry = base_snapshot.files.get(rel).copied();
 
-        if let Some(ref snapshot) = target_snapshot {
+        if let Some(snapshot) = target_snapshot {
             let tgt_entry = snapshot.files.get(rel).copied();
             if base_entry.map(|(_, oid)| oid) == tgt_entry.map(|(_, oid)| oid) {
                 continue;
             }
-            let old_side = load_tree_blob_bounded(&repo, base_entry.map(|(_, oid)| oid))?;
-            let new_side = load_tree_blob_bounded(&repo, tgt_entry.map(|(_, oid)| oid))?;
+            let old_side = load_tree_blob_bounded(repo, base_entry.map(|(_, oid)| oid))?;
+            let new_side = load_tree_blob_bounded(repo, tgt_entry.map(|(_, oid)| oid))?;
             if !emit_file_diff(&mut writer, rel, old_side, new_side) {
                 break;
             }
-        } else if let Some(ref wt) = target_wt {
+        } else if let Some(wt) = target_wt {
             let wt_path = wt.get(rel);
             if base_entry.is_none() && wt_path.is_none() {
                 continue;
             }
             if let (Some((base_kind, base_oid)), Some(path)) = (base_entry, wt_path) {
-                if !is_worktree_file_modified(&repo, object_hash, path, base_kind, base_oid)? {
+                if !is_worktree_file_modified(repo, object_hash, path, base_kind, base_oid)? {
                     continue;
                 }
             }
-            let old_side = load_tree_blob_bounded(&repo, base_entry.map(|(_, oid)| oid))?;
+            let old_side = load_tree_blob_bounded(repo, base_entry.map(|(_, oid)| oid))?;
             let new_side = match wt_path {
                 Some(path) => load_worktree_file_bounded(path, MAX_WORKTREE_FILE_BYTES)?,
                 None => FileData::Missing,

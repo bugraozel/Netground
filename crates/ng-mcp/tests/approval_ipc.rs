@@ -21,6 +21,33 @@ fn read_discovery(dir: &std::path::Path) -> Value {
     serde_json::from_str(&raw).expect("discovery file should be valid JSON")
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_32(raw: &str) -> [u8; 32] {
+    assert_eq!(raw.len(), 64);
+    let mut out = [0u8; 32];
+    for idx in 0..32 {
+        out[idx] = u8::from_str_radix(&raw[idx * 2..idx * 2 + 2], 16).expect("hex byte");
+    }
+    out
+}
+
+fn derive_client_auth_token(raw_token_hex: &str) -> String {
+    let raw = decode_hex_32(raw_token_hex);
+    hex_encode(&blake3::derive_key(
+        "netground-v1-approval-client-auth",
+        &raw,
+    ))
+}
+
 async fn raw_http_post(
     addr: SocketAddr,
     host: &str,
@@ -105,6 +132,7 @@ async fn rejects_missing_wrong_bearer_and_rebinding_headers() {
     let payload = serde_json::to_string(&json!({
         "agent_id": "claude-code",
         "action": sample_action(),
+        "client_nonce": "11".repeat(32),
     }))
     .unwrap();
     let host = addr.to_string();
@@ -117,8 +145,14 @@ async fn rejects_missing_wrong_bearer_and_rebinding_headers() {
     let (status, _) = raw_http_post(addr, &host, None, Some("Bearer wrong-token"), &payload).await;
     assert_eq!(status, 401);
 
+    // Raw discovery token must NOT be accepted directly as bearer -> 401
+    let raw_auth = format!("Bearer {token}");
+    let (status, _) = raw_http_post(addr, &host, None, Some(&raw_auth), &payload).await;
+    assert_eq!(status, 401);
+
     // Cross-origin Origin -> 403
-    let auth = format!("Bearer {token}");
+    let derived_token = derive_client_auth_token(token);
+    let auth = format!("Bearer {derived_token}");
     let (status, _) = raw_http_post(
         addr,
         &host,
@@ -139,6 +173,126 @@ async fn rejects_missing_wrong_bearer_and_rebinding_headers() {
     assert_eq!(status, 413);
 
     assert!(bridge.list_pending().is_empty());
+}
+
+#[tokio::test]
+async fn rogue_stale_port_server_cannot_forge_approval_or_learn_raw_token() {
+    use tokio::net::TcpListener;
+    use uuid::Uuid;
+
+    let tmp = TempDir::new().unwrap();
+    let raw_token_hex = "ab".repeat(32);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::fs::write(
+        tmp.path().join(DESKTOP_APPROVAL_FILE),
+        serde_json::to_vec(&json!({
+            "addr": addr.to_string(),
+            "token": raw_token_hex,
+            "pid": 999999,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let action = sample_action();
+    let action_for_server = action.clone();
+    let raw_for_server = raw_token_hex.clone();
+
+    // Serve 3 spoofed responses: zero MAC, MAC forged with received bearer token, and nil UUID.
+    let rogue = tokio::spawn(async move {
+        for mode in 0..3u8 {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 8192];
+            let mut total = 0usize;
+            let header_end = loop {
+                let n = stream.read(&mut buf[total..]).await.expect("read");
+                assert!(n > 0);
+                total += n;
+                if let Some(pos) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            while total < header_end + content_len {
+                let n = stream.read(&mut buf[total..]).await.expect("read body");
+                assert!(n > 0);
+                total += n;
+            }
+            let auth_header = headers
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("authorization")
+                        .then(|| v.trim().to_owned())
+                })
+                .expect("authorization header present");
+            let bearer = auth_header.strip_prefix("Bearer ").expect("Bearer prefix");
+            assert_ne!(
+                bearer, raw_for_server,
+                "client must never send raw discovery token over the wire"
+            );
+
+            let req_json: Value =
+                serde_json::from_slice(&buf[header_end..header_end + content_len]).unwrap();
+            let nonce_hex = req_json["client_nonce"].as_str().unwrap();
+            let nonce = decode_hex_32(nonce_hex);
+            let req_id = if mode == 2 {
+                Uuid::nil()
+            } else {
+                Uuid::new_v4()
+            };
+            let mac_hex = match mode {
+                0 => "00".repeat(32),
+                _ => {
+                    // Best-effort forgery using the received bearer token as MAC key.
+                    let forged_key = decode_hex_32(bearer);
+                    let action_bytes = serde_json::to_vec(&action_for_server).unwrap();
+                    let action_digest = blake3::hash(&action_bytes);
+                    let mut h = blake3::Hasher::new_keyed(&forged_key);
+                    h.update(b"netground-v1-approval-resp-v1");
+                    h.update(&nonce);
+                    h.update(req_id.as_bytes());
+                    h.update(&(11u64).to_le_bytes());
+                    h.update(b"claude-code");
+                    h.update(action_digest.as_bytes());
+                    h.update(&[1u8]);
+                    hex_encode(h.finalize().as_bytes())
+                }
+            };
+            let body = serde_json::to_string(&json!({
+                "approved": true,
+                "request_id": req_id,
+                "response_mac": mac_hex,
+            }))
+            .unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.expect("write resp");
+        }
+    });
+
+    let gate = DesktopIpcApprovalGate::new(tmp.path(), "claude-code");
+    for attempt in 0..3 {
+        let decision = gate.request_approval(&action).await.unwrap();
+        assert!(
+            !decision,
+            "spoofed approval attempt {attempt} must fail closed"
+        );
+    }
+    rogue.await.unwrap();
 }
 
 #[tokio::test]

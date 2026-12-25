@@ -467,6 +467,7 @@ fn ui_shell_has_required_landmarks_tokens_and_core_modules() {
         "read_repo_file",
         "get_repo_status",
         "get_repo_diff",
+        "get_commit_diff",
         "get_commit_history",
         "get_crypto_proof",
         "commit_and_push",
@@ -1114,8 +1115,8 @@ fn bridge_commands_match_tauri_commands_and_handler_registration() {
     let bridge_cmds: BTreeSet<String> = key_to_cmd.values().cloned().collect();
     assert_eq!(
         bridge_cmds.len(),
-        39,
-        "expected 39 canonical bridge commands"
+        40,
+        "expected 40 canonical bridge commands"
     );
 
     let invoked_cmds: BTreeSet<String> = bridge_args.keys().cloned().collect();

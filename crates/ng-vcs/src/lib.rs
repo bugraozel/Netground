@@ -26,8 +26,8 @@ pub use manifest::{
     ManifestPayload, PackRecord, SignedManifest, MANIFEST_SIG_DOMAIN,
 };
 pub use worktree::{
-    compute_repo_diff, create_worktree_commit, inspect_repo_status, RepoWorktreeStatus,
-    DIFF_TRUNCATION_MARKER, MAX_DIFF_OUTPUT_BYTES,
+    compute_commit_diff, compute_repo_diff, create_worktree_commit, inspect_repo_status,
+    RepoWorktreeStatus, DIFF_TRUNCATION_MARKER, MAX_DIFF_OUTPUT_BYTES,
 };
 
 /// Errors returned by Netground VCS chunking, manifest, and Git bridge operations.

@@ -15,6 +15,7 @@ import {
   exportInviteBundle,
   exportRecoveryKit,
   fetchRepo,
+  getCommitDiff,
   getCommitHistory,
   getCryptoProof,
   getMcpConfig,
@@ -79,8 +80,100 @@ let splitDiffSeq = 0;
 let commitProofSeq = 0;
 let commitDiffSeq = 0;
 let lineAnchor = null;
+const SIGNAL_TOAST_THROTTLE_MS = 2500;
+const SIGNAL_ERROR_TOAST_THROTTLE_MS = 10000;
+const SIGNAL_TOAST_CACHE_MAX = 128;
+
 let signalRefreshTimer = null;
+let signalFetchInFlight = false;
+let signalPendingRepoId = null;
+let lastSignalErrorToastAt = 0;
+const signalToastState = new Map();
 let activeActionModalClose = null;
+
+function formatRepoSignalToast(repoName, kind) {
+  if (kind === "ManifestUpdated") {
+    return `${repoName}: yeni şifreli commit / güncelleme (Fetchle & İncele)`;
+  }
+  if (kind === "SocialEventAppended") {
+    return `${repoName}: yeni şifreli ekip mesajı`;
+  }
+  if (kind === "EpochUpdated") {
+    return `${repoName}: ekip üyeliği veya politika güncellendi`;
+  }
+  if (kind === "SnapshotCreated") {
+    return `${repoName}: yeni sunucu snapshot oluşturuldu`;
+  }
+  return `${repoName}: yeni şifreli güncelleme alındı`;
+}
+
+function shouldEmitSignalToast(key, seq) {
+  const now = Date.now();
+  const prev = signalToastState.get(key);
+  if (prev) {
+    const duplicateSeq = seq !== null && prev.seq !== null && seq <= prev.seq;
+    const withinThrottle = now - prev.atMs < SIGNAL_TOAST_THROTTLE_MS;
+    if (duplicateSeq || withinThrottle) {
+      return false;
+    }
+  }
+  if (signalToastState.size >= SIGNAL_TOAST_CACHE_MAX && !signalToastState.has(key)) {
+    const oldestKey = signalToastState.keys().next().value;
+    if (oldestKey !== undefined) {
+      signalToastState.delete(oldestKey);
+    }
+  }
+  signalToastState.set(key, { seq, atMs: now });
+  return true;
+}
+
+function scheduleActiveRepoSignalSync(repoId) {
+  if (!repoId) {
+    return;
+  }
+  signalPendingRepoId = repoId;
+  if (signalRefreshTimer !== null) {
+    globalThis.clearTimeout(signalRefreshTimer);
+  }
+  signalRefreshTimer = globalThis.setTimeout(() => {
+    signalRefreshTimer = null;
+    drainSignalSync();
+  }, 250);
+}
+
+async function drainSignalSync() {
+  if (signalFetchInFlight) {
+    return;
+  }
+  signalFetchInFlight = true;
+  try {
+    while (signalPendingRepoId) {
+      const targetRepoId = signalPendingRepoId;
+      signalPendingRepoId = null;
+      if (store.getState().activeRepoId !== targetRepoId) {
+        continue;
+      }
+      try {
+        await fetchRepo(targetRepoId);
+      } catch (err) {
+        const now = Date.now();
+        if (now - lastSignalErrorToastAt >= SIGNAL_ERROR_TOAST_THROTTLE_MS) {
+          lastSignalErrorToastAt = now;
+          store.pushToast({
+            kind: "warning",
+            message: `Otomatik fetch başarısız: ${errMessage(err)}`,
+          });
+        }
+        continue;
+      }
+      if (store.getState().activeRepoId === targetRepoId) {
+        await loadRepoData(targetRepoId);
+      }
+    }
+  } finally {
+    signalFetchInFlight = false;
+  }
+}
 
 function isApprovalBlocking() {
   return (
@@ -1098,11 +1191,10 @@ async function openSplitDiffForCommit(oid) {
   const repoId = activeRepo.repo_id;
   const summary =
     store.getState().commitHistory.find((c) => c.oid === oid || c.short_oid === oid) ?? null;
-  const baseRev = summary?.parents?.[0] ?? null;
 
   try {
     const [diffText, proof] = await Promise.all([
-      getRepoDiff(repoId, baseRev, oid),
+      getCommitDiff(repoId, oid),
       getCryptoProof(repoId, oid),
     ]);
     if (seq !== splitDiffSeq || store.getState().activeRepoId !== repoId) {
@@ -1370,12 +1462,9 @@ const actions = {
     const seq = ++commitDiffSeq;
     const pSeq = ++commitProofSeq;
     const repoId = activeRepo.repo_id;
-    const summary =
-      store.getState().commitHistory.find((c) => c.oid === oid || c.short_oid === oid) ?? null;
-    const baseRev = summary?.parents?.[0] ?? null;
     try {
       const [diff, proof] = await Promise.all([
-        getRepoDiff(repoId, baseRev, oid),
+        getCommitDiff(repoId, oid),
         getCryptoProof(repoId, oid),
       ]);
       if (
@@ -2004,19 +2093,34 @@ async function bootstrap() {
     });
   });
 
-  await listenEvent(EVENTS.REPO_SIGNAL, () => {
-    if (signalRefreshTimer !== null) {
-      globalThis.clearTimeout(signalRefreshTimer);
+  await listenEvent(EVENTS.REPO_SIGNAL, (event) => {
+    const payload = event?.payload;
+    if (!payload || typeof payload !== "object") {
+      return;
     }
-    signalRefreshTimer = globalThis.setTimeout(() => {
-      signalRefreshTimer = null;
-      const activeId = store.getState().activeRepoId;
-      if (activeId) {
-        loadRepoData(activeId);
-      } else {
-        refreshOverview();
-      }
-    }, 250);
+    const signalRepoId = typeof payload.repo_id === "string" ? payload.repo_id : null;
+    if (!signalRepoId) {
+      return;
+    }
+    const signalKind = typeof payload.kind === "string" ? payload.kind : "";
+    const signalSeq =
+      typeof payload.seq === "number" && Number.isFinite(payload.seq) ? payload.seq : null;
+
+    const state = store.getState();
+    const matchedRepo = state.workspaces.find((ws) => ws.repo_id === signalRepoId) ?? null;
+    const repoName = matchedRepo?.repo_name || signalRepoId.slice(0, 8);
+    const toastKey = `${signalRepoId}:${signalKind}`;
+
+    if (shouldEmitSignalToast(toastKey, signalSeq)) {
+      store.pushToast({
+        kind: "info",
+        message: formatRepoSignalToast(repoName, signalKind),
+      });
+    }
+
+    if (state.activeRepoId && signalRepoId === state.activeRepoId) {
+      scheduleActiveRepoSignalSync(signalRepoId);
+    }
   });
 
   try {

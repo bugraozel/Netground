@@ -79,37 +79,80 @@ function appendInlineHashText(targetEl, text, inlineCommitRefs, onOpenSplitDiff)
   }
 }
 
+function isLangChar(code) {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 45
+  );
+}
+
 function appendRichMessageContent(targetEl, messageText, inlineCommitRefs, onOpenSplitDiff) {
   const source = String(messageText ?? "");
-  const fenceRegex = /```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```/g;
-  let lastIndex = 0;
-  let match = fenceRegex.exec(source);
+  const fence = "```";
+  let plainStart = 0;
+  let scan = 0;
 
-  while (match !== null) {
-    if (match.index > lastIndex) {
+  while (scan < source.length) {
+    const openIdx = source.indexOf(fence, scan);
+    if (openIdx === -1) {
+      break;
+    }
+
+    let headerEnd = openIdx + fence.length;
+    while (headerEnd < source.length && isLangChar(source.charCodeAt(headerEnd))) {
+      headerEnd += 1;
+    }
+
+    let contentStart = -1;
+    if (headerEnd < source.length && source.charCodeAt(headerEnd) === 10) {
+      contentStart = headerEnd + 1;
+    } else if (
+      headerEnd + 1 < source.length &&
+      source.charCodeAt(headerEnd) === 13 &&
+      source.charCodeAt(headerEnd + 1) === 10
+    ) {
+      contentStart = headerEnd + 2;
+    }
+
+    if (contentStart === -1) {
+      scan = openIdx + fence.length;
+      continue;
+    }
+
+    const closeIdx = source.indexOf(fence, contentStart);
+    if (closeIdx === -1) {
+      break;
+    }
+
+    if (openIdx > plainStart) {
       const span = document.createElement("span");
       appendInlineHashText(
         span,
-        source.slice(lastIndex, match.index),
+        source.slice(plainStart, openIdx),
         inlineCommitRefs,
         onOpenSplitDiff,
       );
       targetEl.appendChild(span);
     }
 
-    const langHint = match[1] ? `code.${match[1]}` : null;
+    const lang = source.slice(openIdx + fence.length, headerEnd);
+    const codeBody = source.slice(contentStart, closeIdx);
+    const langHint = lang ? `code.${lang}` : null;
     const pre = document.createElement("pre");
     pre.className = "chat-code-block";
-    pre.appendChild(renderCodeText(match[2], langHint));
+    pre.appendChild(renderCodeText(codeBody, langHint));
     targetEl.appendChild(pre);
 
-    lastIndex = fenceRegex.lastIndex;
-    match = fenceRegex.exec(source);
+    plainStart = closeIdx + fence.length;
+    scan = plainStart;
   }
 
-  if (lastIndex < source.length) {
+  if (plainStart < source.length) {
     const tail = document.createElement("span");
-    appendInlineHashText(tail, source.slice(lastIndex), inlineCommitRefs, onOpenSplitDiff);
+    appendInlineHashText(tail, source.slice(plainStart), inlineCommitRefs, onOpenSplitDiff);
     targetEl.appendChild(tail);
   }
 }
@@ -230,6 +273,26 @@ function buildReviewCard(msg, actions) {
   return card;
 }
 
+function buildMessageVerificationBadge(verified) {
+  const sigBadge = document.createElement("span");
+  if (verified === true) {
+    sigBadge.className = "badge badge-verified";
+    sigBadge.title = "İmza ve AEAD doğrulandı";
+    sigBadge.appendChild(createIcon("shield-check", { size: 11 }));
+    const s = document.createElement("span");
+    s.textContent = "Doğrulandı";
+    sigBadge.appendChild(s);
+  } else {
+    sigBadge.className = "badge badge-warning";
+    sigBadge.title = "Mesaj imzası doğrulanmadı";
+    sigBadge.appendChild(createIcon("shield-alert", { size: 11 }));
+    const s = document.createElement("span");
+    s.textContent = "Doğrulanmadı";
+    sigBadge.appendChild(s);
+  }
+  return sigBadge;
+}
+
 function buildMessageItem(msg, actions) {
   if (msg.channel === "sistem-olaylari") {
     const sysCard = document.createElement("div");
@@ -249,7 +312,7 @@ function buildMessageItem(msg, actions) {
     const time = document.createElement("span");
     time.className = "mono";
     time.textContent = formatUnixTime(msg.created_at_unix);
-    head.append(author, epoch, time);
+    head.append(author, epoch, time, buildMessageVerificationBadge(msg.verified));
 
     const text = document.createElement("div");
     text.className = "chat-msg-text";
@@ -284,22 +347,7 @@ function buildMessageItem(msg, actions) {
   time.className = "chat-msg-time";
   time.textContent = formatUnixTime(msg.created_at_unix);
 
-  const sigBadge = document.createElement("span");
-  if (msg.verified === true) {
-    sigBadge.className = "badge badge-verified";
-    sigBadge.title = "İmza ve AEAD doğrulandı";
-    sigBadge.appendChild(createIcon("shield-check", { size: 11 }));
-    const s = document.createElement("span");
-    s.textContent = "Doğrulandı";
-    sigBadge.appendChild(s);
-  } else {
-    sigBadge.className = "badge badge-warning";
-    sigBadge.title = "Mesaj imzası doğrulanmadı";
-    sigBadge.appendChild(createIcon("shield-alert", { size: 11 }));
-    const s = document.createElement("span");
-    s.textContent = "Doğrulanmadı";
-    sigBadge.appendChild(s);
-  }
+  const sigBadge = buildMessageVerificationBadge(msg.verified);
 
   meta.append(author, hashPill, time, sigBadge);
 

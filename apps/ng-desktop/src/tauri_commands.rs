@@ -324,6 +324,21 @@ pub async fn get_repo_diff(
 }
 
 #[tauri::command]
+pub async fn get_commit_diff(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    commit_oid: String,
+) -> Result<String, String> {
+    let backend = state.backend()?;
+    run_blocking(move || {
+        backend
+            .get_commit_diff(repo_id, &commit_oid)
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn get_commit_history(
     state: State<'_, AppState>,
     repo_id: Uuid,

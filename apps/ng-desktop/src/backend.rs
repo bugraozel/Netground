@@ -22,10 +22,10 @@ use ng_mcp::{
 use ng_social::{ReviewStatus, SocialEventKind};
 use ng_sync::{HttpWsTransport, SnapshotRecord};
 use ng_vcs::{
-    compute_repo_diff, create_worktree_commit, inspect_repo_status, list_commit_history,
-    list_tree_files, read_file_content, resolve_short_commit_hash, verify_and_decrypt_manifest,
-    CommitSummary, FileContentView, ManifestPayload, RepoWorktreeStatus, ShortHashResolution,
-    TreeFileEntry, VcsError,
+    compute_commit_diff, compute_repo_diff, create_worktree_commit, inspect_repo_status,
+    list_commit_history, list_tree_files, read_file_content, resolve_short_commit_hash,
+    verify_and_decrypt_manifest, CommitSummary, FileContentView, ManifestPayload,
+    RepoWorktreeStatus, ShortHashResolution, TreeFileEntry, VcsError,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -352,9 +352,12 @@ impl DesktopBackend {
             {
                 continue;
             }
-            let item = self
+            let Ok(item) = self
                 .build_workspace_item(&entry.local_path, identity.is_some())
-                .await?;
+                .await
+            else {
+                continue;
+            };
             workspaces.push(item);
         }
 
@@ -499,6 +502,17 @@ impl DesktopBackend {
         Ok(compute_repo_diff(&repo_path, base_rev, target_rev)?)
     }
 
+    /// Compute a bounded unified diff for `commit_oid` against its first parent,
+    /// or against the empty tree when `commit_oid` is a root commit.
+    pub fn get_commit_diff(
+        &self,
+        repo_id: Uuid,
+        commit_oid: &str,
+    ) -> Result<String, DesktopBackendError> {
+        let repo_path = self.resolve_repo_path(repo_id)?;
+        Ok(compute_commit_diff(&repo_path, commit_oid)?)
+    }
+
     /// Return recent commit summaries reachable from `rev` (or `HEAD` when `None`).
     pub fn get_commit_history(
         &self,
@@ -572,6 +586,10 @@ impl DesktopBackend {
     }
 
     /// Commit dirty worktree edits (if any), then encrypt, hybrid-PQC sign, and push to `ng-server`.
+    ///
+    /// Authentication, write-membership checks, and `strict_human_presence` approval run before
+    /// creating any local commit so denied, read-only, or unauthenticated attempts never leave an
+    /// unintended commit on `HEAD`.
     pub async fn commit_and_push(
         &self,
         repo_id: Uuid,
@@ -583,19 +601,27 @@ impl DesktopBackend {
     ) -> Result<CommitAndPushResult, DesktopBackendError> {
         let repo_path = self.resolve_repo_path(repo_id)?;
         let status = inspect_repo_status(&repo_path)?;
-        let (commit_oid, changed_files_count) = if is_status_dirty(&status) {
-            if commit_message.trim().is_empty() {
-                return Err(DesktopBackendError::InvalidArgument(
-                    "commit message must not be empty when worktree has changes".to_owned(),
-                ));
-            }
+        let is_dirty = is_status_dirty(&status);
+        if is_dirty && commit_message.trim().is_empty() {
+            return Err(DesktopBackendError::InvalidArgument(
+                "commit message must not be empty when worktree has changes".to_owned(),
+            ));
+        }
+
+        let client = self.build_authenticated_client().await?;
+        let preapproved_epoch = client
+            .preflight_push(&repo_path, ping_message.as_deref())
+            .await?;
+
+        let (commit_oid, changed_files_count) = if is_dirty {
             create_worktree_commit(&repo_path, commit_message, author_name, author_email, paths)?
         } else {
             (status.head_oid.unwrap_or_default(), 0)
         };
 
-        let client = self.build_authenticated_client().await?;
-        let receipt = client.push(&repo_path, ping_message).await?;
+        let receipt = client
+            .push_after_preflight(&repo_path, ping_message, preapproved_epoch)
+            .await?;
         Ok(CommitAndPushResult {
             commit_oid,
             changed_files_count,
@@ -880,6 +906,9 @@ impl DesktopBackend {
             let Ok(state) = load_repo_state(&entry.local_path) else {
                 continue;
             };
+            let Ok(current_epoch) = state.current_epoch() else {
+                continue;
+            };
             let repo_name = state.repo_name.clone();
 
             if needle.is_empty() || repo_name.to_ascii_lowercase().contains(&needle) {
@@ -888,7 +917,7 @@ impl DesktopBackend {
                     repo_id: entry.repo_id,
                     repo_name: repo_name.clone(),
                     title: repo_name.clone(),
-                    subtitle: format!("Epoch {} · {}", state.current_epoch()?.epoch, entry.repo_id),
+                    subtitle: format!("Epoch {} · {}", current_epoch.epoch, entry.repo_id),
                     target: entry.repo_id.to_string(),
                 });
             }
