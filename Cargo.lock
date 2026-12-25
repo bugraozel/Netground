@@ -2853,6 +2853,7 @@ dependencies = [
  "ng-vcs",
  "postcard",
  "rand 0.10.5",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",

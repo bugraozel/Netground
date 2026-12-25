@@ -12,11 +12,13 @@ ng-social = { workspace = true }
 ng-sync = { workspace = true }
 ng-core = { workspace = true }
 axum = { workspace = true }
+async-trait = { workspace = true }
 blake3 = { workspace = true }
 chrono = { workspace = true }
 futures-util = { workspace = true }
 gix = { workspace = true }
 rand = { workspace = true }
+reqwest = { workspace = true }
 tokio = { workspace = true }
 zeroize = { workspace = true }
 serde = { workspace = true }
@@ -26,5 +28,4 @@ thiserror = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-async-trait = { workspace = true }
 tempfile = { workspace = true }

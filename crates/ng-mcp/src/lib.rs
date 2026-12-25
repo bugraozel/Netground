@@ -4,6 +4,7 @@ use ng_core::CoreError;
 use ng_vcs::VcsError;
 use thiserror::Error;
 
+pub mod approval_ipc;
 pub mod audit;
 pub mod client_config;
 pub mod policy;
@@ -12,6 +13,10 @@ pub mod router;
 pub mod transport_http;
 pub mod transport_stdio;
 
+pub use approval_ipc::{
+    DesktopApprovalBridge, DesktopIpcApprovalGate, PendingApprovalRequest,
+    DEFAULT_APPROVAL_TIMEOUT_SECS, DESKTOP_APPROVAL_FILE,
+};
 pub use audit::{
     derive_audit_key, AuditDecision, AuditEntry, EncryptedAuditLog, AUDIT_KEY_DOMAIN,
     AUDIT_LOG_FILE_NAME,

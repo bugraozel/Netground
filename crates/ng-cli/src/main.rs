@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use clap::Parser;
 use ng_cli::{execute_cli, Cli, CliContext, Command, McpCommand, McpTransportArg, TtyApprovalGate};
-use ng_core::{DenyAllGate, HumanApprovalGate, OsKeyringVault};
+use ng_core::{HumanApprovalGate, OsKeyringVault};
+use ng_mcp::{normalize_agent_id, DesktopIpcApprovalGate};
 
 fn default_data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("NG_DATA_DIR").filter(|v| !v.is_empty()) {
@@ -41,21 +42,20 @@ async fn main() -> ExitCode {
         cli.server = env_server_url();
     }
 
-    let is_stdio_mcp = matches!(
-        &cli.command,
+    let approval_gate: Arc<dyn HumanApprovalGate> = match &cli.command {
         Command::Mcp {
-            command: McpCommand::Serve(args)
-        } if args.transport == McpTransportArg::Stdio
-    );
-    let approval_gate: Arc<dyn HumanApprovalGate> = if is_stdio_mcp {
-        // In stdio mode, stdin is exclusively owned by JSON-RPC framing — never share it with
-        // TtyApprovalGate. Fail closed with DenyAllGate until Phase 3 desktop IPC approvals land.
-        eprintln!(
-            "netground-mcp: stdio transport owns stdin; WriteGuarded calls fail closed (DenyAllGate) until Phase 3 desktop IPC approvals — use --transport http for TTY approvals"
-        );
-        Arc::new(DenyAllGate)
-    } else {
-        Arc::new(TtyApprovalGate::stdin_stderr())
+            command: McpCommand::Serve(args),
+        } if args.transport == McpTransportArg::Stdio => {
+            // In stdio mode, stdin is exclusively owned by JSON-RPC framing — route WriteGuarded
+            // approval prompts to a running ng-desktop bridge and fail closed otherwise.
+            let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
+            let agent_id = normalize_agent_id(&args.agent).unwrap_or_else(|_| args.agent.clone());
+            eprintln!(
+                "netground-mcp: stdio transport owns stdin; WriteGuarded calls route to a running ng-desktop approval modal and fail closed when ng-desktop is not running"
+            );
+            Arc::new(DesktopIpcApprovalGate::new(data_dir, agent_id))
+        }
+        _ => Arc::new(TtyApprovalGate::stdin_stderr()),
     };
 
     let ctx = CliContext {

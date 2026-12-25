@@ -186,7 +186,7 @@ async fn handle_mcp_sse() -> Sse<impl Stream<Item = Result<Event, Infallible>>> 
     )
 }
 
-fn validate_host_header(headers: &HeaderMap) -> bool {
+pub(crate) fn validate_host_header(headers: &HeaderMap) -> bool {
     let mut values = headers.get_all(HOST).iter();
     let Some(first) = values.next() else {
         return false;
@@ -197,7 +197,7 @@ fn validate_host_header(headers: &HeaderMap) -> bool {
     first.to_str().is_ok_and(is_allowed_loopback_host_port)
 }
 
-fn validate_origin_header(headers: &HeaderMap) -> bool {
+pub(crate) fn validate_origin_header(headers: &HeaderMap) -> bool {
     let mut values = headers.get_all(ORIGIN).iter();
     let Some(first) = values.next() else {
         return true;
@@ -208,7 +208,7 @@ fn validate_origin_header(headers: &HeaderMap) -> bool {
     first.to_str().is_ok_and(is_allowed_origin)
 }
 
-fn validate_bearer_header(headers: &HeaderMap, expected_hash: blake3::Hash) -> bool {
+pub(crate) fn validate_bearer_header(headers: &HeaderMap, expected_hash: blake3::Hash) -> bool {
     let mut values = headers.get_all(AUTHORIZATION).iter();
     let Some(first) = values.next() else {
         return false;
@@ -278,7 +278,7 @@ fn is_valid_port(port: &str) -> bool {
         && port.parse::<u16>().is_ok_and(|p| p > 0)
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {

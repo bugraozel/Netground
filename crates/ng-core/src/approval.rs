@@ -2,11 +2,12 @@
 
 use async_trait::async_trait;
 use ng_crypto::RepoPolicy;
+use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
 
 /// Human-facing summary of a guarded action awaiting explicit approval.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApprovalAction {
     Push {
         repo_name: String,

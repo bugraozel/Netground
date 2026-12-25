@@ -416,7 +416,7 @@ pub fn normalize_agent_id(raw: &str) -> Result<String, McpError> {
 }
 
 /// Atomically write `bytes` to `path` via a same-directory temp file (`0o600` on Unix), fsync, and rename.
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), McpError> {
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), McpError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
