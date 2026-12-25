@@ -76,12 +76,16 @@ export function formatApprovalAction(action) {
  * @param {{
  *   container: HTMLElement | null,
  *   onResolved?: (requestId: string, approved: boolean) => void,
+ *   onRefreshQueue?: (() => Promise<void>) | null,
+ *   onBeforeOpen?: () => void,
  *   onError?: (err: unknown) => void,
  * }} options
  */
 export function initApprovalModal({
   container,
   onResolved = () => {},
+  onRefreshQueue = null,
+  onBeforeOpen = () => {},
   onError = () => {},
 }) {
   if (!container) {
@@ -156,10 +160,23 @@ export function initApprovalModal({
   errorBox.hidden = true;
   errorBox.setAttribute("role", "alert");
 
+  const errorText = document.createElement("span");
+  errorText.className = "spacer";
+  errorBox.appendChild(errorText);
+
   body.append(warnText, actionCard, errorBox);
 
   const footer = document.createElement("div");
   footer.className = "modal-footer";
+
+  const refreshBtn = document.createElement("button");
+  refreshBtn.type = "button";
+  refreshBtn.className = "btn btn-sm";
+  refreshBtn.hidden = true;
+  refreshBtn.appendChild(createIcon("refresh", { size: 14 }));
+  const refreshLbl = document.createElement("span");
+  refreshLbl.textContent = "Kuyruğu Yenile";
+  refreshBtn.appendChild(refreshLbl);
 
   const denyBtn = document.createElement("button");
   denyBtn.type = "button";
@@ -177,32 +194,56 @@ export function initApprovalModal({
   appLbl.textContent = "Onayla";
   approveBtn.appendChild(appLbl);
 
-  footer.append(denyBtn, approveBtn);
+  footer.append(refreshBtn, denyBtn, approveBtn);
   dialog.append(header, body, footer);
   container.replaceChildren(dialog);
+
+  function setBusy(busy) {
+    resolving = busy;
+    denyBtn.disabled = busy;
+    approveBtn.disabled = busy;
+    refreshBtn.disabled = busy;
+  }
+
+  refreshBtn.addEventListener("click", async () => {
+    if (!onRefreshQueue || resolving) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await onRefreshQueue();
+      errorBox.hidden = true;
+      refreshBtn.hidden = true;
+    } catch (err) {
+      errorText.textContent = err instanceof Error ? err.message : String(err);
+      errorBox.hidden = false;
+      refreshBtn.hidden = false;
+      onError(err);
+    } finally {
+      setBusy(false);
+    }
+  });
 
   async function submitDecision(approved) {
     if (!currentRequestId || resolving) {
       return;
     }
     const targetId = currentRequestId;
-    resolving = true;
-    denyBtn.disabled = true;
-    approveBtn.disabled = true;
+    setBusy(true);
     errorBox.hidden = true;
+    refreshBtn.hidden = true;
 
     try {
       await resolveApproval(targetId, approved);
       currentRequestId = null;
       onResolved(targetId, approved);
     } catch (err) {
-      errorBox.textContent = err instanceof Error ? err.message : String(err);
+      errorText.textContent = err instanceof Error ? err.message : String(err);
       errorBox.hidden = false;
+      refreshBtn.hidden = !onRefreshQueue;
       onError(err);
     } finally {
-      resolving = false;
-      denyBtn.disabled = false;
-      approveBtn.disabled = false;
+      setBusy(false);
     }
   }
 
@@ -211,7 +252,9 @@ export function initApprovalModal({
 
   function onDialogKeydown(event) {
     if (event.key === "Tab") {
-      const focusables = [denyBtn, approveBtn].filter((el) => !el.disabled);
+      const focusables = [refreshBtn, denyBtn, approveBtn].filter(
+        (el) => !el.hidden && !el.disabled,
+      );
       if (focusables.length === 0) {
         return;
       }
@@ -241,6 +284,7 @@ export function initApprovalModal({
       container.hidden = true;
       currentRequestId = null;
       errorBox.hidden = true;
+      refreshBtn.hidden = true;
       if (wasOpen && lastTriggerEl && typeof lastTriggerEl.focus === "function") {
         lastTriggerEl.focus();
       }
@@ -254,6 +298,7 @@ export function initApprovalModal({
 
     if (isNewOpen) {
       lastTriggerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      onBeforeOpen();
     }
 
     currentRequestId = head.request_id;
@@ -271,6 +316,7 @@ export function initApprovalModal({
     container.hidden = false;
     if (isNewOpen || isNewRequest) {
       errorBox.hidden = true;
+      refreshBtn.hidden = true;
       denyBtn.focus();
     }
   }

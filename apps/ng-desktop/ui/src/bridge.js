@@ -226,7 +226,7 @@ export function sendReviewComment({
   startLine,
   endLine,
   body,
-  status = "comment_only",
+  status = "CommentOnly",
 }) {
   return invokeCommand(COMMANDS.SEND_REVIEW_COMMENT, {
     repoId,

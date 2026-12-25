@@ -196,8 +196,10 @@ export function renderVaultView(container, activeRepo, state, actions) {
   outField.className = "field";
   const outLabel = document.createElement("label");
   outLabel.className = "field-label";
+  outLabel.htmlFor = "vault-export-path";
   outLabel.textContent = "Çıktı Dosya Yolu";
   const outInput = document.createElement("input");
+  outInput.id = "vault-export-path";
   outInput.type = "text";
   outInput.className = "input mono";
   outInput.placeholder = `${activeRepo.repo_name}.ngbak`;
@@ -248,13 +250,15 @@ export function renderVaultView(container, activeRepo, state, actions) {
   restoreHint.textContent =
     "Sunucu bağlantısı gerekmeden .ngbak arşivi ve Recovery Kit ile tamamen çevrimdışı kurtarın.";
 
-  function makeField(labelText, type, placeholder) {
+  function makeField(id, labelText, type, placeholder) {
     const f = document.createElement("div");
     f.className = "field";
     const l = document.createElement("label");
     l.className = "field-label";
+    l.htmlFor = id;
     l.textContent = labelText;
     const inp = document.createElement("input");
+    inp.id = id;
     inp.type = type;
     inp.className = type === "password" ? "input" : "input mono";
     inp.placeholder = placeholder;
@@ -263,10 +267,30 @@ export function renderVaultView(container, activeRepo, state, actions) {
     return { field: f, input: inp };
   }
 
-  const bakField = makeField(".ngbak Arşiv Yolu", "text", "C:\\yedek\\depo.ngbak");
-  const kitField = makeField("Recovery Kit Yolu", "text", "C:\\yedek\\recovery-kit.json");
-  const passField = makeField("Recovery Kit Parolası", "password", "Parolanızı girin");
-  const destField = makeField("Hedef Klasör", "text", "C:\\projeler\\kurtarilan-depo");
+  const bakField = makeField(
+    "vault-restore-backup",
+    ".ngbak Arşiv Yolu",
+    "text",
+    "C:\\yedek\\depo.ngbak",
+  );
+  const kitField = makeField(
+    "vault-restore-kit",
+    "Recovery Kit Yolu",
+    "text",
+    "C:\\yedek\\recovery-kit.json",
+  );
+  const passField = makeField(
+    "vault-restore-pass",
+    "Recovery Kit Parolası",
+    "password",
+    "Parolanızı girin",
+  );
+  const destField = makeField(
+    "vault-restore-dest",
+    "Hedef Klasör",
+    "text",
+    "C:\\projeler\\kurtarilan-depo",
+  );
 
   const restoreBtn = document.createElement("button");
   restoreBtn.type = "submit";
@@ -544,8 +568,10 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     socialField.className = "field";
     const sLbl = document.createElement("label");
     sLbl.className = "field-label";
+    sLbl.htmlFor = "sec-social-policy";
     sLbl.textContent = "Sosyal Geçmiş Politikası";
     const socialSelect = document.createElement("select");
+    socialSelect.id = "sec-social-policy";
     socialSelect.className = "select";
     for (const [val, txt] of [
       ["FromJoin", "Katılım Sonrası (from-join)"],
@@ -563,8 +589,10 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     codeField.className = "field";
     const cLbl = document.createElement("label");
     cLbl.className = "field-label";
+    cLbl.htmlFor = "sec-code-policy";
     cLbl.textContent = "Kod Geçmişi Politikası";
     const codeSelect = document.createElement("select");
+    codeSelect.id = "sec-code-policy";
     codeSelect.className = "select";
     for (const [val, txt] of [
       ["Full", "Tam Geçmiş (full)"],

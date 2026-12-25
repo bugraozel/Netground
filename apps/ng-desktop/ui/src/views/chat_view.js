@@ -178,10 +178,11 @@ function buildReviewCard(msg, actions) {
   left.className = "row-wrap";
 
   const badge = document.createElement("span");
-  if (msg.review_status === "lgtm") {
+  const status = String(msg.review_status ?? "");
+  if (status === "lgtm" || status === "Lgtm") {
     badge.className = "badge badge-verified";
     badge.textContent = "LGTM";
-  } else if (msg.review_status === "changes_requested") {
+  } else if (status === "changes_requested" || status === "ChangesRequested") {
     badge.className = "badge badge-danger";
     badge.textContent = "Değişiklik İstendi";
   } else {
@@ -435,10 +436,10 @@ export function renderChatView(container, activeRepo, state, actions) {
 
   const scrollKey = `${activeRepo.repo_id}:${state.activeChannel}`;
   const prevScrollEl = container.querySelector(".chat-messages");
-  if (prevScrollEl) {
+  if (prevScrollEl && prevScrollEl.dataset.scrollKey) {
     const atBottom =
       prevScrollEl.scrollHeight - prevScrollEl.scrollTop - prevScrollEl.clientHeight < 28;
-    channelScrollMemory.set(scrollKey, {
+    channelScrollMemory.set(prevScrollEl.dataset.scrollKey, {
       top: prevScrollEl.scrollTop,
       atBottom,
       count: Number(prevScrollEl.dataset.msgCount ?? "0"),
@@ -479,6 +480,7 @@ export function renderChatView(container, activeRepo, state, actions) {
 
   const msgList = document.createElement("div");
   msgList.className = "chat-messages";
+  msgList.dataset.scrollKey = scrollKey;
   msgList.dataset.msgCount = String(state.messages.length);
   msgList.setAttribute("role", "log");
   msgList.setAttribute("aria-label", `#${state.activeChannel} şifreli mesaj akışı`);
@@ -544,13 +546,25 @@ export function renderChatView(container, activeRepo, state, actions) {
   sendLbl.textContent = "Gönder";
   sendBtn.appendChild(sendLbl);
 
+  let sending = false;
+
+  function setComposerBusy(busy) {
+    sending = busy;
+    sendBtn.disabled = busy;
+    pingBtn.disabled = busy;
+    textarea.disabled = busy;
+    oidInput.disabled = busy;
+  }
+
   async function doSendMessage() {
+    if (sending) {
+      return;
+    }
     const text = textarea.value.trim();
     if (!text) {
       return;
     }
-    sendBtn.disabled = true;
-    pingBtn.disabled = true;
+    setComposerBusy(true);
     try {
       const ok = await actions.onSendChannelMessage(state.activeChannel, text);
       if (ok !== false) {
@@ -558,18 +572,19 @@ export function renderChatView(container, activeRepo, state, actions) {
         textarea.value = "";
       }
     } finally {
-      sendBtn.disabled = false;
-      pingBtn.disabled = false;
+      setComposerBusy(false);
     }
   }
 
   pingBtn.addEventListener("click", async () => {
+    if (sending) {
+      return;
+    }
     const text = textarea.value.trim();
     if (!text) {
       return;
     }
-    sendBtn.disabled = true;
-    pingBtn.disabled = true;
+    setComposerBusy(true);
     try {
       const ok = await actions.onSendCommitPing(text, oidInput.value.trim() || null);
       if (ok !== false) {
@@ -579,8 +594,7 @@ export function renderChatView(container, activeRepo, state, actions) {
         oidInput.value = "";
       }
     } finally {
-      sendBtn.disabled = false;
-      pingBtn.disabled = false;
+      setComposerBusy(false);
     }
   });
 
@@ -592,7 +606,9 @@ export function renderChatView(container, activeRepo, state, actions) {
   textarea.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      doSendMessage();
+      if (!sending) {
+        doSendMessage();
+      }
     }
   });
 

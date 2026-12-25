@@ -623,15 +623,121 @@ fn ui_views_and_entrypoint_exist_and_are_wired() {
             .replace('\\', "/");
         let content = fs::read_to_string(&path).unwrap();
         assert!(
-            !content.contains(".style.") && !content.contains("setAttribute(\"style\""),
+            !content.contains(".style.")
+                && !content.contains("setAttribute(\"style\"")
+                && !content.contains("setAttribute('style'"),
             "{rel}: inline style mutation is forbidden under strict CSP; use CSS classes"
         );
         let code_only = strip_js_comments(&content);
         assert!(
-            !code_only.contains("verified: true"),
-            "{rel}: must never hardcode 'verified: true'; derive strictly from Rust CryptoProofView"
+            !has_hardcoded_verified_true(&code_only),
+            "{rel}: must never hardcode verified=true / verified: true; derive strictly from Rust CryptoProofView"
         );
     }
+}
+
+fn has_hardcoded_verified_true(code: &str) -> bool {
+    let lower = code.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let needle = b"verified";
+    let mut i = 0usize;
+    while let Some(rel) = lower[i..].find("verified") {
+        let start = i + rel;
+        let end = start + needle.len();
+        let prev_ok = start == 0
+            || !(bytes[start - 1].is_ascii_alphanumeric()
+                || bytes[start - 1] == b'_'
+                || bytes[start - 1] == b'$');
+        let mut cursor = end;
+        if cursor < bytes.len() && (bytes[cursor] == b'"' || bytes[cursor] == b'\'') {
+            // Optional closing quote for JSON-like `"verified": true` keys.
+            cursor += 1;
+        }
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if prev_ok && cursor < bytes.len() && matches!(bytes[cursor], b':' | b'=') {
+            let op = bytes[cursor];
+            cursor += 1;
+            // Skip `==` / `===` comparisons — only flag assignment or property literal `:`.
+            if op == b'=' && cursor < bytes.len() && bytes[cursor] == b'=' {
+                i = end;
+                continue;
+            }
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if lower[cursor..].starts_with("true") {
+                let after = cursor + 4;
+                let next_ok = after == bytes.len()
+                    || !(bytes[after].is_ascii_alphanumeric()
+                        || bytes[after] == b'_'
+                        || bytes[after] == b'$');
+                if next_ok {
+                    return true;
+                }
+            }
+        }
+        i = end;
+    }
+    false
+}
+
+fn prev_token_allows_regex(out: &str) -> bool {
+    let trimmed = out.trim_end();
+    let Some(last) = trimmed.chars().next_back() else {
+        return true;
+    };
+    if matches!(
+        last,
+        '(' | '['
+            | '{'
+            | '}'
+            | ','
+            | ';'
+            | ':'
+            | '?'
+            | '='
+            | '!'
+            | '&'
+            | '|'
+            | '~'
+            | '^'
+            | '+'
+            | '-'
+            | '*'
+            | '%'
+            | '<'
+            | '>'
+            | '/'
+    ) {
+        return true;
+    }
+    if last.is_ascii_alphabetic() || last == '_' || last == '$' {
+        let word_start = trimmed
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
+        let word = &trimmed[word_start..];
+        return matches!(
+            word,
+            "return"
+                | "throw"
+                | "case"
+                | "delete"
+                | "void"
+                | "typeof"
+                | "yield"
+                | "await"
+                | "in"
+                | "of"
+                | "instanceof"
+                | "new"
+                | "else"
+                | "do"
+        );
+    }
+    false
 }
 
 fn strip_js_comments(src: &str) -> String {
@@ -653,6 +759,34 @@ fn strip_js_comments(src: &str) -> String {
                 i += 1;
             }
             i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'/' && prev_token_allows_regex(&out) {
+            out.push('/');
+            i += 1;
+            let mut in_class = false;
+            while i < bytes.len() {
+                let ch = src[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '\\' && i < bytes.len() {
+                    let esc = src[i..].chars().next().unwrap();
+                    out.push(esc);
+                    i += esc.len_utf8();
+                    continue;
+                }
+                if ch == '[' {
+                    in_class = true;
+                } else if ch == ']' {
+                    in_class = false;
+                } else if (ch == '/' && !in_class) || ch == '\n' {
+                    break;
+                }
+            }
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
             continue;
         }
         if matches!(b, b'"' | b'\'' | b'`') {
@@ -679,4 +813,29 @@ fn strip_js_comments(src: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+#[test]
+fn strip_js_comments_handles_regex_with_backticks_and_quotes() {
+    let sample = "if (/^\\s*```/.test(line)) { return true; } // verified: true comment\nconst obj = { verified: true };";
+    let stripped = strip_js_comments(sample);
+    assert!(
+        !stripped.contains("comment"),
+        "expected line comment stripped, got: {stripped}"
+    );
+    assert!(
+        stripped.contains("const obj = { verified: true };"),
+        "expected code after regex with backticks to remain intact, got: {stripped}"
+    );
+    assert!(has_hardcoded_verified_true(&stripped));
+    assert!(has_hardcoded_verified_true(
+        r#"const x = { "verified": true };"#
+    ));
+    assert!(has_hardcoded_verified_true("proof.verified = true;"));
+    assert!(!has_hardcoded_verified_true(
+        "if (proof.verified === true) {}"
+    ));
+    assert!(!has_hardcoded_verified_true(
+        "if (proof.verified == true) {}"
+    ));
 }

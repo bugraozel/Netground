@@ -152,6 +152,7 @@ export function buildDefaultQuickActions(activeRepo) {
  *   getLocalItems?: () => Array<object>,
  *   onSelect?: (item: object) => void,
  *   onOpenChange?: (open: boolean) => void,
+ *   isBlocked?: () => boolean,
  *   debounceMs?: number,
  * }} options
  */
@@ -161,6 +162,7 @@ export function initCommandPalette({
   getLocalItems = () => [],
   onSelect = () => {},
   onOpenChange = () => {},
+  isBlocked = () => false,
   debounceMs = 140,
 }) {
   if (!container) {
@@ -439,6 +441,9 @@ export function initCommandPalette({
   }
 
   function open() {
+    if (isBlocked()) {
+      return;
+    }
     if (openState) {
       input.focus();
       input.select();
@@ -474,7 +479,7 @@ export function initCommandPalette({
   function toggle() {
     if (openState) {
       close();
-    } else {
+    } else if (!isBlocked()) {
       open();
     }
   }
@@ -513,6 +518,9 @@ export function initCommandPalette({
   }
 
   function onGlobalKeydown(event) {
+    if (isBlocked()) {
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
       event.preventDefault();
       toggle();

@@ -21,10 +21,19 @@ let aiModel = "qwen2.5-coder:7b";
 let aiApiKeyMemory = ""; // Session memory only; never written to localStorage or disk.
 let aiPromptDraft = "";
 let aiPreviewConfirmed = false;
-let aiBusy = false;
+let aiPreviewMeta = null; // { repoId, selectionKey }
+let aiPreviewSeq = 0;
+let aiRunSeq = 0;
+let aiPreviewBusy = false;
+let aiRunBusy = false;
 let aiError = null;
 let aiLastRepoId = null;
 let mcpBinPathDraft = "";
+
+function selectionKeyFor(repoId, selectedPaths, includeDiff) {
+  const sorted = Array.isArray(selectedPaths) ? [...selectedPaths].sort() : [];
+  return JSON.stringify([repoId ?? null, sorted, includeDiff === true]);
+}
 
 function composeBaseUrl(scheme, rawHost) {
   const trimmed = String(rawHost ?? "").trim();
@@ -74,8 +83,10 @@ function buildHubTab(state, actions) {
   clientField.className = "field";
   const cLabel = document.createElement("label");
   cLabel.className = "field-label";
+  cLabel.htmlFor = "mcp-client-select";
   cLabel.textContent = "İstemci";
   const clientSelect = document.createElement("select");
+  clientSelect.id = "mcp-client-select";
   clientSelect.className = "select";
   for (const [val, txt] of [
     ["claude", "Claude"],
@@ -95,8 +106,10 @@ function buildHubTab(state, actions) {
   binField.className = "field";
   const bLabel = document.createElement("label");
   bLabel.className = "field-label";
+  bLabel.htmlFor = "mcp-bin-path";
   bLabel.textContent = "ng İkili Dosya Yolu (isteğe bağlı)";
   const binInput = document.createElement("input");
+  binInput.id = "mcp-bin-path";
   binInput.type = "text";
   binInput.className = "input mono";
   binInput.placeholder = "ng";
@@ -183,8 +196,10 @@ function buildHubTab(state, actions) {
   agentField.className = "field";
   const aLbl = document.createElement("label");
   aLbl.className = "field-label";
+  aLbl.htmlFor = "mcp-agent-id";
   aLbl.textContent = "Ajan Kimliği";
   const agentInput = document.createElement("input");
+  agentInput.id = "mcp-agent-id";
   agentInput.type = "text";
   agentInput.className = "input mono";
   agentInput.value = state.mcpClient || "claude";
@@ -196,8 +211,10 @@ function buildHubTab(state, actions) {
   repoField.className = "field";
   const rLabel = document.createElement("label");
   rLabel.className = "field-label";
+  rLabel.htmlFor = "mcp-repo-select";
   rLabel.textContent = "Depo";
   const repoSelect = document.createElement("select");
+  repoSelect.id = "mcp-repo-select";
   repoSelect.className = "select";
   for (const ws of state.workspaces) {
     const opt = document.createElement("option");
@@ -214,8 +231,10 @@ function buildHubTab(state, actions) {
   tierField.className = "field";
   const tLbl = document.createElement("label");
   tLbl.className = "field-label";
+  tLbl.htmlFor = "mcp-tier-select";
   tLbl.textContent = "Yetki Seviyesi";
   const tierSelect = document.createElement("select");
+  tierSelect.id = "mcp-tier-select";
   tierSelect.className = "select";
   for (const [val, txt] of [
     ["read", "read (Salt Okunur)"],
@@ -478,8 +497,10 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   provField.className = "field";
   const pLbl = document.createElement("label");
   pLbl.className = "field-label";
+  pLbl.htmlFor = "ai-provider-select";
   pLbl.textContent = "Sağlayıcı";
   const provSelect = document.createElement("select");
+  provSelect.id = "ai-provider-select";
   provSelect.className = "select";
   for (const [val, txt] of [
     ["Ollama", "Ollama (Yerel)"],
@@ -497,10 +518,12 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   urlField.className = "field";
   const uLbl = document.createElement("label");
   uLbl.className = "field-label";
+  uLbl.htmlFor = "ai-host-input";
   uLbl.textContent = "Uç Nokta Adresi";
   const urlGroup = document.createElement("div");
   urlGroup.className = "url-input-group";
   const schemeSelect = document.createElement("select");
+  schemeSelect.id = "ai-scheme-select";
   schemeSelect.className = "select";
   schemeSelect.setAttribute("aria-label", "Protokol");
   for (const s of ["http", "https"]) {
@@ -511,6 +534,7 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   }
   schemeSelect.value = aiScheme;
   const hostInput = document.createElement("input");
+  hostInput.id = "ai-host-input";
   hostInput.type = "text";
   hostInput.className = "input mono";
   hostInput.placeholder = "127.0.0.1:11434";
@@ -526,8 +550,10 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   modelField.className = "field";
   const mLbl = document.createElement("label");
   mLbl.className = "field-label";
+  mLbl.htmlFor = "ai-model-input";
   mLbl.textContent = "Model";
   const modelInput = document.createElement("input");
+  modelInput.id = "ai-model-input";
   modelInput.type = "text";
   modelInput.className = "input mono";
   modelInput.value = aiModel;
@@ -538,8 +564,10 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   modeField.className = "field";
   const mdLbl = document.createElement("label");
   mdLbl.className = "field-label";
+  mdLbl.htmlFor = "ai-mode-select";
   mdLbl.textContent = "Görev Modu";
   const modeSelect = document.createElement("select");
+  modeSelect.id = "ai-mode-select";
   modeSelect.className = "select";
   for (const [val, txt] of [
     ["CodeReview", "Kod İncelemesi (CodeReview)"],
@@ -562,21 +590,38 @@ function buildAiDrawerTab(activeRepo, state, actions) {
     keyField.className = "field";
     const kLbl = document.createElement("label");
     kLbl.className = "field-label";
+    kLbl.htmlFor = "ai-api-key-input";
     kLbl.textContent = "API Anahtarı (yalnızca oturum belleğinde tutulur)";
     const keyInput = document.createElement("input");
+    keyInput.id = "ai-api-key-input";
     keyInput.type = "password";
     keyInput.className = "input mono";
     keyInput.placeholder = "İsteğe bağlı Bearer anahtarı (diske yazılmaz)";
     keyInput.value = aiApiKeyMemory;
     keyInput.addEventListener("input", () => {
       aiApiKeyMemory = keyInput.value;
+      invalidateConsent();
     });
     keyField.append(kLbl, keyInput);
     body.appendChild(keyField);
   }
 
+  let confirmCbRef = null;
+  let sendBtnRef = null;
+
+  function invalidateConsent() {
+    aiPreviewConfirmed = false;
+    if (confirmCbRef) {
+      confirmCbRef.checked = false;
+    }
+    if (sendBtnRef) {
+      sendBtnRef.disabled = true;
+    }
+  }
+
   provSelect.addEventListener("change", () => {
     aiProvider = provSelect.value;
+    aiPreviewConfirmed = false;
     if (aiProvider === "Ollama") {
       aiApiKeyMemory = "";
       if (!aiHost) {
@@ -588,14 +633,18 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   });
   schemeSelect.addEventListener("change", () => {
     aiScheme = schemeSelect.value;
+    invalidateConsent();
   });
   hostInput.addEventListener("input", () => {
     aiHost = hostInput.value;
+    invalidateConsent();
   });
   modelInput.addEventListener("input", () => {
     aiModel = modelInput.value;
+    invalidateConsent();
   });
   modeSelect.addEventListener("change", () => {
+    aiPreviewConfirmed = false;
     actions.onUpdateAiDraft({ aiMode: modeSelect.value });
   });
 
@@ -605,6 +654,7 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   const fLbl = document.createElement("div");
   fLbl.className = "row-between";
   const fTitle = document.createElement("span");
+  fTitle.id = "ai-files-heading";
   fTitle.className = "field-label";
   fTitle.textContent = `Gönderilecek Dosyaları Seçin (${state.aiSelectedPaths.length} seçili)`;
   const clearBtn = document.createElement("button");
@@ -613,6 +663,9 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   clearBtn.textContent = "Seçimi Temizle";
   clearBtn.disabled = state.aiSelectedPaths.length === 0;
   clearBtn.addEventListener("click", () => {
+    aiPreviewSeq += 1;
+    aiPreviewBusy = false;
+    aiPreviewMeta = null;
     aiPreviewConfirmed = false;
     actions.onUpdateAiDraft({ aiSelectedPaths: [], aiPreview: null });
   });
@@ -620,6 +673,8 @@ function buildAiDrawerTab(activeRepo, state, actions) {
 
   const checklist = document.createElement("div");
   checklist.className = "ai-file-checklist";
+  checklist.setAttribute("role", "group");
+  checklist.setAttribute("aria-labelledby", "ai-files-heading");
   if (state.repoFiles.length === 0) {
     const none = document.createElement("div");
     none.className = "text-xs text-muted";
@@ -642,6 +697,9 @@ function buildAiDrawerTab(activeRepo, state, actions) {
         } else {
           next.delete(entry.path);
         }
+        aiPreviewSeq += 1;
+        aiPreviewBusy = false;
+        aiPreviewMeta = null;
         aiPreviewConfirmed = false;
         actions.onUpdateAiDraft({
           aiSelectedPaths: Array.from(next).sort(),
@@ -673,6 +731,9 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   diffCheck.type = "checkbox";
   diffCheck.checked = state.aiIncludeDiff === true;
   diffCheck.addEventListener("change", () => {
+    aiPreviewSeq += 1;
+    aiPreviewBusy = false;
+    aiPreviewMeta = null;
     aiPreviewConfirmed = false;
     actions.onUpdateAiDraft({ aiIncludeDiff: diffCheck.checked, aiPreview: null });
   });
@@ -693,29 +754,48 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   const previewBtn = document.createElement("button");
   previewBtn.type = "button";
   previewBtn.className = "btn";
-  previewBtn.disabled = aiBusy;
+  previewBtn.disabled = aiPreviewBusy || aiRunBusy;
   previewBtn.appendChild(createIcon("eye", { size: 14 }));
   const pBtnLbl = document.createElement("span");
   pBtnLbl.textContent = "Bağlam Önizlemesini Oluştur";
   previewBtn.appendChild(pBtnLbl);
   previewBtn.addEventListener("click", async () => {
-    aiBusy = true;
+    const seq = ++aiPreviewSeq;
+    const reqRepoId = activeRepo.repo_id;
+    const reqPaths = [...state.aiSelectedPaths];
+    const reqIncludeDiff = state.aiIncludeDiff === true;
+    const reqKey = selectionKeyFor(reqRepoId, reqPaths, reqIncludeDiff);
+    aiPreviewBusy = true;
     aiError = null;
+    aiPreviewMeta = null;
     aiPreviewConfirmed = false;
     actions.onRerender();
     try {
-      const preview = await aiBuildContextPreview(
-        activeRepo.repo_id,
-        state.aiSelectedPaths,
-        state.aiIncludeDiff === true,
+      const preview = await aiBuildContextPreview(reqRepoId, reqPaths, reqIncludeDiff);
+      const current = actions.getState ? actions.getState() : state;
+      const curKey = selectionKeyFor(
+        current.activeRepoId,
+        current.aiSelectedPaths,
+        current.aiIncludeDiff,
       );
+      if (seq !== aiPreviewSeq || current.activeRepoId !== reqRepoId || curKey !== reqKey) {
+        return;
+      }
+      aiPreviewMeta = { repoId: reqRepoId, selectionKey: reqKey };
       actions.onUpdateAiDraft({ aiPreview: preview });
     } catch (err) {
+      const current = actions.getState ? actions.getState() : state;
+      if (seq !== aiPreviewSeq || current.activeRepoId !== reqRepoId) {
+        return;
+      }
       aiError = err instanceof Error ? err.message : String(err);
+      aiPreviewMeta = null;
       actions.onUpdateAiDraft({ aiPreview: null });
     } finally {
-      aiBusy = false;
-      actions.onRerender();
+      if (seq === aiPreviewSeq) {
+        aiPreviewBusy = false;
+        actions.onRerender();
+      }
     }
   });
   previewBtnRow.appendChild(previewBtn);
@@ -779,11 +859,23 @@ function buildAiDrawerTab(activeRepo, state, actions) {
     const confirmRow = document.createElement("label");
     confirmRow.className = "checkbox-row";
     const confirmCb = document.createElement("input");
+    confirmCb.id = "ai-preview-confirm";
     confirmCb.type = "checkbox";
     confirmCb.checked = aiPreviewConfirmed;
+    confirmCbRef = confirmCb;
     confirmCb.addEventListener("change", () => {
       aiPreviewConfirmed = confirmCb.checked;
-      sendBtn.disabled = aiBusy || !aiPreviewConfirmed || !state.aiPreview;
+      const currentKey = selectionKeyFor(
+        activeRepo.repo_id,
+        state.aiSelectedPaths,
+        state.aiIncludeDiff,
+      );
+      const previewFresh =
+        aiPreviewMeta &&
+        aiPreviewMeta.repoId === activeRepo.repo_id &&
+        aiPreviewMeta.selectionKey === currentKey;
+      sendBtn.disabled =
+        aiPreviewBusy || aiRunBusy || !aiPreviewConfirmed || !state.aiPreview || !previewFresh;
     });
     const confirmLbl = document.createElement("span");
     confirmLbl.textContent =
@@ -799,8 +891,10 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   promptField.className = "field";
   const prLbl = document.createElement("label");
   prLbl.className = "field-label";
+  prLbl.htmlFor = "ai-prompt-input";
   prLbl.textContent = "İstek / Soru";
   const promptArea = document.createElement("textarea");
+  promptArea.id = "ai-prompt-input";
   promptArea.className = "textarea";
   promptArea.placeholder = "Örn. Seçili dosyalarda güvenlik veya hata riski var mı incele.";
   promptArea.value = aiPromptDraft;
@@ -809,17 +903,41 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   });
   promptField.append(prLbl, promptArea);
 
+  const curSelKey = selectionKeyFor(
+    activeRepo.repo_id,
+    state.aiSelectedPaths,
+    state.aiIncludeDiff,
+  );
+  const isPreviewFresh =
+    Boolean(state.aiPreview) &&
+    aiPreviewMeta !== null &&
+    aiPreviewMeta.repoId === activeRepo.repo_id &&
+    aiPreviewMeta.selectionKey === curSelKey;
+
   const sendBtn = document.createElement("button");
   sendBtn.type = "button";
   sendBtn.className = "btn btn-primary";
-  sendBtn.disabled = aiBusy || !state.aiPreview || !aiPreviewConfirmed;
+  sendBtn.disabled = aiPreviewBusy || aiRunBusy || !isPreviewFresh || !aiPreviewConfirmed;
+  sendBtnRef = sendBtn;
   sendBtn.appendChild(createIcon("send", { size: 14 }));
   const sbLbl = document.createElement("span");
-  sbLbl.textContent = aiBusy ? "Gönderiliyor..." : "Önizlemeyi Onayla ve Gönder";
+  sbLbl.textContent = aiRunBusy ? "Gönderiliyor..." : "Önizlemeyi Onayla ve Gönder";
   sendBtn.appendChild(sbLbl);
 
   sendBtn.addEventListener("click", async () => {
-    if (!state.aiPreview || !aiPreviewConfirmed) {
+    const reqRepoId = activeRepo.repo_id;
+    const reqPaths = [...state.aiSelectedPaths];
+    const reqIncludeDiff = state.aiIncludeDiff === true;
+    const reqKey = selectionKeyFor(reqRepoId, reqPaths, reqIncludeDiff);
+    if (
+      !state.aiPreview ||
+      !aiPreviewConfirmed ||
+      !aiPreviewMeta ||
+      aiPreviewMeta.repoId !== reqRepoId ||
+      aiPreviewMeta.selectionKey !== reqKey
+    ) {
+      aiError = "Lütfen önce güncel seçim için bağlam önizlemesini oluşturup onaylayın.";
+      actions.onRerender();
       return;
     }
     const baseUrl = composeBaseUrl(aiScheme, aiHost);
@@ -829,7 +947,8 @@ function buildAiDrawerTab(activeRepo, state, actions) {
       actions.onRerender();
       return;
     }
-    aiBusy = true;
+    const seq = ++aiRunSeq;
+    aiRunBusy = true;
     aiError = null;
     actions.onRerender();
     try {
@@ -844,18 +963,28 @@ function buildAiDrawerTab(activeRepo, state, actions) {
       };
       const response = await aiRunAssistant({
         config,
-        repoId: activeRepo.repo_id,
-        selectedPaths: state.aiSelectedPaths,
-        includeDiff: state.aiIncludeDiff === true,
+        repoId: reqRepoId,
+        selectedPaths: reqPaths,
+        includeDiff: reqIncludeDiff,
         mode: state.aiMode || "CodeReview",
         prompt: trimmedPrompt,
       });
+      const current = actions.getState ? actions.getState() : state;
+      if (seq !== aiRunSeq || current.activeRepoId !== reqRepoId) {
+        return;
+      }
       actions.onUpdateAiDraft({ aiResponse: response });
     } catch (err) {
+      const current = actions.getState ? actions.getState() : state;
+      if (seq !== aiRunSeq || current.activeRepoId !== reqRepoId) {
+        return;
+      }
       aiError = err instanceof Error ? err.message : String(err);
     } finally {
-      aiBusy = false;
-      actions.onRerender();
+      if (seq === aiRunSeq) {
+        aiRunBusy = false;
+        actions.onRerender();
+      }
     }
   });
 
@@ -909,7 +1038,12 @@ export function renderMcpAiView(container, activeRepo, state, actions) {
   const repoId = activeRepo?.repo_id ?? null;
   if (repoId !== aiLastRepoId) {
     aiLastRepoId = repoId;
+    aiPreviewSeq += 1;
+    aiRunSeq += 1;
+    aiPreviewMeta = null;
     aiPreviewConfirmed = false;
+    aiPreviewBusy = false;
+    aiRunBusy = false;
     aiError = null;
   }
 

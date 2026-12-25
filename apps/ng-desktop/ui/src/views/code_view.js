@@ -366,9 +366,9 @@ function buildReviewComposer(state, actions) {
   statusSelect.className = "select select-compact";
   statusSelect.setAttribute("aria-label", "İnceleme durumu");
   for (const [value, label] of [
-    ["comment_only", "Yorum"],
-    ["lgtm", "LGTM"],
-    ["changes_requested", "Değişiklik İste"],
+    ["CommentOnly", "Yorum"],
+    ["Lgtm", "LGTM"],
+    ["ChangesRequested", "Değişiklik İste"],
   ]) {
     const opt = document.createElement("option");
     opt.value = value;

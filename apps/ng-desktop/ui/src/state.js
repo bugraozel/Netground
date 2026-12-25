@@ -46,7 +46,7 @@ export const DEFAULT_STATE = Object.freeze({
   mcpGrants: [],
   mcpAudit: [],
   aiSelectedPaths: [],
-  aiIncludeDiff: true,
+  aiIncludeDiff: false,
   aiMode: "CodeReview",
   aiPreview: null,
   aiResponse: null,
