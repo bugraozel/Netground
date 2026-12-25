@@ -503,3 +503,397 @@ fn restore_worktree_to_commit_snapshots_dirty_edits_to_undo_ref_and_restores_cle
         .unwrap()
         .is_none());
 }
+
+fn dir_entry_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(windows)]
+fn try_create_windows_junction(link: &Path, target: &Path) -> bool {
+    std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn try_create_dir_symlink(link: &Path, target: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+#[test]
+fn case_only_rename_preserves_target_file_in_checkout_and_restore() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_repo(dir.path());
+
+    let c1 = commit_snapshot(
+        &repo,
+        "refs/heads/main",
+        &[("README.md", b"hello")],
+        "c1 uppercase",
+        &[],
+        true,
+    );
+    let c2 = commit_snapshot(
+        &repo,
+        "refs/remotes/netground/main",
+        &[("readme.md", b"hello")],
+        "c2 lowercase rename",
+        &[c1],
+        false,
+    );
+
+    // 1. checkout_ref_safely handles case-only rename with identical bytes cleanly.
+    checkout_ref_safely(
+        dir.path(),
+        "refs/remotes/netground/main",
+        SafeCheckoutOptions {
+            require_fast_forward: true,
+            allow_unborn_head: false,
+        },
+    )
+    .expect("case-only rename checkout should succeed");
+
+    let entries = dir_entry_names(dir.path());
+    assert!(
+        entries.contains(&"readme.md".to_string()),
+        "expected exact 'readme.md' entry, got {entries:?}"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("readme.md")).unwrap(),
+        b"hello"
+    );
+    assert_eq!(head_oid(dir.path()), c2);
+
+    // 2. restore_worktree_to_commit(..., false) restores uppercase README.md cleanly.
+    restore_worktree_to_commit(dir.path(), &c1.to_hex().to_string(), false)
+        .expect("restore without backup should succeed on case-only rename");
+    let entries = dir_entry_names(dir.path());
+    assert!(
+        entries.contains(&"README.md".to_string()),
+        "expected exact 'README.md' entry after restore(false), got {entries:?}"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("README.md")).unwrap(),
+        b"hello"
+    );
+
+    // 3. restore_worktree_to_commit(..., true) handles case-only rename cleanly.
+    restore_worktree_to_commit(dir.path(), &c2.to_hex().to_string(), true)
+        .expect("restore with backup should succeed on case-only rename");
+    let entries = dir_entry_names(dir.path());
+    assert!(
+        entries.contains(&"readme.md".to_string()),
+        "expected exact 'readme.md' entry after restore(true), got {entries:?}"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("readme.md")).unwrap(),
+        b"hello"
+    );
+
+    // 4. Case-variant untracked file with identical bytes when restoring c1 with backup.
+    std::fs::remove_file(dir.path().join("readme.md")).unwrap();
+    write_worktree_file(dir.path(), "README.md", b"hello");
+    restore_worktree_to_commit(dir.path(), &c2.to_hex().to_string(), true)
+        .expect("restore with backup should preserve target over case-variant untracked file");
+    let entries = dir_entry_names(dir.path());
+    assert!(
+        entries.contains(&"readme.md".to_string()),
+        "expected exact 'readme.md' entry after untracked case-variant restore, got {entries:?}"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("readme.md")).unwrap(),
+        b"hello"
+    );
+}
+
+#[test]
+fn mid_checkout_rollback_restores_exact_original_case_on_case_only_rename() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_repo(dir.path());
+
+    let c1 = commit_snapshot(
+        &repo,
+        "refs/heads/main",
+        &[("Foo.txt", b"original-case-bytes")],
+        "c1",
+        &[],
+        true,
+    );
+    commit_snapshot(
+        &repo,
+        "refs/remotes/netground/main",
+        &[
+            ("foo.txt", b"renamed-bytes"),
+            ("z_collide", b"collides-with-empty-dir"),
+        ],
+        "c2",
+        &[c1],
+        false,
+    );
+    std::fs::create_dir(dir.path().join("z_collide")).unwrap();
+
+    let err = checkout_ref_safely(
+        dir.path(),
+        "refs/remotes/netground/main",
+        SafeCheckoutOptions {
+            require_fast_forward: true,
+            allow_unborn_head: false,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, VcsError::Io(_) | VcsError::Git(_)),
+        "expected I/O failure on directory collision, got {err:?}"
+    );
+
+    let entries = dir_entry_names(dir.path());
+    assert!(
+        entries.contains(&"Foo.txt".to_string()),
+        "expected exact original 'Foo.txt' casing after rollback, got {entries:?}"
+    );
+    assert!(
+        !entries.contains(&"foo.txt".to_string()),
+        "renamed 'foo.txt' must not linger after rollback: {entries:?}"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("Foo.txt")).unwrap(),
+        b"original-case-bytes"
+    );
+    assert_eq!(head_oid(dir.path()), c1);
+    assert!(dir.path().join("z_collide").is_dir());
+}
+
+#[test]
+fn rollback_journal_rejects_non_dir_and_symlink_or_junction_netground_paths() {
+    // 1. .netground as a regular file.
+    {
+        let dir = TempDir::new().unwrap();
+        let repo = init_repo(dir.path());
+        let c1 = commit_snapshot(
+            &repo,
+            "refs/heads/main",
+            &[("a.txt", b"v1")],
+            "c1",
+            &[],
+            true,
+        );
+        commit_snapshot(
+            &repo,
+            "refs/remotes/netground/main",
+            &[("a.txt", b"v2")],
+            "c2",
+            &[c1],
+            false,
+        );
+        std::fs::write(dir.path().join(".netground"), b"not-a-dir").unwrap();
+
+        let err = checkout_ref_safely(
+            dir.path(),
+            "refs/remotes/netground/main",
+            SafeCheckoutOptions {
+                require_fast_forward: true,
+                allow_unborn_head: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, VcsError::InvalidPath(_)),
+            "expected InvalidPath for non-dir .netground, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(".netground")).unwrap(),
+            b"not-a-dir"
+        );
+        assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"v1");
+        assert_eq!(head_oid(dir.path()), c1);
+    }
+
+    // 2. .netground/checkout-rollback as a regular file.
+    {
+        let dir = TempDir::new().unwrap();
+        let repo = init_repo(dir.path());
+        let c1 = commit_snapshot(
+            &repo,
+            "refs/heads/main",
+            &[("a.txt", b"v1")],
+            "c1",
+            &[],
+            true,
+        );
+        commit_snapshot(
+            &repo,
+            "refs/remotes/netground/main",
+            &[("a.txt", b"v2")],
+            "c2",
+            &[c1],
+            false,
+        );
+        std::fs::create_dir(dir.path().join(".netground")).unwrap();
+        std::fs::write(
+            dir.path().join(".netground").join("checkout-rollback"),
+            b"file-not-dir",
+        )
+        .unwrap();
+
+        let err = checkout_ref_safely(
+            dir.path(),
+            "refs/remotes/netground/main",
+            SafeCheckoutOptions {
+                require_fast_forward: true,
+                allow_unborn_head: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, VcsError::InvalidPath(_)),
+            "expected InvalidPath for non-dir checkout-rollback, got {err:?}"
+        );
+        assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"v1");
+        assert_eq!(head_oid(dir.path()), c1);
+    }
+
+    // 3. .netground and .netground/checkout-rollback as symlink/junction to outside dir.
+    #[cfg(any(windows, unix))]
+    {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let sentinel = outside.path().join("sentinel.txt");
+        std::fs::write(&sentinel, b"outside-must-survive").unwrap();
+
+        let repo = init_repo(dir.path());
+        let c1 = commit_snapshot(
+            &repo,
+            "refs/heads/main",
+            &[("a.txt", b"v1")],
+            "c1",
+            &[],
+            true,
+        );
+        commit_snapshot(
+            &repo,
+            "refs/remotes/netground/main",
+            &[("a.txt", b"v2")],
+            "c2",
+            &[c1],
+            false,
+        );
+
+        let ng_link = dir.path().join(".netground");
+        #[cfg(windows)]
+        let linked = try_create_windows_junction(&ng_link, outside.path());
+        #[cfg(unix)]
+        let linked = try_create_dir_symlink(&ng_link, outside.path());
+        if linked {
+            let err = checkout_ref_safely(
+                dir.path(),
+                "refs/remotes/netground/main",
+                SafeCheckoutOptions {
+                    require_fast_forward: true,
+                    allow_unborn_head: false,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, VcsError::InvalidPath(_)),
+                "expected InvalidPath for linked .netground, got {err:?}"
+            );
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"outside-must-survive");
+            assert_eq!(dir_entry_names(outside.path()), vec!["sentinel.txt"]);
+            assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"v1");
+            assert_eq!(head_oid(dir.path()), c1);
+            let _ = std::fs::remove_dir(&ng_link);
+
+            // Now link .netground/checkout-rollback instead.
+            std::fs::create_dir(&ng_link).unwrap();
+            let rb_link = ng_link.join("checkout-rollback");
+            #[cfg(windows)]
+            let rb_linked = try_create_windows_junction(&rb_link, outside.path());
+            #[cfg(unix)]
+            let rb_linked = try_create_dir_symlink(&rb_link, outside.path());
+            assert!(rb_linked, "failed to link checkout-rollback");
+
+            let err = checkout_ref_safely(
+                dir.path(),
+                "refs/remotes/netground/main",
+                SafeCheckoutOptions {
+                    require_fast_forward: true,
+                    allow_unborn_head: false,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, VcsError::InvalidPath(_)),
+                "expected InvalidPath for linked checkout-rollback, got {err:?}"
+            );
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"outside-must-survive");
+            assert_eq!(dir_entry_names(outside.path()), vec!["sentinel.txt"]);
+            assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"v1");
+            assert_eq!(head_oid(dir.path()), c1);
+            let _ = std::fs::remove_dir(&rb_link);
+        }
+    }
+}
+
+#[test]
+fn untracked_dir_file_ancestor_and_descendant_collisions_block_checkout() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_repo(dir.path());
+
+    let c1 = commit_snapshot(
+        &repo,
+        "refs/heads/main",
+        &[("base.txt", b"v1")],
+        "c1",
+        &[],
+        true,
+    );
+    commit_snapshot(
+        &repo,
+        "refs/remotes/netground/main",
+        &[
+            ("base.txt", b"v2"),
+            ("pkg/sub/file.rs", b"incoming"),
+            ("leaf", b"incoming-file"),
+        ],
+        "c2",
+        &[c1],
+        false,
+    );
+
+    // Ancestor-is-file ("pkg") and descendant-under-file ("leaf/child.txt") both collide.
+    write_worktree_file(dir.path(), "pkg", b"untracked-file-blocking-dir");
+    write_worktree_file(
+        dir.path(),
+        "leaf/child.txt",
+        b"untracked-child-blocking-file",
+    );
+    write_worktree_file(dir.path(), "unrelated.txt", b"ok");
+
+    let err = checkout_ref_safely(
+        dir.path(),
+        "refs/remotes/netground/main",
+        SafeCheckoutOptions {
+            require_fast_forward: true,
+            allow_unborn_head: false,
+        },
+    )
+    .unwrap_err();
+
+    match err {
+        VcsError::UntrackedCollision { paths } => {
+            assert_eq!(paths, vec!["leaf/child.txt".to_string(), "pkg".to_string()]);
+        }
+        other => panic!("expected UntrackedCollision, got {other:?}"),
+    }
+    assert_eq!(std::fs::read(dir.path().join("base.txt")).unwrap(), b"v1");
+    assert_eq!(head_oid(dir.path()), c1);
+}

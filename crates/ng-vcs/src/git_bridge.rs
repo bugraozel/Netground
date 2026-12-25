@@ -1,6 +1,6 @@
 //! Pure-Rust gitoxide bridge for deterministic object bundle export/import, ref updates, and checkout.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -290,10 +290,15 @@ pub fn checkout_ref_safely(
         .filter(|rel| !target_snapshot.files.contains_key(*rel))
         .cloned()
         .collect();
+    let to_remove_norm: HashSet<String> =
+        to_remove.iter().map(|rel| normalize_fs_key(rel)).collect();
     let to_write: Vec<(String, EntryKind, ObjectId)> = target_snapshot
         .files
         .iter()
-        .filter(|(rel, entry)| old_snapshot.files.get(*rel) != Some(*entry))
+        .filter(|(rel, entry)| {
+            old_snapshot.files.get(*rel) != Some(*entry)
+                || to_remove_norm.contains(&normalize_fs_key(rel))
+        })
         .map(|(rel, (kind, oid))| (rel.clone(), *kind, *oid))
         .collect();
 
@@ -404,16 +409,19 @@ pub fn restore_worktree_to_commit(
         }
     }
     let to_remove: Vec<String> = to_remove_set.into_iter().collect();
+    let to_remove_norm: HashSet<String> =
+        to_remove.iter().map(|rel| normalize_fs_key(rel)).collect();
 
     let object_hash = repo.object_hash();
     let mut to_write = Vec::new();
     for (rel, (kind, oid)) in &target_snapshot.files {
         let abs_path = workdir.join(rel_string_to_path(rel));
-        let needs_write = match std::fs::symlink_metadata(&abs_path) {
-            Ok(_) => is_worktree_file_modified(&repo, object_hash, &abs_path, *kind, *oid)?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
-            Err(err) => return Err(VcsError::Io(err)),
-        };
+        let needs_write = to_remove_norm.contains(&normalize_fs_key(rel))
+            || match std::fs::symlink_metadata(&abs_path) {
+                Ok(_) => is_worktree_file_modified(&repo, object_hash, &abs_path, *kind, *oid)?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Err(err) => return Err(VcsError::Io(err)),
+            };
         if needs_write {
             to_write.push((rel.clone(), *kind, *oid));
         }
@@ -500,38 +508,57 @@ fn is_ancestor(
     Ok(false)
 }
 
+fn normalize_fs_key(rel: &str) -> String {
+    #[cfg(windows)]
+    {
+        rel.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        rel.to_owned()
+    }
+}
+
 fn find_untracked_collisions(
     untracked: &[String],
     target_files: &BTreeMap<String, (EntryKind, ObjectId)>,
 ) -> Vec<String> {
+    if untracked.is_empty() || target_files.is_empty() {
+        return Vec::new();
+    }
+    let mut target_norm = HashSet::with_capacity(target_files.len());
+    let mut target_ancestors = HashSet::new();
+    for t in target_files.keys() {
+        let norm = normalize_fs_key(t);
+        let mut cursor = norm.as_str();
+        while let Some(slash) = cursor.rfind('/') {
+            let parent = &cursor[..slash];
+            if !target_ancestors.insert(parent.to_owned()) {
+                break;
+            }
+            cursor = parent;
+        }
+        target_norm.insert(norm);
+    }
+
     let mut collisions = BTreeSet::new();
     for u in untracked {
-        for t in target_files.keys() {
-            if paths_collide(u, t) {
+        let norm = normalize_fs_key(u);
+        if target_norm.contains(&norm) || target_ancestors.contains(&norm) {
+            collisions.insert(u.clone());
+            continue;
+        }
+        let mut cursor = norm.as_str();
+        while let Some(slash) = cursor.rfind('/') {
+            let parent = &cursor[..slash];
+            if target_norm.contains(parent) {
                 collisions.insert(u.clone());
                 break;
             }
+            cursor = parent;
         }
     }
     collisions.into_iter().collect()
-}
-
-fn paths_collide(a: &str, b: &str) -> bool {
-    #[cfg(windows)]
-    let (a_cmp, b_cmp) = (a.to_lowercase(), b.to_lowercase());
-    #[cfg(not(windows))]
-    let (a_cmp, b_cmp) = (a, b);
-    let a_s: &str = a_cmp.as_ref();
-    let b_s: &str = b_cmp.as_ref();
-    if a_s == b_s {
-        return true;
-    }
-    let (short, long) = if a_s.len() < b_s.len() {
-        (a_s, b_s)
-    } else {
-        (b_s, a_s)
-    };
-    long.starts_with(short) && long.as_bytes().get(short.len()) == Some(&b'/')
 }
 
 struct BackupEntry {
@@ -549,14 +576,67 @@ struct RollbackJournal {
     had_rollback_root: bool,
 }
 
+fn inspect_journal_dir(path: &Path, label: &str) -> Result<bool, VcsError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(VcsError::InvalidPath(format!(
+                    "refusing to use symlink or reparse point for {label}: {}",
+                    path.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(VcsError::InvalidPath(format!(
+                    "{label} exists and is not a directory: {}",
+                    path.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(VcsError::Io(err)),
+    }
+}
+
 impl RollbackJournal {
     fn create(workdir: &Path) -> Result<Self, VcsError> {
         let netground_dir = workdir.join(".netground");
+        let had_netground_dir = inspect_journal_dir(&netground_dir, ".netground")?;
+        if !had_netground_dir {
+            std::fs::create_dir(&netground_dir)?;
+        }
+
         let rollback_root = netground_dir.join("checkout-rollback");
-        let had_netground_dir = netground_dir.exists();
-        let had_rollback_root = rollback_root.exists();
+        let had_rollback_root =
+            match inspect_journal_dir(&rollback_root, ".netground/checkout-rollback") {
+                Ok(exists) => exists,
+                Err(err) => {
+                    if !had_netground_dir {
+                        let _ = std::fs::remove_dir(&netground_dir);
+                    }
+                    return Err(err);
+                }
+            };
+        if !had_rollback_root {
+            if let Err(err) = std::fs::create_dir(&rollback_root) {
+                if !had_netground_dir {
+                    let _ = std::fs::remove_dir(&netground_dir);
+                }
+                return Err(VcsError::Io(err));
+            }
+        }
+
         let dir = rollback_root.join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&dir)?;
+        if let Err(err) = std::fs::create_dir(&dir) {
+            if !had_rollback_root {
+                let _ = std::fs::remove_dir(&rollback_root);
+            }
+            if !had_netground_dir {
+                let _ = std::fs::remove_dir(&netground_dir);
+            }
+            return Err(VcsError::Io(err));
+        }
+
         Ok(Self {
             dir,
             rollback_root,
@@ -569,7 +649,11 @@ impl RollbackJournal {
 
 impl Drop for RollbackJournal {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if let Ok(meta) = std::fs::symlink_metadata(&self.dir) {
+            if !is_symlink_or_reparse_point(&meta) && meta.is_dir() {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
         if !self.had_rollback_root {
             let _ = std::fs::remove_dir(&self.rollback_root);
         }
@@ -591,36 +675,44 @@ fn apply_snapshot_and_advance_head(
     if !to_remove.is_empty() || !to_write.is_empty() {
         let journal = RollbackJournal::create(workdir)?;
         let mut backups: Vec<BackupEntry> = Vec::new();
-        let mut backed_up_paths: HashSet<PathBuf> = HashSet::new();
+        let mut backed_up_by_key: HashMap<String, PathBuf> = HashMap::new();
         let mut next_backup_idx = 0usize;
 
         for rel in to_remove {
             let rel_buf = rel_string_to_path(rel);
-            backup_regular_file(
-                workdir,
-                &rel_buf,
-                &journal.dir,
-                &mut next_backup_idx,
-                &mut backups,
-                &mut backed_up_paths,
-            )?;
-        }
-        for (rel, _, _) in to_write {
-            let rel_buf = rel_string_to_path(rel);
-            if backed_up_paths.contains(&rel_buf) {
+            let norm_key = normalize_fs_key(rel);
+            if backed_up_by_key.contains_key(&norm_key) {
                 continue;
             }
             backup_regular_file(
                 workdir,
                 &rel_buf,
+                norm_key,
                 &journal.dir,
                 &mut next_backup_idx,
                 &mut backups,
-                &mut backed_up_paths,
+                &mut backed_up_by_key,
+            )?;
+        }
+        for (rel, _, _) in to_write {
+            let rel_buf = rel_string_to_path(rel);
+            let norm_key = normalize_fs_key(rel);
+            if backed_up_by_key.contains_key(&norm_key) {
+                continue;
+            }
+            backup_regular_file(
+                workdir,
+                &rel_buf,
+                norm_key,
+                &journal.dir,
+                &mut next_backup_idx,
+                &mut backups,
+                &mut backed_up_by_key,
             )?;
         }
 
         let mut created_files: Vec<PathBuf> = Vec::new();
+        let mut written_case_variants: Vec<PathBuf> = Vec::new();
         let mut created_dirs: Vec<PathBuf> = Vec::new();
 
         let apply_result: Result<(), VcsError> = (|| {
@@ -645,14 +737,17 @@ fn apply_snapshot_and_advance_head(
                 let blob = repo
                     .find_blob(*oid)
                     .map_err(|e| VcsError::Git(e.to_string()))?;
-                let existed_as_file = backed_up_paths.contains(&rel_buf);
+                let norm_key = normalize_fs_key(rel);
+                let orig_backup_rel = backed_up_by_key.get(&norm_key);
                 let existed_at_all = match std::fs::symlink_metadata(&dest) {
                     Ok(_) => true,
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
                     Err(err) => return Err(VcsError::Io(err)),
                 };
-                if !existed_as_file && !existed_at_all {
+                if orig_backup_rel.is_none() && !existed_at_all {
                     created_files.push(rel_buf.clone());
+                } else if orig_backup_rel.is_some_and(|orig| orig != &rel_buf) {
+                    written_case_variants.push(rel_buf.clone());
                 }
                 std::fs::write(&dest, &blob.data)?;
                 #[cfg(unix)]
@@ -678,7 +773,11 @@ fn apply_snapshot_and_advance_head(
 
         if let Err(orig_err) = apply_result {
             let mut rollback_errors = Vec::new();
-            for rel_buf in created_files.iter().rev() {
+            for rel_buf in created_files
+                .iter()
+                .rev()
+                .chain(written_case_variants.iter().rev())
+            {
                 let dest = workdir.join(rel_buf);
                 if let Ok(meta) = std::fs::symlink_metadata(&dest) {
                     if !is_symlink_or_reparse_point(&meta) && meta.is_file() {
@@ -716,10 +815,11 @@ fn apply_snapshot_and_advance_head(
 fn backup_regular_file(
     workdir: &Path,
     rel_buf: &Path,
+    norm_key: String,
     journal_dir: &Path,
     next_idx: &mut usize,
     backups: &mut Vec<BackupEntry>,
-    backed_up_paths: &mut HashSet<PathBuf>,
+    backed_up_by_key: &mut HashMap<String, PathBuf>,
 ) -> Result<(), VcsError> {
     let dest = workdir.join(rel_buf);
     let meta = match std::fs::symlink_metadata(&dest) {
@@ -750,7 +850,7 @@ fn backup_regular_file(
         #[cfg(unix)]
         mode,
     });
-    backed_up_paths.insert(rel_buf.to_path_buf());
+    backed_up_by_key.insert(norm_key, rel_buf.to_path_buf());
     Ok(())
 }
 
