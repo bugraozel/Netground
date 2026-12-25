@@ -1286,3 +1286,125 @@ async fn get_commit_diff_handles_root_and_non_root_commits() {
     let second_diff = alice.get_commit_diff(repo_id, &second.commit_oid).unwrap();
     assert!(second_diff.contains("-first line\n+second line\n"));
 }
+
+#[tokio::test]
+async fn server_url_enforces_https_for_non_loopback_unless_config_opts_in() {
+    let tmp = TempDir::new().unwrap();
+    let (backend, _vault) = make_backend(tmp.path().join("desktop-data"));
+
+    // Loopback http:// and remote https:// succeed by default.
+    assert_eq!(
+        backend.set_server_url("http://127.0.0.1:8443/").unwrap(),
+        "http://127.0.0.1:8443"
+    );
+    assert_eq!(
+        backend.set_server_url("http://localhost:8443/").unwrap(),
+        "http://localhost:8443"
+    );
+    assert_eq!(
+        backend.set_server_url("http://[::1]:8443/").unwrap(),
+        "http://[::1]:8443"
+    );
+    assert_eq!(
+        backend.set_server_url("https://sync.team.dev/").unwrap(),
+        "https://sync.team.dev"
+    );
+
+    // Remote http:// and spoofing patterns fail closed by default.
+    for rejected in [
+        "http://sync.team.dev",
+        "http://192.168.1.50:8443",
+        "http://0.0.0.0:8443",
+        "http://127.0.0.1.evil.com:8443",
+        "http://localhost@evil.com:8443",
+        "https://sync.team.dev?a=1",
+    ] {
+        let err = backend.set_server_url(rejected).unwrap_err();
+        assert!(
+            matches!(err, DesktopBackendError::InvalidServerUrl(_)),
+            "expected InvalidServerUrl for {rejected:?}, got {err:?}"
+        );
+    }
+
+    let init_err = backend
+        .init_identity("http://192.168.1.50:8443", None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(init_err, DesktopBackendError::InvalidServerUrl(ref msg) if msg.contains("https://")),
+        "expected InvalidServerUrl requiring https://, got {init_err:?}"
+    );
+
+    // Unconfigured config.json containing a remote http:// URL fails closed.
+    let cfg_path = backend.data_dir().join("config.json");
+    std::fs::create_dir_all(backend.data_dir()).unwrap();
+    std::fs::write(&cfg_path, r#"{"server_url":"http://192.168.1.50:8443"}"#).unwrap();
+    assert!(matches!(
+        backend.server_url(),
+        Err(DesktopBackendError::InvalidServerUrl(_))
+    ));
+    assert_eq!(ng_desktop::read_server_config(backend.data_dir()), None);
+
+    // Explicit allow_insecure_http: true in config.json opts in cleanly.
+    std::fs::write(
+        &cfg_path,
+        r#"{"server_url":"http://192.168.1.50:8443/","allow_insecure_http":true}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        backend.server_url().unwrap().as_deref(),
+        Some("http://192.168.1.50:8443")
+    );
+    assert_eq!(
+        ng_desktop::read_server_config(backend.data_dir()),
+        Some(("http://192.168.1.50:8443".to_owned(), true))
+    );
+
+    // Re-saving the exact same opted-in remote http:// URL preserves allow_insecure_http: true.
+    assert_eq!(
+        backend.set_server_url("http://192.168.1.50:8443/").unwrap(),
+        "http://192.168.1.50:8443"
+    );
+    let same_cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+    assert_eq!(same_cfg["allow_insecure_http"], true);
+
+    // Opt-in MUST NOT be inherited by a different remote http:// host.
+    let diff_set_err = backend
+        .set_server_url("http://192.168.1.99:8443")
+        .unwrap_err();
+    assert!(
+        matches!(diff_set_err, DesktopBackendError::InvalidServerUrl(ref msg) if msg.contains("https://")),
+        "expected InvalidServerUrl for different remote http host, got {diff_set_err:?}"
+    );
+    let diff_init_err = backend
+        .init_identity("http://192.168.1.99:8443", None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(diff_init_err, DesktopBackendError::InvalidServerUrl(ref msg) if msg.contains("https://")),
+        "expected InvalidServerUrl on init_identity for different remote http host, got {diff_init_err:?}"
+    );
+
+    // Switching to https:// clears allow_insecure_http from config.json.
+    assert_eq!(
+        backend.set_server_url("https://sync.team.dev/").unwrap(),
+        "https://sync.team.dev"
+    );
+    let https_cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+    assert!(
+        https_cfg.get("allow_insecure_http").is_none(),
+        "expected allow_insecure_http to be cleared after switching to https://, got {https_cfg}"
+    );
+    assert_eq!(
+        ng_desktop::read_server_config(backend.data_dir()),
+        Some(("https://sync.team.dev".to_owned(), false))
+    );
+
+    // Switching back to the previously opted-in remote http:// URL is now rejected.
+    assert!(matches!(
+        backend.set_server_url("http://192.168.1.50:8443"),
+        Err(DesktopBackendError::InvalidServerUrl(_))
+    ));
+}

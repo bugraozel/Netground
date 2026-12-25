@@ -799,6 +799,183 @@ async fn chunk_epoch_mismatch_and_trailing_bytes_are_rejected() {
 }
 
 #[tokio::test]
+async fn safe_pull_blocks_dirty_worktree_and_diverged_history_while_updating_remote_ref() {
+    let server = Arc::new(RwLock::new(MockServerState::default()));
+    let a_dir = TempDir::new().unwrap();
+    let b_dir = TempDir::new().unwrap();
+    let repo_a = TempDir::new().unwrap();
+    let repo_b = TempDir::new().unwrap();
+
+    let alice = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        a_dir.path(),
+    );
+    let bob = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        b_dir.path(),
+    );
+
+    alice.init_identity(None).await.unwrap();
+    bob.init_identity(None).await.unwrap();
+
+    let info = alice
+        .init_repo(repo_a.path(), "safe-pull", RepoPolicy::default())
+        .await
+        .unwrap();
+    let bob_inv = bob.export_member_invite_bundle().unwrap();
+    alice
+        .invite_member(repo_a.path(), &bob_inv, Role::Member)
+        .await
+        .unwrap();
+
+    let c1 = commit_files(
+        repo_a.path(),
+        "refs/heads/main",
+        &[("shared.txt", b"v1"), ("old.txt", b"remove-me")],
+        "c1",
+        None,
+    );
+    alice.push(repo_a.path(), None).await.unwrap();
+
+    bob.clone_repo(info.repo_id, repo_b.path()).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo_b.path().join("shared.txt")).unwrap(),
+        "v1"
+    );
+
+    // Alice pushes c2 which updates shared.txt and removes old.txt (via fresh tree).
+    let repo_a_git = gix::open(repo_a.path()).unwrap();
+    let mut editor = repo_a_git.empty_tree().edit().unwrap();
+    let v2_blob = repo_a_git.write_blob(b"v2-from-alice").unwrap().detach();
+    let added_blob = repo_a_git.write_blob(b"new-from-alice").unwrap().detach();
+    editor
+        .upsert("shared.txt", EntryKind::Blob, v2_blob)
+        .unwrap();
+    editor
+        .upsert("added.txt", EntryKind::Blob, added_blob)
+        .unwrap();
+    let tree_c2 = editor.write().unwrap().detach();
+    let sig = gix::actor::Signature {
+        name: "Alice".into(),
+        email: "alice@netground.invalid".into(),
+        time: gix::date::Time {
+            seconds: 1_766_580_010,
+            offset: 0,
+        },
+    };
+    let mut tbuf = Default::default();
+    let sig_ref = sig.to_ref(&mut tbuf);
+    let c2 = repo_a_git
+        .commit_as(sig_ref, sig_ref, "refs/heads/main", "c2", tree_c2, vec![c1])
+        .unwrap()
+        .detach();
+    alice.push(repo_a.path(), None).await.unwrap();
+
+    // 1. Dirty local modification blocks pull and preserves local file.
+    std::fs::write(repo_b.path().join("shared.txt"), b"bob-unsaved-work").unwrap();
+    let dirty_err = bob.pull(repo_b.path()).await.unwrap_err();
+    assert!(
+        matches!(
+            dirty_err,
+            CoreError::Vcs(ng_vcs::VcsError::DirtyWorktree { .. })
+        ),
+        "expected DirtyWorktree, got {dirty_err:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_b.path().join("shared.txt")).unwrap(),
+        "bob-unsaved-work"
+    );
+    assert!(!repo_b.path().join("added.txt").exists());
+    // Remote tracking ref was safely updated without touching local HEAD.
+    let bob_git = gix::open(repo_b.path()).unwrap();
+    assert_eq!(bob_git.head_id().unwrap().detach(), c1);
+    assert_eq!(
+        bob_git
+            .find_reference("refs/remotes/netground/main")
+            .unwrap()
+            .id()
+            .detach(),
+        c2
+    );
+
+    // 2. Clean untracked collision blocks pull and preserves untracked file.
+    std::fs::write(repo_b.path().join("shared.txt"), b"v1").unwrap();
+    std::fs::write(repo_b.path().join("added.txt"), b"bob-untracked").unwrap();
+    let col_err = bob.pull(repo_b.path()).await.unwrap_err();
+    assert!(
+        matches!(
+            col_err,
+            CoreError::Vcs(ng_vcs::VcsError::UntrackedCollision { .. })
+        ),
+        "expected UntrackedCollision, got {col_err:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_b.path().join("added.txt")).unwrap(),
+        "bob-untracked"
+    );
+    assert_eq!(bob_git.head_id().unwrap().detach(), c1);
+
+    // 3. Remove colliding untracked file -> clean fast-forward pull updates, adds, removes, and advances HEAD.
+    std::fs::remove_file(repo_b.path().join("added.txt")).unwrap();
+    let pulled = bob.pull(repo_b.path()).await.unwrap();
+    assert_eq!(pulled.checked_out_commit, Some(c2.to_hex().to_string()));
+    assert_eq!(
+        std::fs::read_to_string(repo_b.path().join("shared.txt")).unwrap(),
+        "v2-from-alice"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_b.path().join("added.txt")).unwrap(),
+        "new-from-alice"
+    );
+    assert!(!repo_b.path().join("old.txt").exists());
+    assert_eq!(bob_git.head_id().unwrap().detach(), c2);
+
+    // 4. Diverged local commit blocks pull with NonFastForward, keeps local HEAD/files, updates remote tracking ref.
+    let _bob_div = commit_files(
+        repo_b.path(),
+        "refs/heads/main",
+        &[("shared.txt", b"bob-diverged")],
+        "bob diverged",
+        Some(c2),
+    );
+    let alice_div = commit_files(
+        repo_a.path(),
+        "refs/heads/main",
+        &[("shared.txt", b"alice-diverged")],
+        "alice diverged",
+        Some(c2),
+    );
+    alice.push(repo_a.path(), None).await.unwrap();
+
+    let nff_err = bob.pull(repo_b.path()).await.unwrap_err();
+    assert!(
+        matches!(
+            nff_err,
+            CoreError::Vcs(ng_vcs::VcsError::NonFastForward { .. })
+        ),
+        "expected NonFastForward, got {nff_err:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_b.path().join("shared.txt")).unwrap(),
+        "bob-diverged"
+    );
+    let bob_git_after = gix::open(repo_b.path()).unwrap();
+    assert_ne!(bob_git_after.head_id().unwrap().detach(), alice_div);
+    assert_eq!(
+        bob_git_after
+            .find_reference("refs/remotes/netground/main")
+            .unwrap()
+            .id()
+            .detach(),
+        alice_div
+    );
+}
+
+#[tokio::test]
 async fn export_cold_backup_verifies_chunk_aead_and_does_not_desync_local_pin() {
     let server = Arc::new(RwLock::new(MockServerState::default()));
     let a_dir = TempDir::new().unwrap();
@@ -1570,4 +1747,1279 @@ async fn update_repo_policy_patch_syncs_remote_before_applying_and_preserves_str
             .unwrap()
             .strict_human_presence
     );
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn assert_no_leaks(label: &str, bytes: &[u8], forbidden_needles: &[Vec<u8>]) {
+    for needle in forbidden_needles {
+        assert!(
+            !contains_bytes(bytes, needle),
+            "{label} leaked forbidden bytes ({} bytes, preview {:?})",
+            needle.len(),
+            String::from_utf8_lossy(needle)
+        );
+    }
+}
+
+fn scan_git_objects_for_leaks(repo_path: &Path, forbidden_needles: &[Vec<u8>]) {
+    let repo = gix::open(repo_path).expect("open cloned repo");
+    let iter = repo.objects.iter().expect("iter git objects");
+    for oid_res in iter {
+        let oid = oid_res.expect("read object id");
+        let obj = repo.find_object(oid).expect("find object");
+        assert_no_leaks(
+            &format!("object {}", oid.to_hex()),
+            &obj.data,
+            forbidden_needles,
+        );
+        let oid_hex = oid.to_hex().to_string();
+        assert_no_leaks(
+            &format!("object id hex {oid_hex}"),
+            oid_hex.as_bytes(),
+            forbidden_needles,
+        );
+        assert_no_leaks(
+            &format!("object id raw {oid_hex}"),
+            oid.as_bytes(),
+            forbidden_needles,
+        );
+    }
+
+    let objects_dir = repo_path.join(".git").join("objects");
+    if objects_dir.is_dir() {
+        let mut stack = vec![objects_dir];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let raw = std::fs::read(&path).unwrap();
+                    assert_no_leaks(
+                        &format!("raw object file {}", path.display()),
+                        &raw,
+                        forbidden_needles,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn decrypt_server_packs_for_bob(
+    server: &Arc<RwLock<MockServerState>>,
+    repo_id: Uuid,
+    bob_vault: &Arc<MemoryVault>,
+) -> (Vec<Vec<u8>>, ng_vcs::ManifestPayload) {
+    let bob_dev = bob_vault.load_device_identity().unwrap().unwrap();
+    let st = server.read().unwrap();
+    let epochs = &st.epochs[&repo_id];
+    let latest_epoch = epochs.last().unwrap();
+    let (vcs_key, _soc_key, vcs_hist, _soc_hist) =
+        unwrap_epoch_keys_for_member(latest_epoch, &bob_dev.kem).unwrap();
+    assert!(
+        vcs_hist.is_empty(),
+        "FreshBaseline member must not receive prior VCS epoch keys"
+    );
+    let mut vcs_keys = HashMap::new();
+    vcs_keys.insert(vcs_key.epoch, vcs_key);
+    let manifest = st.manifests[&repo_id].last().unwrap().clone();
+    let author_epoch = epochs.iter().find(|e| e.epoch == manifest.epoch).unwrap();
+    let member = author_epoch
+        .members
+        .iter()
+        .find(|m| m.user_pubkey_hash == manifest.author_pubkey_hash)
+        .unwrap();
+    let payload =
+        ng_vcs::verify_and_decrypt_manifest(&manifest, &vcs_keys, &member.devices[0].signing_vk)
+            .unwrap();
+    let mut chunk_map = HashMap::new();
+    for ((rid, bid), chunk) in &st.blobs {
+        if *rid == repo_id {
+            chunk_map.insert(*bid, chunk.clone());
+        }
+    }
+    let mut packs = Vec::new();
+    for pack in &payload.pack_manifest {
+        packs.push(
+            ng_vcs::decrypt_and_join_pack(repo_id, &vcs_keys, &pack.chunk_ids, &chunk_map).unwrap(),
+        );
+    }
+    (packs, payload)
+}
+
+#[tokio::test]
+async fn fresh_baseline_hides_prior_git_history() {
+    let server = Arc::new(RwLock::new(MockServerState::default()));
+    let a_dir = TempDir::new().unwrap();
+    let b_dir = TempDir::new().unwrap();
+    let repo_a = TempDir::new().unwrap();
+    let repo_b = TempDir::new().unwrap();
+    let repo_b2 = TempDir::new().unwrap();
+
+    let bob_vault = Arc::new(MemoryVault::default());
+    let alice = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        a_dir.path(),
+    );
+    let bob = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::clone(&bob_vault) as Arc<dyn SecretVault>,
+        Arc::new(AllowAllGate),
+        b_dir.path(),
+    );
+    alice.init_identity(None).await.unwrap();
+    bob.init_identity(None).await.unwrap();
+
+    let info = alice
+        .init_repo(repo_a.path(), "secret-history-repo", RepoPolicy::default())
+        .await
+        .unwrap();
+
+    // Commit 1: secret file + secret commit message + custom author.
+    let secret_payload = b"TOP_SECRET_PRE_BASELINE_PAYLOAD";
+    let c1 = {
+        let repo = gix::open(repo_a.path()).unwrap();
+        let mut editor = repo.empty_tree().edit().unwrap();
+        let secret_blob = repo.write_blob(secret_payload).unwrap().detach();
+        let app_blob = repo
+            .write_blob(b"pub fn v() -> u32 { 1 }\n")
+            .unwrap()
+            .detach();
+        editor
+            .upsert("secret.txt", EntryKind::Blob, secret_blob)
+            .unwrap();
+        editor.upsert("app.rs", EntryKind::Blob, app_blob).unwrap();
+        let tree_id = editor.write().unwrap().detach();
+        let sig = gix::actor::Signature {
+            name: "Alice Secret".into(),
+            email: "alice.secret@corp.invalid".into(),
+            time: gix::date::Time {
+                seconds: 1_766_580_000,
+                offset: 0,
+            },
+        };
+        let mut tbuf = Default::default();
+        let sig_ref = sig.to_ref(&mut tbuf);
+        let oid = repo
+            .commit_as(
+                sig_ref,
+                sig_ref,
+                "refs/heads/main",
+                "SECRET_MSG_V1 add top secret",
+                tree_id,
+                std::iter::empty::<gix::ObjectId>(),
+            )
+            .unwrap()
+            .detach();
+        std::fs::write(repo_a.path().join("secret.txt"), secret_payload).unwrap();
+        std::fs::write(repo_a.path().join("app.rs"), b"pub fn v() -> u32 { 1 }\n").unwrap();
+        // Also attach a tag and legacy branch pointing at commit 1.
+        repo.edit_references_as(
+            [
+                gix::refs::transaction::RefEdit::update(
+                    gix::refs::FullName::try_from("refs/tags/v0-secret").unwrap(),
+                    oid,
+                    gix::refs::transaction::PreviousValue::Any,
+                    "tag secret commit",
+                ),
+                gix::refs::transaction::RefEdit::update(
+                    gix::refs::FullName::try_from("refs/heads/legacy").unwrap(),
+                    oid,
+                    gix::refs::transaction::PreviousValue::Any,
+                    "legacy branch",
+                ),
+            ],
+            Some(sig_ref),
+        )
+        .unwrap();
+        oid
+    };
+
+    // Commit 2: edit app.rs (secret.txt still present).
+    let c2 = commit_files(
+        repo_a.path(),
+        "refs/heads/main",
+        &[("app.rs", b"pub fn v() -> u32 { 2 }\n")],
+        "SECRET_MSG_V2 update app",
+        Some(c1),
+    );
+
+    // Commit 3: delete secret.txt (fresh tree containing only app.rs).
+    let c3 = {
+        let repo = gix::open(repo_a.path()).unwrap();
+        let mut editor = repo.empty_tree().edit().unwrap();
+        let app_blob = repo
+            .write_blob(b"pub fn v() -> u32 { 2 }\n")
+            .unwrap()
+            .detach();
+        editor.upsert("app.rs", EntryKind::Blob, app_blob).unwrap();
+        let tree_id = editor.write().unwrap().detach();
+        let sig = gix::actor::Signature {
+            name: "Alice Secret".into(),
+            email: "alice.secret@corp.invalid".into(),
+            time: gix::date::Time {
+                seconds: 1_766_580_020,
+                offset: 0,
+            },
+        };
+        let mut tbuf = Default::default();
+        let sig_ref = sig.to_ref(&mut tbuf);
+        let oid = repo
+            .commit_as(
+                sig_ref,
+                sig_ref,
+                "refs/heads/main",
+                "SECRET_MSG_V3 delete secret",
+                tree_id,
+                [c2],
+            )
+            .unwrap()
+            .detach();
+        std::fs::remove_file(repo_a.path().join("secret.txt")).unwrap();
+        std::fs::write(repo_a.path().join("app.rs"), b"pub fn v() -> u32 { 2 }\n").unwrap();
+        oid
+    };
+
+    // Point HEAD explicitly at refs/heads/main.
+    std::fs::write(repo_a.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    alice.push(repo_a.path(), None).await.unwrap();
+
+    // Switch to FreshBaseline and invite Bob (rotates to epoch 1, then epoch 2).
+    let fresh_policy = RepoPolicy {
+        code_history: CodeHistoryPolicy::FreshBaseline,
+        social_history: SocialHistoryPolicy::FromJoin,
+        strict_human_presence: false,
+    };
+    let e1 = alice
+        .update_repo_policy(repo_a.path(), fresh_policy)
+        .await
+        .unwrap();
+    assert_eq!(e1, 1);
+    let bob_inv = bob.export_member_invite_bundle().unwrap();
+    let e2 = alice
+        .invite_member(repo_a.path(), &bob_inv, Role::Member)
+        .await
+        .unwrap();
+    assert_eq!(e2, 2);
+
+    let forbidden: Vec<Vec<u8>> = vec![
+        secret_payload.to_vec(),
+        b"SECRET_MSG_V1".to_vec(),
+        b"SECRET_MSG_V2".to_vec(),
+        b"SECRET_MSG_V3".to_vec(),
+        b"alice.secret@corp.invalid".to_vec(),
+        c1.to_hex().to_string().into_bytes(),
+        c2.to_hex().to_string().into_bytes(),
+        c3.to_hex().to_string().into_bytes(),
+        c1.as_bytes().to_vec(),
+        c2.as_bytes().to_vec(),
+        c3.as_bytes().to_vec(),
+    ];
+
+    // Bob clones the repo.
+    let pulled = bob.clone_repo(info.repo_id, repo_b.path()).await.unwrap();
+    assert_eq!(pulled.fetch.epoch, 2);
+    assert_eq!(
+        std::fs::read_to_string(repo_b.path().join("app.rs")).unwrap(),
+        "pub fn v() -> u32 { 2 }\n"
+    );
+    assert!(!repo_b.path().join("secret.txt").exists());
+
+    // Bob's commit history must contain exactly 1 parentless orphan commit with neutral metadata.
+    let bob_history = ng_vcs::list_commit_history(repo_b.path(), None, 50).unwrap();
+    assert_eq!(
+        bob_history.len(),
+        1,
+        "expected exactly 1 orphan commit, got {bob_history:?}"
+    );
+    assert!(bob_history[0].parents.is_empty());
+    assert_eq!(bob_history[0].author_name, "Netground Baseline");
+    assert_eq!(bob_history[0].author_email, "baseline@netground.local");
+    assert_eq!(bob_history[0].message_summary, "Fresh baseline snapshot");
+
+    // No old tags or branches in Bob's repo.
+    let bob_git = gix::open(repo_b.path()).unwrap();
+    assert!(bob_git
+        .try_find_reference("refs/tags/v0-secret")
+        .unwrap()
+        .is_none());
+    assert!(bob_git
+        .try_find_reference("refs/heads/legacy")
+        .unwrap()
+        .is_none());
+    assert!(bob_git
+        .try_find_reference("refs/remotes/netground/legacy")
+        .unwrap()
+        .is_none());
+
+    // Zero occurrences of secret payload, commit messages, author, or old OIDs in packs & .git/objects.
+    let (packs, payload) = decrypt_server_packs_for_bob(&server, info.repo_id, &bob_vault);
+    assert_eq!(payload.refs.len(), 1);
+    assert!(payload.refs.contains_key("refs/heads/main"));
+    for (idx, pack) in packs.iter().enumerate() {
+        assert_no_leaks(&format!("decrypted pack {idx}"), pack, &forbidden);
+    }
+    scan_git_objects_for_leaks(repo_b.path(), &forbidden);
+
+    // Alice's own local Git repo must remain completely unmutated (3 commits + tag + legacy branch).
+    let alice_history = ng_vcs::list_commit_history(repo_a.path(), None, 50).unwrap();
+    assert_eq!(alice_history.len(), 3);
+    assert_eq!(alice_history[0].oid, c3.to_hex().to_string());
+    let alice_git = gix::open(repo_a.path()).unwrap();
+    assert!(alice_git
+        .try_find_reference("refs/tags/v0-secret")
+        .unwrap()
+        .is_some());
+    assert!(alice_git
+        .try_find_reference("refs/heads/legacy")
+        .unwrap()
+        .is_some());
+
+    // Subsequent Alice fetch + no-op push must NOT leak old history back into epoch 2.
+    let seq_before = alice.repo_info(repo_a.path()).unwrap().manifest_seq;
+    alice.fetch(repo_a.path()).await.unwrap();
+    let noop_receipt = alice.push(repo_a.path(), None).await.unwrap();
+    assert_eq!(noop_receipt.manifest_seq, seq_before);
+    let (packs_after_noop, _) = decrypt_server_packs_for_bob(&server, info.repo_id, &bob_vault);
+    for (idx, pack) in packs_after_noop.iter().enumerate() {
+        assert_no_leaks(&format!("post-noop pack {idx}"), pack, &forbidden);
+    }
+
+    // Subsequent Alice commit c4 on top of full local history + push must refuse NonFastForward
+    // instead of silently overwriting O1 (and must NOT leak c1/c2/c3 into epoch 2).
+    let _c4 = commit_files(
+        repo_a.path(),
+        "refs/heads/main",
+        &[("app.rs", b"pub fn v() -> u32 { 3 }\n")],
+        "SECRET_MSG_V4 post baseline edit",
+        Some(c3),
+    );
+    let err = alice.push(repo_a.path(), None).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Vcs(ng_vcs::VcsError::NonFastForward { .. })),
+        "expected NonFastForward, got {err:?}"
+    );
+    let (packs_after_c4, _) = decrypt_server_packs_for_bob(&server, info.repo_id, &bob_vault);
+    for (idx, pack) in packs_after_c4.iter().enumerate() {
+        assert_no_leaks(&format!("post-c4 pack {idx}"), pack, &forbidden);
+    }
+    bob.clone_repo(info.repo_id, repo_b2.path()).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo_b2.path().join("app.rs")).unwrap(),
+        "pub fn v() -> u32 { 2 }\n"
+    );
+    assert!(!repo_b2.path().join("secret.txt").exists());
+    let bob2_history = ng_vcs::list_commit_history(repo_b2.path(), None, 50).unwrap();
+    assert_eq!(bob2_history.len(), 1);
+    assert!(bob2_history[0].parents.is_empty());
+    scan_git_objects_for_leaks(repo_b2.path(), &forbidden);
+}
+
+#[tokio::test]
+async fn fresh_baseline_refuses_admin_overwrite_of_member_commit() {
+    let server = Arc::new(RwLock::new(MockServerState::default()));
+    let a_dir = TempDir::new().unwrap();
+    let b_dir = TempDir::new().unwrap();
+    let c_dir = TempDir::new().unwrap();
+    let repo_a = TempDir::new().unwrap();
+    let repo_b = TempDir::new().unwrap();
+    let repo_c = TempDir::new().unwrap();
+
+    let bob_vault = Arc::new(MemoryVault::default());
+    let alice = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        a_dir.path(),
+    );
+    let bob = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::clone(&bob_vault) as Arc<dyn SecretVault>,
+        Arc::new(AllowAllGate),
+        b_dir.path(),
+    );
+    let carol = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        c_dir.path(),
+    );
+    alice.init_identity(None).await.unwrap();
+    bob.init_identity(None).await.unwrap();
+    carol.init_identity(None).await.unwrap();
+
+    let fresh_policy = RepoPolicy {
+        code_history: CodeHistoryPolicy::FreshBaseline,
+        social_history: SocialHistoryPolicy::FromJoin,
+        strict_human_presence: false,
+    };
+    let info = alice
+        .init_repo(repo_a.path(), "no-clobber", RepoPolicy::default())
+        .await
+        .unwrap();
+
+    let c1 = commit_files(
+        repo_a.path(),
+        "refs/heads/main",
+        &[
+            ("secret.txt", b"TOP_SECRET_NO_CLOBBER"),
+            ("app.rs", b"pub fn a() -> u32 { 1 }\n"),
+        ],
+        "add secret",
+        None,
+    );
+    let c2 = {
+        let repo = gix::open(repo_a.path()).unwrap();
+        let mut editor = repo.empty_tree().edit().unwrap();
+        let app_blob = repo
+            .write_blob(b"pub fn a() -> u32 { 2 }\n")
+            .unwrap()
+            .detach();
+        editor.upsert("app.rs", EntryKind::Blob, app_blob).unwrap();
+        let tree_id = editor.write().unwrap().detach();
+        let sig = gix::actor::Signature {
+            name: "Alice".into(),
+            email: "alice@netground.invalid".into(),
+            time: gix::date::Time {
+                seconds: 1_766_580_010,
+                offset: 0,
+            },
+        };
+        let mut tbuf = Default::default();
+        let sig_ref = sig.to_ref(&mut tbuf);
+        let oid = repo
+            .commit_as(
+                sig_ref,
+                sig_ref,
+                "refs/heads/main",
+                "delete secret",
+                tree_id,
+                [c1],
+            )
+            .unwrap()
+            .detach();
+        std::fs::remove_file(repo_a.path().join("secret.txt")).unwrap();
+        std::fs::write(repo_a.path().join("app.rs"), b"pub fn a() -> u32 { 2 }\n").unwrap();
+        oid
+    };
+    std::fs::write(repo_a.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    alice.push(repo_a.path(), None).await.unwrap();
+
+    alice
+        .update_repo_policy(repo_a.path(), fresh_policy)
+        .await
+        .unwrap();
+    let bob_inv = bob.export_member_invite_bundle().unwrap();
+    let carol_inv = carol.export_member_invite_bundle().unwrap();
+    alice
+        .invite_member(repo_a.path(), &bob_inv, Role::Member)
+        .await
+        .unwrap();
+    alice
+        .invite_member(repo_a.path(), &carol_inv, Role::Member)
+        .await
+        .unwrap();
+
+    // Bob clones O1, commits B1 on top of O1, and pushes B1 cleanly.
+    let pulled = bob.clone_repo(info.repo_id, repo_b.path()).await.unwrap();
+    let o1_oid = gix::ObjectId::from_hex(pulled.checked_out_commit.unwrap().as_bytes()).unwrap();
+    let b1 = commit_files(
+        repo_b.path(),
+        "refs/heads/main",
+        &[("bob.rs", b"pub fn bob() -> bool { true }\n")],
+        "bob feature",
+        Some(o1_oid),
+    );
+    let bob_push = bob.push(repo_b.path(), None).await.unwrap();
+    let seq_with_b1 = bob_push.manifest_seq;
+
+    // Alice fetches B1 (still on local full-history c2, no new commits) and tries to push -> NonFastForward.
+    alice.fetch(repo_a.path()).await.unwrap();
+    let err = alice.push(repo_a.path(), None).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Vcs(ng_vcs::VcsError::NonFastForward { .. })),
+        "expected NonFastForward when Alice has no new commits behind B1, got {err:?}"
+    );
+    assert_eq!(
+        server.read().unwrap().manifests[&info.repo_id]
+            .last()
+            .unwrap()
+            .seq,
+        seq_with_b1
+    );
+
+    // Alice commits c3 on top of c2 and tries to push -> still NonFastForward; B1 untouched.
+    let c3 = commit_files(
+        repo_a.path(),
+        "refs/heads/main",
+        &[("alice.rs", b"pub fn alice() {}\n")],
+        "alice divergent commit",
+        Some(c2),
+    );
+    let err2 = alice.push(repo_a.path(), None).await.unwrap_err();
+    assert!(
+        matches!(
+            err2,
+            CoreError::Vcs(ng_vcs::VcsError::NonFastForward { .. })
+        ),
+        "expected NonFastForward when Alice diverges from B1, got {err2:?}"
+    );
+    assert_eq!(
+        server.read().unwrap().manifests[&info.repo_id]
+            .last()
+            .unwrap()
+            .seq,
+        seq_with_b1
+    );
+
+    // Carol clones and sees Bob's B1 intact (app.rs + bob.rs, no alice.rs, no secret history).
+    let carol_pulled = carol.clone_repo(info.repo_id, repo_c.path()).await.unwrap();
+    assert_eq!(
+        carol_pulled.checked_out_commit,
+        Some(b1.to_hex().to_string())
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_c.path().join("app.rs")).unwrap(),
+        "pub fn a() -> u32 { 2 }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_c.path().join("bob.rs")).unwrap(),
+        "pub fn bob() -> bool { true }\n"
+    );
+    assert!(!repo_c.path().join("alice.rs").exists());
+
+    let forbidden = vec![
+        b"TOP_SECRET_NO_CLOBBER".to_vec(),
+        c1.to_hex().to_string().into_bytes(),
+        c2.to_hex().to_string().into_bytes(),
+        c3.to_hex().to_string().into_bytes(),
+        c1.as_bytes().to_vec(),
+        c2.as_bytes().to_vec(),
+        c3.as_bytes().to_vec(),
+    ];
+    let (packs, _) = decrypt_server_packs_for_bob(&server, info.repo_id, &bob_vault);
+    for (idx, pack) in packs.iter().enumerate() {
+        assert_no_leaks(&format!("pack {idx}"), pack, &forbidden);
+    }
+    scan_git_objects_for_leaks(repo_c.path(), &forbidden);
+}
+
+#[tokio::test]
+async fn fresh_baseline_empty_remote_refs_still_exports_orphan() {
+    let server = Arc::new(RwLock::new(MockServerState::default()));
+    let a_dir = TempDir::new().unwrap();
+    let b_dir = TempDir::new().unwrap();
+    let bob_vault = Arc::new(MemoryVault::default());
+    let alice = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        a_dir.path(),
+    );
+    let bob = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::clone(&bob_vault) as Arc<dyn SecretVault>,
+        Arc::new(AllowAllGate),
+        b_dir.path(),
+    );
+    alice.init_identity(None).await.unwrap();
+    bob.init_identity(None).await.unwrap();
+    let bob_inv = bob.export_member_invite_bundle().unwrap();
+
+    let fresh_policy = RepoPolicy {
+        code_history: CodeHistoryPolicy::FreshBaseline,
+        social_history: SocialHistoryPolicy::FromJoin,
+        strict_human_presence: false,
+    };
+
+    // Subcase A: unborn repo rotated to FreshBaseline (manifest has refs: {}), then 3 commits + push.
+    let repo_a = TempDir::new().unwrap();
+    let repo_b = TempDir::new().unwrap();
+    let info_a = alice
+        .init_repo(repo_a.path(), "empty-refs-baseline", RepoPolicy::default())
+        .await
+        .unwrap();
+    alice.push(repo_a.path(), None).await.unwrap();
+    alice
+        .update_repo_policy(repo_a.path(), fresh_policy)
+        .await
+        .unwrap();
+    alice
+        .invite_member(repo_a.path(), &bob_inv, Role::Member)
+        .await
+        .unwrap();
+
+    let secret_a = b"TOP_SECRET_EMPTY_START";
+    let c1 = commit_files(
+        repo_a.path(),
+        "refs/heads/main",
+        &[("secret.txt", secret_a), ("main.rs", b"fn main() {}\n")],
+        "SECRET_EMPTY_1",
+        None,
+    );
+    let c2 = commit_files(
+        repo_a.path(),
+        "refs/heads/main",
+        &[("main.rs", b"fn main() { println!(\"ok\"); }\n")],
+        "SECRET_EMPTY_2",
+        Some(c1),
+    );
+    let c3 = {
+        let repo = gix::open(repo_a.path()).unwrap();
+        let mut editor = repo.empty_tree().edit().unwrap();
+        let main_blob = repo
+            .write_blob(b"fn main() { println!(\"ok\"); }\n")
+            .unwrap()
+            .detach();
+        editor
+            .upsert("main.rs", EntryKind::Blob, main_blob)
+            .unwrap();
+        let tree_id = editor.write().unwrap().detach();
+        let sig = gix::actor::Signature {
+            name: "Alice".into(),
+            email: "alice@local".into(),
+            time: gix::date::Time {
+                seconds: 1_766_580_020,
+                offset: 0,
+            },
+        };
+        let mut tbuf = Default::default();
+        let sig_ref = sig.to_ref(&mut tbuf);
+        let oid = repo
+            .commit_as(
+                sig_ref,
+                sig_ref,
+                "refs/heads/main",
+                "SECRET_EMPTY_3",
+                tree_id,
+                [c2],
+            )
+            .unwrap()
+            .detach();
+        std::fs::remove_file(repo_a.path().join("secret.txt")).unwrap();
+        oid
+    };
+    std::fs::write(repo_a.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    alice.push(repo_a.path(), None).await.unwrap();
+
+    let forbidden_a = vec![
+        secret_a.to_vec(),
+        b"SECRET_EMPTY_1".to_vec(),
+        b"SECRET_EMPTY_2".to_vec(),
+        b"SECRET_EMPTY_3".to_vec(),
+        c1.to_hex().to_string().into_bytes(),
+        c2.to_hex().to_string().into_bytes(),
+        c3.to_hex().to_string().into_bytes(),
+        c1.as_bytes().to_vec(),
+        c2.as_bytes().to_vec(),
+        c3.as_bytes().to_vec(),
+    ];
+    bob.clone_repo(info_a.repo_id, repo_b.path()).await.unwrap();
+    let hist_a = ng_vcs::list_commit_history(repo_b.path(), None, 10).unwrap();
+    assert_eq!(hist_a.len(), 1);
+    assert!(hist_a[0].parents.is_empty());
+    assert_eq!(hist_a[0].author_name, "Netground Baseline");
+    assert!(!repo_b.path().join("secret.txt").exists());
+    let (packs_a, _) = decrypt_server_packs_for_bob(&server, info_a.repo_id, &bob_vault);
+    for (idx, pack) in packs_a.iter().enumerate() {
+        assert_no_leaks(&format!("subcase-a pack {idx}"), pack, &forbidden_a);
+    }
+    scan_git_objects_for_leaks(repo_b.path(), &forbidden_a);
+
+    // Subcase B: brand-new FreshBaseline repo (prev_refs == None) with 3 local commits before initial push.
+    let repo_a2 = TempDir::new().unwrap();
+    let repo_b2 = TempDir::new().unwrap();
+    let info_b = alice
+        .init_repo(repo_a2.path(), "initial-push-baseline", fresh_policy)
+        .await
+        .unwrap();
+    alice
+        .invite_member(repo_a2.path(), &bob_inv, Role::Member)
+        .await
+        .unwrap();
+    let secret_b = b"TOP_SECRET_NO_PRIOR_MANIFEST";
+    let d1 = commit_files(
+        repo_a2.path(),
+        "refs/heads/main",
+        &[("secret.txt", secret_b), ("lib.rs", b"pub fn x() {}\n")],
+        "SECRET_INIT_1",
+        None,
+    );
+    let d2 = {
+        let repo = gix::open(repo_a2.path()).unwrap();
+        let mut editor = repo.empty_tree().edit().unwrap();
+        let lib_blob = repo.write_blob(b"pub fn x() {}\n").unwrap().detach();
+        editor.upsert("lib.rs", EntryKind::Blob, lib_blob).unwrap();
+        let tree_id = editor.write().unwrap().detach();
+        let sig = gix::actor::Signature {
+            name: "Alice".into(),
+            email: "alice@local".into(),
+            time: gix::date::Time {
+                seconds: 1_766_580_030,
+                offset: 0,
+            },
+        };
+        let mut tbuf = Default::default();
+        let sig_ref = sig.to_ref(&mut tbuf);
+        let oid = repo
+            .commit_as(
+                sig_ref,
+                sig_ref,
+                "refs/heads/main",
+                "SECRET_INIT_2",
+                tree_id,
+                [d1],
+            )
+            .unwrap()
+            .detach();
+        std::fs::remove_file(repo_a2.path().join("secret.txt")).unwrap();
+        oid
+    };
+    std::fs::write(repo_a2.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    alice.push(repo_a2.path(), None).await.unwrap();
+
+    let forbidden_b = vec![
+        secret_b.to_vec(),
+        b"SECRET_INIT_1".to_vec(),
+        b"SECRET_INIT_2".to_vec(),
+        d1.to_hex().to_string().into_bytes(),
+        d2.to_hex().to_string().into_bytes(),
+        d1.as_bytes().to_vec(),
+        d2.as_bytes().to_vec(),
+    ];
+    bob.clone_repo(info_b.repo_id, repo_b2.path())
+        .await
+        .unwrap();
+    let hist_b = ng_vcs::list_commit_history(repo_b2.path(), None, 10).unwrap();
+    assert_eq!(hist_b.len(), 1);
+    assert!(hist_b[0].parents.is_empty());
+    assert_eq!(hist_b[0].author_name, "Netground Baseline");
+    assert!(!repo_b2.path().join("secret.txt").exists());
+    let (packs_b, _) = decrypt_server_packs_for_bob(&server, info_b.repo_id, &bob_vault);
+    for (idx, pack) in packs_b.iter().enumerate() {
+        assert_no_leaks(&format!("subcase-b pack {idx}"), pack, &forbidden_b);
+    }
+    scan_git_objects_for_leaks(repo_b2.path(), &forbidden_b);
+}
+
+#[tokio::test]
+async fn fresh_baseline_epoch_rotation_refuses_clobbering_member_commit() {
+    let server = Arc::new(RwLock::new(MockServerState::default()));
+    let a_dir = TempDir::new().unwrap();
+    let b_dir = TempDir::new().unwrap();
+    let c_dir = TempDir::new().unwrap();
+    let repo_a = TempDir::new().unwrap();
+    let repo_b = TempDir::new().unwrap();
+    let repo_b2 = TempDir::new().unwrap();
+
+    let alice_vault = Arc::new(MemoryVault::default());
+    let bob_vault = Arc::new(MemoryVault::default());
+    let alice = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::clone(&alice_vault) as Arc<dyn SecretVault>,
+        Arc::new(AllowAllGate),
+        a_dir.path(),
+    );
+    let bob = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::clone(&bob_vault) as Arc<dyn SecretVault>,
+        Arc::new(AllowAllGate),
+        b_dir.path(),
+    );
+    let carol = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        c_dir.path(),
+    );
+    let (_alice_id, alice_root) = alice.init_identity(None).await.unwrap();
+    bob.init_identity(None).await.unwrap();
+    carol.init_identity(None).await.unwrap();
+    let bob_inv = bob.export_member_invite_bundle().unwrap();
+    let carol_inv = carol.export_member_invite_bundle().unwrap();
+
+    let fresh_policy = RepoPolicy {
+        code_history: CodeHistoryPolicy::FreshBaseline,
+        social_history: SocialHistoryPolicy::FromJoin,
+        strict_human_presence: false,
+    };
+    let info = alice
+        .init_repo(repo_a.path(), "no-clobber-rotation", RepoPolicy::default())
+        .await
+        .unwrap();
+
+    let c1 = commit_files(
+        repo_a.path(),
+        "refs/heads/main",
+        &[
+            ("secret.txt", b"TOP_SECRET_ROTATION_GUARD"),
+            ("app.rs", b"pub fn a() -> u32 { 1 }\n"),
+        ],
+        "add secret",
+        None,
+    );
+    let c2 = {
+        let repo = gix::open(repo_a.path()).unwrap();
+        let mut editor = repo.empty_tree().edit().unwrap();
+        let app_blob = repo
+            .write_blob(b"pub fn a() -> u32 { 2 }\n")
+            .unwrap()
+            .detach();
+        editor.upsert("app.rs", EntryKind::Blob, app_blob).unwrap();
+        let tree_id = editor.write().unwrap().detach();
+        let sig = gix::actor::Signature {
+            name: "Alice".into(),
+            email: "alice@netground.invalid".into(),
+            time: gix::date::Time {
+                seconds: 1_766_580_010,
+                offset: 0,
+            },
+        };
+        let mut tbuf = Default::default();
+        let sig_ref = sig.to_ref(&mut tbuf);
+        let oid = repo
+            .commit_as(
+                sig_ref,
+                sig_ref,
+                "refs/heads/main",
+                "delete secret",
+                tree_id,
+                [c1],
+            )
+            .unwrap()
+            .detach();
+        std::fs::remove_file(repo_a.path().join("secret.txt")).unwrap();
+        std::fs::write(repo_a.path().join("app.rs"), b"pub fn a() -> u32 { 2 }\n").unwrap();
+        oid
+    };
+    std::fs::write(repo_a.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    alice.push(repo_a.path(), None).await.unwrap();
+
+    alice
+        .update_repo_policy(repo_a.path(), fresh_policy)
+        .await
+        .unwrap();
+    alice
+        .invite_member(repo_a.path(), &bob_inv, Role::Member)
+        .await
+        .unwrap();
+
+    // Bob clones O1, commits B1 on top of O1, and pushes B1.
+    let pulled = bob.clone_repo(info.repo_id, repo_b.path()).await.unwrap();
+    let o1_oid = gix::ObjectId::from_hex(pulled.checked_out_commit.unwrap().as_bytes()).unwrap();
+    let b1 = commit_files(
+        repo_b.path(),
+        "refs/heads/main",
+        &[("bob.rs", b"pub fn bob() -> bool { true }\n")],
+        "bob feature 1",
+        Some(o1_oid),
+    );
+    let bob_push = bob.push(repo_b.path(), None).await.unwrap();
+    let epoch_before = bob_push.epoch;
+    let seq_before = bob_push.manifest_seq;
+
+    // Alice fetches (gets manifest with B1 while remaining on stale local c2).
+    alice.fetch(repo_a.path()).await.unwrap();
+
+    // invite_member, revoke_member, and update_repo_policy must all refuse BEFORE advancing epoch.
+    let err_invite = alice
+        .invite_member(repo_a.path(), &carol_inv, Role::Member)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_invite,
+            CoreError::Vcs(ng_vcs::VcsError::NonFastForward { .. })
+        ),
+        "expected NonFastForward on invite_member, got {err_invite:?}"
+    );
+    let err_revoke = alice
+        .revoke_member(repo_a.path(), bob_inv.pubkey_hash())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_revoke,
+            CoreError::Vcs(ng_vcs::VcsError::NonFastForward { .. })
+        ),
+        "expected NonFastForward on revoke_member, got {err_revoke:?}"
+    );
+    let err_policy = alice
+        .update_repo_policy(
+            repo_a.path(),
+            RepoPolicy {
+                social_history: SocialHistoryPolicy::Full,
+                ..fresh_policy
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_policy,
+            CoreError::Vcs(ng_vcs::VcsError::NonFastForward { .. })
+        ),
+        "expected NonFastForward on update_repo_policy, got {err_policy:?}"
+    );
+
+    {
+        let st = server.read().unwrap();
+        assert_eq!(st.epochs[&info.repo_id].last().unwrap().epoch, epoch_before);
+        assert_eq!(st.manifests[&info.repo_id].last().unwrap().seq, seq_before);
+    }
+
+    // Even when Alice has NOT fetched Bob's newer commit B2, invite_member fetches latest manifest
+    // and refuses BEFORE pushing a new epoch.
+    let b2 = commit_files(
+        repo_b.path(),
+        "refs/heads/main",
+        &[("bob2.rs", b"pub fn bob2() -> u32 { 2 }\n")],
+        "bob feature 2",
+        Some(b1),
+    );
+    let seq_with_b2 = bob.push(repo_b.path(), None).await.unwrap().manifest_seq;
+    let err_unfetched = alice
+        .invite_member(repo_a.path(), &carol_inv, Role::Member)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_unfetched,
+            CoreError::Vcs(ng_vcs::VcsError::NonFastForward { .. })
+        ),
+        "expected NonFastForward on unfetched B2 before invite_member, got {err_unfetched:?}"
+    );
+    {
+        let st = server.read().unwrap();
+        assert_eq!(st.epochs[&info.repo_id].last().unwrap().epoch, epoch_before);
+        assert_eq!(st.manifests[&info.repo_id].last().unwrap().seq, seq_with_b2);
+    }
+
+    // Simulate an external epoch rotation after B2 so Alice hits the fresh_baseline_rollover
+    // branch in push_inner while still on stale local c2.
+    {
+        let alice_dev = alice_vault.load_device_identity().unwrap().unwrap();
+        let mut st = server.write().unwrap();
+        let prev_epoch = st.epochs[&info.repo_id].last().unwrap().clone();
+        let (_vcs_key, soc_key, _vcs_hist, _soc_hist) =
+            unwrap_epoch_keys_for_member(&prev_epoch, &alice_dev.kem).unwrap();
+        let members = prev_epoch.members.clone();
+        let grant_social: Vec<[u8; 32]> = members.iter().map(|m| m.user_pubkey_hash).collect();
+        let (next_epoch, _, _) = ng_crypto::rotate_epoch(
+            &prev_epoch,
+            &[],
+            &[soc_key],
+            members,
+            fresh_policy,
+            &alice_dev.signing,
+            alice_root.pubkey_hash(),
+            &grant_social,
+        )
+        .unwrap();
+        st.epochs.get_mut(&info.repo_id).unwrap().push(next_epoch);
+    }
+    alice.fetch(repo_a.path()).await.unwrap();
+    let err_rollover = alice.push(repo_a.path(), None).await.unwrap_err();
+    assert!(
+        matches!(
+            err_rollover,
+            CoreError::Vcs(ng_vcs::VcsError::NonFastForward { .. })
+        ),
+        "expected NonFastForward on fresh_baseline_rollover, got {err_rollover:?}"
+    );
+    assert_eq!(
+        server.read().unwrap().manifests[&info.repo_id]
+            .last()
+            .unwrap()
+            .seq,
+        seq_with_b2
+    );
+
+    // Bob's B2 remains intact on the server and free of pre-baseline secrets.
+    let pulled_b2 = bob.clone_repo(info.repo_id, repo_b2.path()).await.unwrap();
+    assert_eq!(pulled_b2.checked_out_commit, Some(b2.to_hex().to_string()));
+    assert_eq!(
+        std::fs::read_to_string(repo_b2.path().join("bob.rs")).unwrap(),
+        "pub fn bob() -> bool { true }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_b2.path().join("bob2.rs")).unwrap(),
+        "pub fn bob2() -> u32 { 2 }\n"
+    );
+    let forbidden = vec![
+        b"TOP_SECRET_ROTATION_GUARD".to_vec(),
+        c1.to_hex().to_string().into_bytes(),
+        c2.to_hex().to_string().into_bytes(),
+        c1.as_bytes().to_vec(),
+        c2.as_bytes().to_vec(),
+    ];
+    scan_git_objects_for_leaks(repo_b2.path(), &forbidden);
+}
+
+#[tokio::test]
+async fn fresh_baseline_post_reset_push_does_not_leak_legacy_branch_or_tag() {
+    let server = Arc::new(RwLock::new(MockServerState::default()));
+    let a_dir = TempDir::new().unwrap();
+    let b_dir = TempDir::new().unwrap();
+    let repo_a = TempDir::new().unwrap();
+    let repo_b = TempDir::new().unwrap();
+    let repo_b_fresh = TempDir::new().unwrap();
+
+    let bob_vault = Arc::new(MemoryVault::default());
+    let alice = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        a_dir.path(),
+    );
+    let bob = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::clone(&bob_vault) as Arc<dyn SecretVault>,
+        Arc::new(AllowAllGate),
+        b_dir.path(),
+    );
+    alice.init_identity(None).await.unwrap();
+    bob.init_identity(None).await.unwrap();
+    let bob_inv = bob.export_member_invite_bundle().unwrap();
+
+    let info = alice
+        .init_repo(repo_a.path(), "no-legacy-leak", RepoPolicy::default())
+        .await
+        .unwrap();
+
+    let secret_payload = b"TOP_SECRET_PRE_BASELINE_PAYLOAD";
+    let c1 = {
+        let repo = gix::open(repo_a.path()).unwrap();
+        let mut editor = repo.empty_tree().edit().unwrap();
+        let secret_blob = repo.write_blob(secret_payload).unwrap().detach();
+        let app_blob = repo
+            .write_blob(b"pub fn v() -> u32 { 1 }\n")
+            .unwrap()
+            .detach();
+        editor
+            .upsert("secret.txt", EntryKind::Blob, secret_blob)
+            .unwrap();
+        editor.upsert("app.rs", EntryKind::Blob, app_blob).unwrap();
+        let tree_id = editor.write().unwrap().detach();
+        let sig = gix::actor::Signature {
+            name: "Alice Secret".into(),
+            email: "alice.secret@corp.invalid".into(),
+            time: gix::date::Time {
+                seconds: 1_766_580_000,
+                offset: 0,
+            },
+        };
+        let mut tbuf = Default::default();
+        let sig_ref = sig.to_ref(&mut tbuf);
+        let oid = repo
+            .commit_as(
+                sig_ref,
+                sig_ref,
+                "refs/heads/main",
+                "SECRET_MSG_V1 add top secret",
+                tree_id,
+                std::iter::empty::<gix::ObjectId>(),
+            )
+            .unwrap()
+            .detach();
+        std::fs::write(repo_a.path().join("secret.txt"), secret_payload).unwrap();
+        std::fs::write(repo_a.path().join("app.rs"), b"pub fn v() -> u32 { 1 }\n").unwrap();
+        repo.edit_references_as(
+            [
+                gix::refs::transaction::RefEdit::update(
+                    gix::refs::FullName::try_from("refs/tags/v0-secret").unwrap(),
+                    oid,
+                    gix::refs::transaction::PreviousValue::Any,
+                    "tag secret commit",
+                ),
+                gix::refs::transaction::RefEdit::update(
+                    gix::refs::FullName::try_from("refs/heads/legacy").unwrap(),
+                    oid,
+                    gix::refs::transaction::PreviousValue::Any,
+                    "legacy branch",
+                ),
+            ],
+            Some(sig_ref),
+        )
+        .unwrap();
+        oid
+    };
+
+    let c2 = {
+        let repo = gix::open(repo_a.path()).unwrap();
+        let mut editor = repo.empty_tree().edit().unwrap();
+        let app_blob = repo
+            .write_blob(b"pub fn v() -> u32 { 2 }\n")
+            .unwrap()
+            .detach();
+        editor.upsert("app.rs", EntryKind::Blob, app_blob).unwrap();
+        let tree_id = editor.write().unwrap().detach();
+        let sig = gix::actor::Signature {
+            name: "Alice Secret".into(),
+            email: "alice.secret@corp.invalid".into(),
+            time: gix::date::Time {
+                seconds: 1_766_580_010,
+                offset: 0,
+            },
+        };
+        let mut tbuf = Default::default();
+        let sig_ref = sig.to_ref(&mut tbuf);
+        let oid = repo
+            .commit_as(
+                sig_ref,
+                sig_ref,
+                "refs/heads/main",
+                "SECRET_MSG_V2 delete secret",
+                tree_id,
+                [c1],
+            )
+            .unwrap()
+            .detach();
+        std::fs::remove_file(repo_a.path().join("secret.txt")).unwrap();
+        std::fs::write(repo_a.path().join("app.rs"), b"pub fn v() -> u32 { 2 }\n").unwrap();
+        oid
+    };
+
+    std::fs::write(repo_a.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    alice.push(repo_a.path(), None).await.unwrap();
+
+    let fresh_policy = RepoPolicy {
+        code_history: CodeHistoryPolicy::FreshBaseline,
+        social_history: SocialHistoryPolicy::FromJoin,
+        strict_human_presence: false,
+    };
+    alice
+        .update_repo_policy(repo_a.path(), fresh_policy)
+        .await
+        .unwrap();
+    alice
+        .invite_member(repo_a.path(), &bob_inv, Role::Member)
+        .await
+        .unwrap();
+
+    // Bob clones O1.
+    let bob_o1 = bob.clone_repo(info.repo_id, repo_b.path()).await.unwrap();
+    let o1_hex = bob_o1.checked_out_commit.unwrap();
+    let o1_oid = gix::ObjectId::from_hex(o1_hex.as_bytes()).unwrap();
+
+    // Import baseline O1 into Alice's local ODB (simulating Alice fetching/checking out O1
+    // from the FreshBaseline epoch) and reset local refs/heads/main onto O1 while KEEPING
+    // refs/heads/legacy and refs/tags/v0-secret locally, then commit A2 on top of O1 and push.
+    let (o1_packs, o1_payload) = decrypt_server_packs_for_bob(&server, info.repo_id, &bob_vault);
+    for pack in &o1_packs {
+        ng_vcs::import_git_objects_bundle(repo_a.path(), pack, &o1_payload.refs).unwrap();
+    }
+    {
+        let repo = gix::open(repo_a.path()).unwrap();
+        let sig = gix::actor::Signature {
+            name: "Alice".into(),
+            email: "alice@local".into(),
+            time: gix::date::Time {
+                seconds: 1_766_580_020,
+                offset: 0,
+            },
+        };
+        let mut tbuf = Default::default();
+        let sig_ref = sig.to_ref(&mut tbuf);
+        repo.edit_references_as(
+            [gix::refs::transaction::RefEdit::update(
+                gix::refs::FullName::try_from("refs/heads/main").unwrap(),
+                o1_oid,
+                gix::refs::transaction::PreviousValue::Any,
+                "reset main onto baseline O1",
+            )],
+            Some(sig_ref),
+        )
+        .unwrap();
+        assert!(repo
+            .try_find_reference("refs/heads/legacy")
+            .unwrap()
+            .is_some());
+        assert!(repo
+            .try_find_reference("refs/tags/v0-secret")
+            .unwrap()
+            .is_some());
+    }
+    let a2 = commit_files(
+        repo_a.path(),
+        "refs/heads/main",
+        &[("a2.rs", b"pub fn a2() -> bool { true }\n")],
+        "post-baseline commit A2",
+        Some(o1_oid),
+    );
+    alice.push(repo_a.path(), None).await.unwrap();
+
+    let forbidden: Vec<Vec<u8>> = vec![
+        secret_payload.to_vec(),
+        b"SECRET_MSG_V1".to_vec(),
+        b"SECRET_MSG_V2".to_vec(),
+        b"alice.secret@corp.invalid".to_vec(),
+        c1.to_hex().to_string().into_bytes(),
+        c2.to_hex().to_string().into_bytes(),
+        c1.as_bytes().to_vec(),
+        c2.as_bytes().to_vec(),
+    ];
+
+    // Check server packs and refs contain ONLY refs/heads/main -> A2 and zero leaks.
+    let (packs, payload) = decrypt_server_packs_for_bob(&server, info.repo_id, &bob_vault);
+    assert_eq!(payload.refs.len(), 1);
+    assert_eq!(
+        payload.refs.get("refs/heads/main").map(String::as_str),
+        Some(a2.to_hex().to_string().as_str())
+    );
+    assert!(!payload.refs.contains_key("refs/heads/legacy"));
+    assert!(!payload.refs.contains_key("refs/tags/v0-secret"));
+    for (idx, pack) in packs.iter().enumerate() {
+        assert_no_leaks(&format!("post-reset pack {idx}"), pack, &forbidden);
+    }
+
+    // Bob pulls A2 into repo_b and fresh-clones into repo_b_fresh.
+    let pulled = bob.pull(repo_b.path()).await.unwrap();
+    assert_eq!(pulled.checked_out_commit, Some(a2.to_hex().to_string()));
+    let cloned = bob
+        .clone_repo(info.repo_id, repo_b_fresh.path())
+        .await
+        .unwrap();
+    assert_eq!(cloned.checked_out_commit, Some(a2.to_hex().to_string()));
+
+    for (label, path) in [("pull", repo_b.path()), ("clone", repo_b_fresh.path())] {
+        let hist = ng_vcs::list_commit_history(path, None, 50).unwrap();
+        assert_eq!(
+            hist.len(),
+            2,
+            "expected exactly 2 commits (O1 -> A2) after {label}, got {hist:?}"
+        );
+        assert_eq!(hist[0].oid, a2.to_hex().to_string());
+        assert_eq!(hist[0].parents, vec![o1_hex.clone()]);
+        assert_eq!(hist[1].oid, o1_hex);
+        assert!(hist[1].parents.is_empty());
+
+        let git = gix::open(path).unwrap();
+        assert!(git
+            .try_find_reference("refs/heads/legacy")
+            .unwrap()
+            .is_none());
+        assert!(git
+            .try_find_reference("refs/remotes/netground/legacy")
+            .unwrap()
+            .is_none());
+        assert!(git
+            .try_find_reference("refs/tags/v0-secret")
+            .unwrap()
+            .is_none());
+
+        assert_eq!(
+            std::fs::read_to_string(path.join("a2.rs")).unwrap(),
+            "pub fn a2() -> bool { true }\n"
+        );
+        assert!(!path.join("secret.txt").exists());
+        scan_git_objects_for_leaks(path, &forbidden);
+    }
 }

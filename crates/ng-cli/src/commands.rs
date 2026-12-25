@@ -18,7 +18,7 @@ use ng_mcp::{
     McpError, McpPolicyStore, McpRouter, DEFAULT_MCP_SERVER_NAME,
 };
 use ng_social::SocialEventKind;
-use ng_sync::{HttpWsTransport, SyncTransport as _};
+use ng_sync::{validate_server_url, HttpWsTransport, SyncError, SyncTransport as _};
 use ng_vcs as _;
 use thiserror::Error;
 use uuid::Uuid;
@@ -40,7 +40,7 @@ pub enum CliError {
     Json(#[from] serde_json::Error),
     #[error("missing server URL: run `ng identity init --server <url>` or pass `--server <url>`")]
     MissingServerUrl,
-    #[error("invalid server URL '{0}': expected http:// or https:// URL")]
+    #[error("invalid server URL: {0}")]
     InvalidServerUrl(String),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
@@ -303,6 +303,9 @@ pub struct IdentityInitArgs {
     /// Optional server registration invite code.
     #[arg(long)]
     pub invite_code: Option<String>,
+    /// Explicitly allow plaintext `http://` for a non-loopback server (local development only).
+    #[arg(long)]
+    pub allow_insecure_http: bool,
 }
 
 #[derive(Debug, Args)]
@@ -518,14 +521,19 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
     match cli.command {
         Command::Identity { command } => match command {
             IdentityCommand::Init(args) => {
-                let raw_server = match args.server.or(global_server) {
-                    Some(s) => s,
-                    None => load_server_url(&data_dir)?,
+                let explicit_server = args.server.or(global_server);
+                let (raw_server, allow_insecure_http) = match explicit_server {
+                    Some(s) => (s, args.allow_insecure_http),
+                    None => {
+                        let (saved_url, saved_allow) = load_server_config(&data_dir)?;
+                        (saved_url, args.allow_insecure_http || saved_allow)
+                    }
                 };
-                let server_url = normalize_server_url(&raw_server)?;
-                let client = build_client(&server_url, ctx, &data_dir);
+                let server_url =
+                    normalize_server_url_with_policy(&raw_server, allow_insecure_http)?;
+                let client = build_client(&server_url, allow_insecure_http, ctx, &data_dir)?;
                 let (bundle, _root) = client.init_identity(args.invite_code.as_deref()).await?;
-                save_server_url(&data_dir, &server_url)?;
+                save_server_config(&data_dir, &server_url, allow_insecure_http)?;
                 Ok(format!(
                     "identity initialized\nserver_url: {server_url}\npubkey_hash: {}\nreminder: run `ng identity export-recovery --out <path>` to back up your root identity",
                     hex_encode(&bundle.pubkey_hash)
@@ -841,11 +849,12 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
         Command::Mcp { command } => match command {
             McpCommand::Serve(args) => {
                 let agent_id = normalize_agent_id(&args.agent)?;
-                let raw_server = match global_server {
-                    Some(s) => s,
-                    None => load_server_url(&data_dir)?,
+                let (raw_server, allow_insecure_http) = match global_server {
+                    Some(s) => (s, false),
+                    None => load_server_config(&data_dir)?,
                 };
-                let server_url = normalize_server_url(&raw_server)?;
+                let server_url =
+                    normalize_server_url_with_policy(&raw_server, allow_insecure_http)?;
                 let root_public = ctx
                     .vault
                     .load_root_public()?
@@ -854,7 +863,8 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
                     .vault
                     .load_device_identity()?
                     .ok_or(CoreError::IdentityNotInitialized)?;
-                let transport = HttpWsTransport::new(&server_url);
+                let transport = HttpWsTransport::try_new(&server_url, allow_insecure_http)
+                    .map_err(map_url_err)?;
                 transport
                     .authenticate(root_public.pubkey_hash(), &device.signing)
                     .await
@@ -1071,12 +1081,32 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
     }
 }
 
+fn map_url_err(err: SyncError) -> CliError {
+    match err {
+        SyncError::InvalidUrl(msg) => CliError::InvalidServerUrl(msg),
+        other => CliError::InvalidServerUrl(other.to_string()),
+    }
+}
+
 fn build_client(
     server_url: &str,
+    allow_insecure_http: bool,
     ctx: &CliContext,
     data_dir: &Path,
-) -> NetgroundClient<HttpWsTransport> {
-    let transport = HttpWsTransport::new(server_url);
+) -> Result<NetgroundClient<HttpWsTransport>, CliError> {
+    let transport =
+        HttpWsTransport::try_new(server_url, allow_insecure_http).map_err(map_url_err)?;
+    Ok(NetgroundClient::new(
+        transport,
+        Arc::clone(&ctx.vault),
+        Arc::clone(&ctx.approval_gate),
+        data_dir,
+    ))
+}
+
+fn build_offline_client(ctx: &CliContext, data_dir: &Path) -> NetgroundClient<HttpWsTransport> {
+    // `HttpWsTransport::new` does not open any network connection and loopback http:// is allowed.
+    let transport = HttpWsTransport::new("http://127.0.0.1:0");
     NetgroundClient::new(
         transport,
         Arc::clone(&ctx.vault),
@@ -1085,22 +1115,17 @@ fn build_client(
     )
 }
 
-fn build_offline_client(ctx: &CliContext, data_dir: &Path) -> NetgroundClient<HttpWsTransport> {
-    // `HttpWsTransport::new` does not open any network connection.
-    build_client("http://127.0.0.1:0", ctx, data_dir)
-}
-
 async fn build_authenticated_client(
     server_override: Option<String>,
     ctx: &CliContext,
     data_dir: &Path,
 ) -> Result<NetgroundClient<HttpWsTransport>, CliError> {
-    let raw_server = match server_override {
-        Some(s) => s,
-        None => load_server_url(data_dir)?,
+    let (raw_server, allow_insecure_http) = match server_override {
+        Some(s) => (s, false),
+        None => load_server_config(data_dir)?,
     };
-    let server_url = normalize_server_url(&raw_server)?;
-    let client = build_client(&server_url, ctx, data_dir);
+    let server_url = normalize_server_url_with_policy(&raw_server, allow_insecure_http)?;
+    let client = build_client(&server_url, allow_insecure_http, ctx, data_dir)?;
     client.authenticate().await?;
     Ok(client)
 }
@@ -1110,24 +1135,44 @@ fn config_path(data_dir: &Path) -> PathBuf {
 }
 
 pub fn normalize_server_url(raw: &str) -> Result<String, CliError> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let valid_scheme = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"));
-    if valid_scheme.is_none_or(|rest| rest.is_empty()) {
-        return Err(CliError::InvalidServerUrl(raw.to_owned()));
-    }
-    Ok(trimmed.to_owned())
+    normalize_server_url_with_policy(raw, false)
+}
+
+fn normalize_server_url_with_policy(
+    raw: &str,
+    allow_insecure_http: bool,
+) -> Result<String, CliError> {
+    validate_server_url(raw, allow_insecure_http).map_err(map_url_err)
 }
 
 pub fn save_server_url(data_dir: &Path, server_url: &str) -> Result<(), CliError> {
-    let normalized = normalize_server_url(server_url)?;
-    let payload = serde_json::json!({ "server_url": normalized });
+    save_server_config(data_dir, server_url, false)
+}
+
+fn save_server_config(
+    data_dir: &Path,
+    server_url: &str,
+    allow_insecure_http: bool,
+) -> Result<(), CliError> {
+    let normalized = normalize_server_url_with_policy(server_url, allow_insecure_http)?;
+    let persist_allow = allow_insecure_http && validate_server_url(&normalized, false).is_err();
+    let payload = if persist_allow {
+        serde_json::json!({
+            "server_url": normalized,
+            "allow_insecure_http": true,
+        })
+    } else {
+        serde_json::json!({ "server_url": normalized })
+    };
     let bytes = serde_json::to_vec_pretty(&payload)?;
     write_file_atomic(&config_path(data_dir), &bytes)
 }
 
 pub fn load_server_url(data_dir: &Path) -> Result<String, CliError> {
+    load_server_config(data_dir).map(|(url, _)| url)
+}
+
+fn load_server_config(data_dir: &Path) -> Result<(String, bool), CliError> {
     let path = config_path(data_dir);
     if !path.exists() {
         return Err(CliError::MissingServerUrl);
@@ -1138,7 +1183,12 @@ pub fn load_server_url(data_dir: &Path) -> Result<String, CliError> {
         .get("server_url")
         .and_then(serde_json::Value::as_str)
         .ok_or(CliError::MissingServerUrl)?;
-    normalize_server_url(raw)
+    let allow_insecure_http = value
+        .get("allow_insecure_http")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let normalized = normalize_server_url_with_policy(raw, allow_insecure_http)?;
+    Ok((normalized, allow_insecure_http))
 }
 
 fn load_invite_bundle(path: &Path) -> Result<MemberInviteBundle, CliError> {
@@ -1868,12 +1918,130 @@ mod tests {
         ));
         assert!(save_server_url(tmp.path(), "ftp://bad.example").is_err());
         assert!(save_server_url(tmp.path(), "https://").is_err());
+        assert!(save_server_url(tmp.path(), "http://example.com:8443").is_err());
+        assert!(save_server_url(tmp.path(), "http://192.168.1.50:8443").is_err());
+        assert!(save_server_url(tmp.path(), "http://127.0.0.1.evil.com:8443").is_err());
+        assert!(save_server_url(tmp.path(), "http://localhost@evil.com:8443").is_err());
 
         save_server_url(tmp.path(), "http://127.0.0.1:9000/").unwrap();
         assert_eq!(
             load_server_url(tmp.path()).unwrap(),
             "http://127.0.0.1:9000"
         );
+        let default_cfg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(config_path(tmp.path())).unwrap()).unwrap();
+        assert!(default_cfg.get("allow_insecure_http").is_none());
+
+        save_server_config(tmp.path(), "http://192.168.1.50:8443/", true).unwrap();
+        assert_eq!(
+            load_server_url(tmp.path()).unwrap(),
+            "http://192.168.1.50:8443"
+        );
+        let opt_in_cfg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(config_path(tmp.path())).unwrap()).unwrap();
+        assert_eq!(opt_in_cfg["allow_insecure_http"], true);
+
+        // Remote http:// in config.json without boolean `allow_insecure_http: true` fails closed.
+        std::fs::write(
+            config_path(tmp.path()),
+            r#"{"server_url":"http://192.168.1.50:8443"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            load_server_url(tmp.path()),
+            Err(CliError::InvalidServerUrl(_))
+        ));
+        std::fs::write(
+            config_path(tmp.path()),
+            r#"{"server_url":"http://192.168.1.50:8443","allow_insecure_http":"true"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            load_server_url(tmp.path()),
+            Err(CliError::InvalidServerUrl(_))
+        ));
+    }
+
+    #[test]
+    fn save_server_config_omits_allow_insecure_http_when_not_required() {
+        let tmp = TempDir::new().unwrap();
+
+        // Even if allow_insecure_http is true, https:// and loopback http:// never persist it.
+        save_server_config(tmp.path(), "https://sync.team.dev/", true).unwrap();
+        let https_cfg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(config_path(tmp.path())).unwrap()).unwrap();
+        assert_eq!(https_cfg["server_url"], "https://sync.team.dev");
+        assert!(
+            https_cfg.get("allow_insecure_http").is_none(),
+            "https:// must not persist allow_insecure_http: {https_cfg}"
+        );
+
+        save_server_config(tmp.path(), "http://127.0.0.1:8443/", true).unwrap();
+        let loopback_cfg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(config_path(tmp.path())).unwrap()).unwrap();
+        assert_eq!(loopback_cfg["server_url"], "http://127.0.0.1:8443");
+        assert!(
+            loopback_cfg.get("allow_insecure_http").is_none(),
+            "loopback http:// must not persist allow_insecure_http: {loopback_cfg}"
+        );
+
+        // Switching from an opted-in remote http:// URL to https:// clears allow_insecure_http.
+        save_server_config(tmp.path(), "http://192.168.1.50:8443/", true).unwrap();
+        let remote_cfg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(config_path(tmp.path())).unwrap()).unwrap();
+        assert_eq!(remote_cfg["allow_insecure_http"], true);
+
+        save_server_config(tmp.path(), "https://sync.team.dev/", false).unwrap();
+        let cleared_cfg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(config_path(tmp.path())).unwrap()).unwrap();
+        assert_eq!(cleared_cfg["server_url"], "https://sync.team.dev");
+        assert!(
+            cleared_cfg.get("allow_insecure_http").is_none(),
+            "switching to https:// must clear allow_insecure_http: {cleared_cfg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn identity_init_allow_insecure_http_flag_gates_remote_http() {
+        let parsed = Cli::try_parse_from([
+            "ng",
+            "identity",
+            "init",
+            "--server",
+            "http://192.168.1.50:8443",
+            "--allow-insecure-http",
+        ])
+        .expect("expected --allow-insecure-http flag to parse");
+        match parsed.command {
+            Command::Identity {
+                command: IdentityCommand::Init(args),
+            } => assert!(args.allow_insecure_http),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let ctx = CliContext {
+            default_data_dir: data_dir.clone(),
+            vault: Arc::new(ng_core::MemoryVault::new()),
+            approval_gate: Arc::new(ng_core::DenyAllGate),
+            passphrase_provider: None,
+        };
+
+        let rejected = Cli::try_parse_from([
+            "ng",
+            "identity",
+            "init",
+            "--server",
+            "http://192.168.1.50:8443",
+        ])
+        .unwrap();
+        let err = execute_cli(rejected, &ctx).await.unwrap_err();
+        assert!(
+            matches!(err, CliError::InvalidServerUrl(ref msg) if msg.contains("https://")),
+            "expected InvalidServerUrl requiring https://, got {err:?}"
+        );
+        assert!(!config_path(&data_dir).exists());
     }
 
     #[test]

@@ -20,7 +20,7 @@ use ng_mcp::{
     EncryptedAuditLog, GeneratedClientConfig, McpClientKind, McpError, McpPolicyStore,
 };
 use ng_social::{ReviewStatus, SocialEventKind};
-use ng_sync::{HttpWsTransport, SnapshotRecord};
+use ng_sync::{validate_server_url, HttpWsTransport, SnapshotRecord, SyncError};
 use ng_vcs::{
     compute_commit_diff, compute_repo_diff, create_worktree_commit, inspect_repo_status,
     list_commit_history, list_tree_files, read_file_content, resolve_short_commit_hash,
@@ -69,7 +69,7 @@ pub enum DesktopBackendError {
     Json(#[from] serde_json::Error),
     #[error("missing server URL: initialize identity or configure config.json")]
     MissingServerUrl,
-    #[error("invalid server URL '{0}': expected http:// or https:// URL")]
+    #[error("invalid server URL: {0}")]
     InvalidServerUrl(String),
     #[error("repository not tracked: {0}")]
     RepoNotFound(Uuid),
@@ -315,24 +315,13 @@ impl DesktopBackend {
 
     /// Read `server_url` from `<data_dir>/config.json`, if present.
     pub fn server_url(&self) -> Result<Option<String>, DesktopBackendError> {
-        let path = self.data_dir.join(CONFIG_FILE_NAME);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let bytes = std::fs::read(&path)?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let Some(raw) = value.get("server_url").and_then(serde_json::Value::as_str) else {
-            return Ok(None);
-        };
-        Ok(Some(normalize_server_url(raw)?))
+        load_server_config(&self.data_dir).map(|opt| opt.map(|(url, _)| url))
     }
 
     /// Validate, normalize, and atomically persist `server_url` to `<data_dir>/config.json`.
     pub fn set_server_url(&self, server_url: &str) -> Result<String, DesktopBackendError> {
-        let normalized = normalize_server_url(server_url)?;
-        let payload = serde_json::json!({ "server_url": normalized });
-        let bytes = serde_json::to_vec_pretty(&payload)?;
-        write_file_atomic(&self.data_dir.join(CONFIG_FILE_NAME), &bytes, false)?;
+        let (normalized, persist_allow) = resolve_server_url_for_write(&self.data_dir, server_url)?;
+        write_server_config_checked(&self.data_dir, &normalized, persist_allow)?;
         Ok(normalized)
     }
 
@@ -380,10 +369,10 @@ impl DesktopBackend {
         server_url: &str,
         invite_code: Option<&str>,
     ) -> Result<IdentityOverview, DesktopBackendError> {
-        let normalized = normalize_server_url(server_url)?;
-        let client = self.build_client(&normalized);
+        let (normalized, persist_allow) = resolve_server_url_for_write(&self.data_dir, server_url)?;
+        let client = self.build_client(&normalized, persist_allow)?;
         let (bundle, _root) = client.init_identity(invite_code).await?;
-        self.set_server_url(&normalized)?;
+        write_server_config_checked(&self.data_dir, &normalized, persist_allow)?;
         let pubkey_hash = hex_encode(&bundle.pubkey_hash);
         let short_fingerprint = pubkey_hash.chars().take(16).collect();
         let has_root_identity = self.vault.load_root_identity()?.is_some();
@@ -1084,6 +1073,7 @@ impl DesktopBackend {
             repo_id: restored.repo_id,
             repo_name: restored.repo_name.clone(),
             local_path: dest_dir.to_path_buf(),
+            sync_mode: ng_core::RepoSyncMode::Server,
         })?;
         Ok(RestoredRepoView {
             repo_id: restored.repo_id,
@@ -1249,26 +1239,36 @@ impl DesktopBackend {
             .ok_or(DesktopBackendError::RepoNotFound(repo_id))
     }
 
-    fn build_client(&self, server_url: &str) -> NetgroundClient<HttpWsTransport> {
+    fn build_client(
+        &self,
+        server_url: &str,
+        allow_insecure_http: bool,
+    ) -> Result<NetgroundClient<HttpWsTransport>, DesktopBackendError> {
+        let transport =
+            HttpWsTransport::try_new(server_url, allow_insecure_http).map_err(map_sync_url_err)?;
+        Ok(NetgroundClient::new(
+            transport,
+            Arc::clone(&self.vault),
+            Arc::clone(&self.approval_gate),
+            &self.data_dir,
+        ))
+    }
+
+    fn build_offline_client(&self) -> NetgroundClient<HttpWsTransport> {
         NetgroundClient::new(
-            HttpWsTransport::new(server_url),
+            HttpWsTransport::new("http://127.0.0.1:0"),
             Arc::clone(&self.vault),
             Arc::clone(&self.approval_gate),
             &self.data_dir,
         )
     }
 
-    fn build_offline_client(&self) -> NetgroundClient<HttpWsTransport> {
-        self.build_client("http://127.0.0.1:0")
-    }
-
     async fn build_authenticated_client(
         &self,
     ) -> Result<NetgroundClient<HttpWsTransport>, DesktopBackendError> {
-        let server_url = self
-            .server_url()?
-            .ok_or(DesktopBackendError::MissingServerUrl)?;
-        let client = self.build_client(&server_url);
+        let (server_url, allow_insecure_http) =
+            load_server_config(&self.data_dir)?.ok_or(DesktopBackendError::MissingServerUrl)?;
+        let client = self.build_client(&server_url, allow_insecure_http)?;
         client.authenticate().await?;
         Ok(client)
     }
@@ -1763,15 +1763,80 @@ fn extract_short_commit_refs(repo_path: &Path, text: &str) -> Vec<CommitSummary>
     out
 }
 
-fn normalize_server_url(raw: &str) -> Result<String, DesktopBackendError> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let valid_scheme = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"));
-    if valid_scheme.is_none_or(|rest| rest.is_empty()) {
-        return Err(DesktopBackendError::InvalidServerUrl(raw.to_owned()));
+/// Read and validate `(server_url, allow_insecure_http)` from `<data_dir>/config.json`.
+///
+/// Returns `None` if `config.json` is absent, malformed, omits `server_url`, or fails
+/// [`ng_sync::validate_server_url`] (including non-loopback `http://` without explicit opt-in).
+pub fn read_server_config(data_dir: &Path) -> Option<(String, bool)> {
+    load_server_config(data_dir).ok().flatten()
+}
+
+fn resolve_server_url_for_write(
+    data_dir: &Path,
+    server_url: &str,
+) -> Result<(String, bool), DesktopBackendError> {
+    let existing_opt_in = match load_server_config(data_dir).ok().flatten() {
+        Some((saved_url, true)) if validate_server_url(&saved_url, false).is_err() => {
+            Some(saved_url)
+        }
+        _ => None,
+    };
+    let allow_for_target = existing_opt_in.as_deref().is_some_and(|saved_url| {
+        validate_server_url(server_url, true).is_ok_and(|candidate| candidate == saved_url)
+    });
+    let normalized = normalize_server_url(server_url, allow_for_target)?;
+    let persist_allow = allow_for_target && validate_server_url(&normalized, false).is_err();
+    Ok((normalized, persist_allow))
+}
+
+fn write_server_config_checked(
+    data_dir: &Path,
+    normalized_url: &str,
+    allow_insecure_http: bool,
+) -> Result<(), DesktopBackendError> {
+    let persist_allow = allow_insecure_http && validate_server_url(normalized_url, false).is_err();
+    let payload = if persist_allow {
+        serde_json::json!({
+            "server_url": normalized_url,
+            "allow_insecure_http": true,
+        })
+    } else {
+        serde_json::json!({ "server_url": normalized_url })
+    };
+    let bytes = serde_json::to_vec_pretty(&payload)?;
+    write_file_atomic(&data_dir.join(CONFIG_FILE_NAME), &bytes, false)
+}
+
+fn load_server_config(data_dir: &Path) -> Result<Option<(String, bool)>, DesktopBackendError> {
+    let path = data_dir.join(CONFIG_FILE_NAME);
+    if !path.exists() {
+        return Ok(None);
     }
-    Ok(trimmed.to_owned())
+    let bytes = std::fs::read(&path)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let Some(raw) = value.get("server_url").and_then(serde_json::Value::as_str) else {
+        return Ok(None);
+    };
+    let allow_insecure_http = value
+        .get("allow_insecure_http")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let normalized = normalize_server_url(raw, allow_insecure_http)?;
+    Ok(Some((normalized, allow_insecure_http)))
+}
+
+fn map_sync_url_err(err: SyncError) -> DesktopBackendError {
+    match err {
+        SyncError::InvalidUrl(msg) => DesktopBackendError::InvalidServerUrl(msg),
+        other => DesktopBackendError::InvalidServerUrl(other.to_string()),
+    }
+}
+
+fn normalize_server_url(
+    raw: &str,
+    allow_insecure_http: bool,
+) -> Result<String, DesktopBackendError> {
+    validate_server_url(raw, allow_insecure_http).map_err(map_sync_url_err)
 }
 
 fn parse_hex_32(raw: &str) -> Result<[u8; 32], DesktopBackendError> {

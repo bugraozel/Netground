@@ -11,6 +11,7 @@ ng-vcs = { workspace = true }
 ng-social = { workspace = true }
 ng-sync = { workspace = true }
 blake3 = { workspace = true }
+rand = { workspace = true }
 zeroize = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
@@ -20,6 +21,9 @@ postcard = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { workspace = true, features = ["windows-native"] }

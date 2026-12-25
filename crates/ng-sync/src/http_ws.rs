@@ -62,21 +62,151 @@ impl fmt::Debug for HttpWsTransport {
     }
 }
 
+/// Validate and normalize a Netground server base URL.
+///
+/// Allows `https://` for any valid host, and `http://` only for loopback hosts
+/// (`127.0.0.0/8`, `localhost`, `[::1]`) unless `allow_insecure_http` is `true`.
+/// Rejects whitespace/control characters, non-`http(s)` schemes, empty hosts,
+/// userinfo (`@`), query strings (`?`), fragments (`#`), and non-empty paths.
+pub fn validate_server_url(raw: &str, allow_insecure_http: bool) -> Result<String, SyncError> {
+    if raw.chars().any(char::is_control) {
+        return Err(SyncError::InvalidUrl(
+            "server URL must not contain control characters".into(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return Err(SyncError::InvalidUrl(
+            "server URL must not be empty or contain whitespace".into(),
+        ));
+    }
+
+    let Some((raw_scheme, after_scheme)) = trimmed.split_once("://") else {
+        return Err(SyncError::InvalidUrl(format!(
+            "server URL '{trimmed}' must start with http:// or https://"
+        )));
+    };
+    if !raw_scheme.eq_ignore_ascii_case("http") && !raw_scheme.eq_ignore_ascii_case("https") {
+        return Err(SyncError::InvalidUrl(format!(
+            "unsupported server URL scheme '{raw_scheme}://'; expected https:// (or loopback http://)"
+        )));
+    }
+
+    let authority_end = after_scheme
+        .find(['/', '\\', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let tail = &after_scheme[authority_end..];
+    if authority.contains('@') {
+        return Err(SyncError::InvalidUrl(
+            "server URL must not contain userinfo ('@')".into(),
+        ));
+    }
+    if tail.contains('?') {
+        return Err(SyncError::InvalidUrl(
+            "server URL must not contain query parameters ('?')".into(),
+        ));
+    }
+    if tail.contains('#') {
+        return Err(SyncError::InvalidUrl(
+            "server URL must not contain a fragment ('#')".into(),
+        ));
+    }
+    if tail.chars().any(|c| c != '/') {
+        return Err(SyncError::InvalidUrl(format!(
+            "server URL '{trimmed}' must not contain a non-empty path"
+        )));
+    }
+
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| SyncError::InvalidUrl(format!("invalid server URL '{trimmed}': {e}")))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(SyncError::InvalidUrl(format!(
+            "unsupported server URL scheme '{scheme}://'; expected https:// (or loopback http://)"
+        )));
+    }
+    if parsed.cannot_be_a_base() {
+        return Err(SyncError::InvalidUrl(format!(
+            "invalid server URL '{trimmed}'"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(SyncError::InvalidUrl(
+            "server URL must not contain userinfo ('@')".into(),
+        ));
+    }
+    if parsed.query().is_some() {
+        return Err(SyncError::InvalidUrl(
+            "server URL must not contain query parameters ('?')".into(),
+        ));
+    }
+    if parsed.fragment().is_some() {
+        return Err(SyncError::InvalidUrl(
+            "server URL must not contain a fragment ('#')".into(),
+        ));
+    }
+    if parsed.path().chars().any(|c| c != '/') {
+        return Err(SyncError::InvalidUrl(format!(
+            "server URL '{trimmed}' must not contain a non-empty path"
+        )));
+    }
+
+    let host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| {
+        SyncError::InvalidUrl(format!("server URL '{trimmed}' has an empty host"))
+    })?;
+    if scheme == "http" && !is_loopback_host(host) && !allow_insecure_http {
+        return Err(SyncError::InvalidUrl(format!(
+            "insecure http:// URL '{trimmed}' is only allowed for loopback hosts (127.0.0.1, localhost, [::1]); use https:// for remote servers (or pass --allow-insecure-http / set allow_insecure_http=true for local development)"
+        )));
+    }
+
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 impl HttpWsTransport {
-    /// Construct a new client targeting `base_url` (trailing slashes are trimmed).
-    pub fn new(base_url: impl Into<String>) -> Self {
-        let base_url = base_url.into().trim_end_matches('/').to_owned();
+    /// Construct a validated client targeting `base_url`.
+    ///
+    /// Allows `https://` for any valid host, and `http://` only for loopback hosts
+    /// (`127.0.0.0/8`, `localhost`, `[::1]`) unless `allow_insecure_http` is `true`.
+    pub fn try_new(
+        base_url: impl AsRef<str>,
+        allow_insecure_http: bool,
+    ) -> Result<Self, SyncError> {
+        let base_url = validate_server_url(base_url.as_ref(), allow_insecure_http)?;
         let client = reqwest::Client::builder()
             .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .timeout(HTTP_REQUEST_TIMEOUT)
             .redirect(Policy::none())
             .build()
             .expect("reqwest client configuration is valid");
-        Self {
+        Ok(Self {
             base_url,
             client,
             token: RwLock::new(None),
-        }
+        })
+    }
+
+    /// Construct a new client targeting `base_url` (trailing slashes are trimmed).
+    ///
+    /// Panics if `base_url` is invalid or uses plaintext `http://` for a non-loopback host;
+    /// prefer [`Self::try_new`] when handling user-configured or untrusted server URLs.
+    pub fn new(base_url: impl Into<String>) -> Self {
+        let raw = base_url.into();
+        Self::try_new(&raw, false).unwrap_or_else(|err| panic!("invalid server URL: {err}"))
     }
 
     /// Return the normalized server base URL without trailing slashes.
@@ -990,5 +1120,93 @@ mod tests {
         ));
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn validate_server_url_enforces_https_for_non_loopback_and_rejects_malformed_urls() {
+        // Loopback http:// allowed by default and trailing slashes/whitespace trimmed.
+        for (raw, expected) in [
+            ("http://127.0.0.1:8443", "http://127.0.0.1:8443"),
+            ("  http://127.0.0.1:8443///  ", "http://127.0.0.1:8443"),
+            ("http://127.0.0.2:8443", "http://127.0.0.2:8443"),
+            ("http://localhost:8443", "http://localhost:8443"),
+            ("http://LOCALHOST:8443/", "http://localhost:8443"),
+            ("http://[::1]:8443", "http://[::1]:8443"),
+            ("http://127.0.0.1:0", "http://127.0.0.1:0"),
+            ("https://sync.team.dev", "https://sync.team.dev"),
+            ("https://sync.team.dev/", "https://sync.team.dev"),
+            ("https://192.168.1.50:8443", "https://192.168.1.50:8443"),
+        ] {
+            assert_eq!(
+                validate_server_url(raw, false).unwrap(),
+                expected,
+                "expected Ok({expected:?}) for {raw:?}"
+            );
+        }
+
+        // Non-loopback http:// rejected by default with an HTTPS-required message.
+        for remote_http in [
+            "http://sync.team.dev",
+            "http://example.com:8443",
+            "http://192.168.1.50:8443",
+            "http://10.0.0.1:8443",
+            "http://0.0.0.0:8443",
+            "http://[::]:8443",
+            "http://127.0.0.1.evil.com",
+            "http://127.0.0.1.evil.com:8443",
+            "http://[::ffff:127.0.0.1]:8443",
+        ] {
+            let err = validate_server_url(remote_http, false).unwrap_err();
+            assert!(
+                matches!(&err, SyncError::InvalidUrl(msg) if msg.contains("https://") && msg.contains("loopback")),
+                "expected InvalidUrl requiring https:// for {remote_http:?}, got {err:?}"
+            );
+        }
+
+        // Explicit opt-in allows non-loopback http://.
+        assert_eq!(
+            validate_server_url("http://192.168.1.50:8443/", true).unwrap(),
+            "http://192.168.1.50:8443"
+        );
+        assert!(HttpWsTransport::try_new("http://192.168.1.50:8443", false).is_err());
+        assert_eq!(
+            HttpWsTransport::try_new("http://192.168.1.50:8443/", true)
+                .unwrap()
+                .base_url(),
+            "http://192.168.1.50:8443"
+        );
+
+        // Malformed, non-http(s), userinfo, query, fragment, path, and control-char URLs rejected
+        // even when allow_insecure_http is true.
+        for bad in [
+            "",
+            "   ",
+            "http://",
+            "https://",
+            "http://:8443",
+            "ftp://sync.team.dev",
+            "ws://127.0.0.1:8443",
+            "https://user:pass@sync.team.dev",
+            "http://localhost@evil.com:8443",
+            "http://@127.0.0.1:8443",
+            "https://:@sync.team.dev",
+            "https://sync.team.dev?a=1",
+            "https://sync.team.dev?",
+            "https://sync.team.dev#frag",
+            "https://sync.team.dev#",
+            "http://127.0.0.1:8443/foo",
+            "http://127.0.0.1:8443/foo?a=1",
+            "http://127.0.0.1:8443/foo/../",
+            "http://127.0.0.1:8443\\@evil.com",
+            "https://sync.team.dev\n",
+            "https://sync team.dev",
+            "https://sync\t.team.dev",
+        ] {
+            let err = validate_server_url(bad, true).unwrap_err();
+            assert!(
+                matches!(err, SyncError::InvalidUrl(_)),
+                "expected InvalidUrl for {bad:?}, got {err:?}"
+            );
+        }
     }
 }

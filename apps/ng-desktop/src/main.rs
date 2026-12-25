@@ -3,13 +3,13 @@
 //! Executable entrypoint for Netground's native Tauri 2 desktop application.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ng_core::{HumanApprovalGate, LocalStore, OsKeyringVault, SecretVault};
-use ng_desktop::{tauri_commands, AppState, DesktopBackend};
+use ng_desktop::{read_server_config, tauri_commands, AppState, DesktopBackend};
 use ng_mcp::{DesktopApprovalBridge, DesktopIpcApprovalGate};
 use ng_sync::{HttpWsTransport, SyncError, SyncTransport as _};
 use tauri::{AppHandle, Emitter as _, Manager as _, RunEvent};
@@ -17,7 +17,6 @@ use tokio::sync::{broadcast::error::RecvError, watch, Mutex as AsyncMutex};
 use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 
-const CONFIG_FILE_NAME: &str = "config.json";
 const EVENT_APPROVAL_REQUESTED: &str = "netground://approval-requested";
 const EVENT_REPO_SIGNAL: &str = "netground://repo-signal";
 const WS_SUPERVISOR_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -31,12 +30,12 @@ struct SharedWsClient {
 }
 
 impl SharedWsClient {
-    fn new(server_url: &str) -> Self {
-        Self {
-            transport: Arc::new(HttpWsTransport::new(server_url)),
+    fn new(server_url: &str, allow_insecure_http: bool) -> Result<Self, SyncError> {
+        Ok(Self {
+            transport: Arc::new(HttpWsTransport::try_new(server_url, allow_insecure_http)?),
             auth_lock: AsyncMutex::new(()),
             auth_generation: AtomicU64::new(0),
-        }
+        })
     }
 
     async fn authenticate_once(
@@ -81,23 +80,6 @@ fn default_data_dir() -> PathBuf {
         return PathBuf::from(home).join(".netground");
     }
     PathBuf::from(".netground")
-}
-
-fn read_configured_server_url(data_dir: &Path) -> Option<String> {
-    let bytes = std::fs::read(data_dir.join(CONFIG_FILE_NAME)).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let raw = value
-        .get("server_url")
-        .and_then(serde_json::Value::as_str)?
-        .trim()
-        .trim_end_matches('/');
-    let rest = raw
-        .strip_prefix("http://")
-        .or_else(|| raw.strip_prefix("https://"))?;
-    if rest.is_empty() {
-        return None;
-    }
-    Some(raw.to_owned())
 }
 
 fn emit_pending_approvals(app_handle: &AppHandle, bridge: &DesktopApprovalBridge) {
@@ -247,8 +229,7 @@ async fn run_ws_signal_supervisor(
                 }
             }
             _ = ticker.tick() => {
-                let configured_url = read_configured_server_url(&data_dir);
-                let Some(server_url) = configured_url else {
+                let Some((server_url, allow_insecure_http)) = read_server_config(&data_dir) else {
                     workers.abort_all();
                     active_url = None;
                     shared_client = None;
@@ -257,8 +238,17 @@ async fn run_ws_signal_supervisor(
 
                 if active_url.as_deref() != Some(server_url.as_str()) {
                     workers.abort_all();
-                    active_url = Some(server_url.clone());
-                    shared_client = Some(Arc::new(SharedWsClient::new(&server_url)));
+                    match SharedWsClient::new(&server_url, allow_insecure_http) {
+                        Ok(client) => {
+                            active_url = Some(server_url.clone());
+                            shared_client = Some(Arc::new(client));
+                        }
+                        Err(_) => {
+                            active_url = None;
+                            shared_client = None;
+                            continue;
+                        }
+                    }
                 }
 
                 let Some(client) = shared_client.as_ref() else {

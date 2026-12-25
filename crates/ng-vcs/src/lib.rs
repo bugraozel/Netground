@@ -19,7 +19,10 @@ pub use chunks::{
     MAX_PACK_EXPANDED_BYTES,
 };
 pub use git_bridge::{
-    checkout_ref_to_worktree, export_git_objects_bundle, import_git_objects_bundle,
+    checkout_ref_safely, checkout_ref_to_worktree, commit_is_ancestor,
+    export_fresh_baseline_bundle, export_git_objects_bundle, export_git_objects_bundle_for_refs,
+    import_git_objects_bundle, restore_worktree_to_commit, SafeCheckoutOptions,
+    SafeCheckoutOutcome,
 };
 pub use manifest::{
     create_signed_manifest, verify_and_decrypt_manifest, verify_manifest_signature,
@@ -27,7 +30,7 @@ pub use manifest::{
 };
 pub use worktree::{
     compute_commit_diff, compute_repo_diff, create_worktree_commit, inspect_repo_status,
-    RepoWorktreeStatus, DIFF_TRUNCATION_MARKER, MAX_DIFF_OUTPUT_BYTES,
+    read_head_branch_ref, RepoWorktreeStatus, DIFF_TRUNCATION_MARKER, MAX_DIFF_OUTPUT_BYTES,
 };
 
 /// Errors returned by Netground VCS chunking, manifest, and Git bridge operations.
@@ -55,6 +58,15 @@ pub enum VcsError {
     InvalidRefName(String),
     #[error("invalid path in tree: {0}")]
     InvalidPath(String),
+    #[error("working tree has uncommitted changes blocking checkout: {}", .paths.join(", "))]
+    DirtyWorktree { paths: Vec<String> },
+    #[error("non-fast-forward checkout refused (local HEAD {local_head}, target {remote_head})")]
+    NonFastForward {
+        local_head: String,
+        remote_head: String,
+    },
+    #[error("untracked local files collide with incoming paths: {}", .paths.join(", "))]
+    UntrackedCollision { paths: Vec<String> },
     #[error("git error: {0}")]
     Git(String),
     #[error("io error: {0}")]
