@@ -186,6 +186,33 @@ function errMessage(err) {
   return err instanceof Error ? err.message : String(err);
 }
 
+function formatPullErrorToast(err) {
+  const raw = errMessage(err);
+  const lower = raw.toLowerCase();
+  if (lower.includes("uncommitted changes blocking checkout")) {
+    return {
+      kind: "warning",
+      message: `Pull durduruldu: Yerel dosyalarda kaydedilmemiş değişiklikler var, yerel dosyalarınız korundu ve üzerine yazılmadı. (${raw})`,
+      timeoutMs: 9000,
+    };
+  }
+  if (lower.includes("untracked local files collide")) {
+    return {
+      kind: "warning",
+      message: `Pull durduruldu: Takip edilmeyen yerel dosyalar gelen dosyalarla çakışıyor, yerel dosyalarınız korundu ve üzerine yazılmadı. (${raw})`,
+      timeoutMs: 9000,
+    };
+  }
+  if (lower.includes("non-fast-forward checkout refused")) {
+    return {
+      kind: "warning",
+      message: `Pull durduruldu: Yerel geçmiş ile uzak dal ayrışmış (fast-forward yapılamıyor). Yerel commitleriniz ve dosyalarınız korundu. (${raw})`,
+      timeoutMs: 9000,
+    };
+  }
+  return { kind: "error", message: raw };
+}
+
 function parseServerUrlParts(rawUrl) {
   const value = String(rawUrl ?? "").trim();
   const idx = value.indexOf("://");
@@ -1610,7 +1637,7 @@ const actions = {
       store.pushToast({ kind: "success", message: "Pull tamamlandı ve çalışma ağacı güncellendi." });
       await refreshOverview(activeRepo.repo_id);
     } catch (err) {
-      store.pushToast({ kind: "error", message: errMessage(err) });
+      store.pushToast(formatPullErrorToast(err));
     } finally {
       store.setState({ syncing: false, syncLabel: "Senkronize" });
     }

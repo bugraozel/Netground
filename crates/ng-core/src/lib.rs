@@ -16,9 +16,9 @@ use ng_social::{
 };
 use ng_sync::{SnapshotRecord, SyncError, SyncTransport};
 use ng_vcs::{
-    checkout_ref_to_worktree, create_signed_manifest, decrypt_and_join_pack,
-    export_git_objects_bundle, import_git_objects_bundle, split_and_encrypt_pack,
-    EncryptedBlobChunk, ManifestPayload, PackRecord, VcsError,
+    checkout_ref_safely, create_signed_manifest, decrypt_and_join_pack, export_git_objects_bundle,
+    import_git_objects_bundle, split_and_encrypt_pack, EncryptedBlobChunk, ManifestPayload,
+    PackRecord, SafeCheckoutOptions, VcsError,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -587,10 +587,34 @@ impl<T: SyncTransport> NetgroundClient<T> {
         }
 
         let mut state = LocalRepoState::new(repo_id, repo_id.to_string(), epochs);
-        let (summary, remote_refs) = self.pull_into_state(dest_path, &mut state).await?;
-        if let Some(refs_map) = &remote_refs {
-            backup::setup_local_branch_refs_and_head(dest_path, refs_map)?;
-        }
+        let (fetch, remote_refs) = self.fetch_into_state(dest_path, &mut state).await?;
+        let (checked_out_ref, checked_out_commit) = if let Some(ref refs_map) = remote_refs {
+            if let Some(target_ref) = backup::select_default_checkout_ref(refs_map) {
+                if let Some(branch) = target_ref.strip_prefix("refs/remotes/netground/") {
+                    backup::point_unborn_head_to_branch(dest_path, branch)?;
+                }
+                let outcome = checkout_ref_safely(
+                    dest_path,
+                    &target_ref,
+                    SafeCheckoutOptions {
+                        require_fast_forward: false,
+                        allow_unborn_head: true,
+                    },
+                )?;
+                backup::setup_local_branch_refs_and_head(dest_path, refs_map)?;
+                (Some(target_ref), Some(outcome.new_head))
+            } else {
+                backup::setup_local_branch_refs_and_head(dest_path, refs_map)?;
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        let summary = PullSummary {
+            fetch,
+            checked_out_ref,
+            checked_out_commit,
+        };
         save_repo_state(dest_path, &state)?;
         self.store.register_repo(RepoRegistryEntry {
             repo_id,
@@ -1556,8 +1580,18 @@ impl<T: SyncTransport> NetgroundClient<T> {
         let (fetch, refs) = self.fetch_into_state(path, state).await?;
         let (checked_out_ref, checked_out_commit) = if let Some(ref refs_map) = refs {
             if let Some(target_ref) = backup::select_default_checkout_ref(refs_map) {
-                let commit_oid = checkout_ref_to_worktree(path, &target_ref)?;
-                (Some(target_ref), Some(commit_oid))
+                if let Some(branch) = target_ref.strip_prefix("refs/remotes/netground/") {
+                    backup::point_unborn_head_to_branch(path, branch)?;
+                }
+                let outcome = checkout_ref_safely(
+                    path,
+                    &target_ref,
+                    SafeCheckoutOptions {
+                        require_fast_forward: true,
+                        allow_unborn_head: true,
+                    },
+                )?;
+                (Some(target_ref), Some(outcome.new_head))
             } else {
                 (None, None)
             }

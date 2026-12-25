@@ -383,7 +383,7 @@ pub fn create_worktree_commit(
 pub(crate) struct HeadState {
     pub(crate) branch: Option<String>,
     pub(crate) commit_oid: Option<ObjectId>,
-    target_ref: String,
+    pub(crate) target_ref: String,
 }
 
 pub(crate) fn require_workdir(repo: &gix::Repository) -> Result<&Path, VcsError> {
@@ -641,7 +641,7 @@ fn is_executable(meta: &std::fs::Metadata, existing: Option<&(EntryKind, ObjectI
     }
 }
 
-fn is_worktree_file_modified(
+pub(crate) fn is_worktree_file_modified(
     repo: &gix::Repository,
     object_hash: gix::hash::Kind,
     abs_path: &Path,
@@ -702,7 +702,7 @@ fn is_worktree_file_modified(
     }
 }
 
-fn stage_worktree_file(
+pub(crate) fn stage_worktree_file(
     repo: &gix::Repository,
     object_hash: gix::hash::Kind,
     abs_path: &Path,
@@ -770,7 +770,7 @@ enum TreeNode {
     Dir(BTreeMap<String, TreeNode>),
 }
 
-fn write_tree_recursive(
+pub(crate) fn write_tree_recursive(
     repo: &gix::Repository,
     files: &BTreeMap<String, (EntryKind, ObjectId)>,
     gitlinks: &BTreeMap<String, ObjectId>,

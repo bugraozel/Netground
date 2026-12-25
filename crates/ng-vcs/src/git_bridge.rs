@@ -1,7 +1,8 @@
 //! Pure-Rust gitoxide bridge for deterministic object bundle export/import, ref updates, and checkout.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gix::objs::tree::EntryKind;
 use gix::objs::Kind;
@@ -10,7 +11,37 @@ use gix::refs::transaction::{PreviousValue, RefEdit};
 use gix::refs::FullName;
 use gix::ObjectId;
 
+use crate::worktree::{
+    inspect_repo_status, is_worktree_file_modified, load_commit_tree_snapshot, read_head_state,
+    rel_string_to_path, scan_worktree_files, stage_worktree_file, write_tree_recursive, HeadState,
+    TreeSnapshot,
+};
 use crate::VcsError;
+
+/// Options controlling safety guards in [`checkout_ref_safely`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SafeCheckoutOptions {
+    pub require_fast_forward: bool,
+    pub allow_unborn_head: bool,
+}
+
+impl Default for SafeCheckoutOptions {
+    fn default() -> Self {
+        Self {
+            require_fast_forward: true,
+            allow_unborn_head: false,
+        }
+    }
+}
+
+/// Summary returned by [`checkout_ref_safely`] and [`restore_worktree_to_commit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafeCheckoutOutcome {
+    pub previous_head: Option<String>,
+    pub new_head: String,
+    pub updated_files: usize,
+    pub removed_files: usize,
+}
 
 const BUNDLE_MAGIC: &[u8; 8] = b"NGOBJ01\0";
 const MIN_OBJECT_RECORD_BYTES: usize = 1 + 20 + 1 + 8;
@@ -183,79 +214,681 @@ pub fn import_git_objects_bundle(
                 RefEdit::update(name, target_oid, PreviousValue::Any, "netground fetch")
             })
             .collect();
-        let fallback_sig = gix::actor::Signature {
-            name: "Netground".into(),
-            email: "netground@local".into(),
-            time: gix::date::Time {
-                seconds: 0,
-                offset: 0,
-            },
-        };
-        let mut time_buf = Default::default();
-        let committer = match repo
-            .committer()
-            .transpose()
-            .map_err(|e| VcsError::Git(e.to_string()))?
-        {
-            Some(sig) => sig,
-            None => fallback_sig.to_ref(&mut time_buf),
-        };
-        repo.edit_references_as(edits, Some(committer))
-            .map_err(|e| VcsError::Git(e.to_string()))?;
+        edit_refs_with_committer(&repo, edits)?;
     }
 
     Ok(())
 }
 
-/// Materialize all files from `ref_name`'s peeled commit tree into `repo_path`'s working tree,
-/// rejecting path traversal components, `.git` entries, Windows drive separators, and symlinks.
+/// Safely check out `ref_name`'s peeled commit into `repo_path` without overwriting dirty
+/// tracked files, colliding untracked files, or divergent local commits.
 ///
-/// Returns the checked-out commit OID as a lowercase hex string.
-pub fn checkout_ref_to_worktree(repo_path: &Path, ref_name: &str) -> Result<String, VcsError> {
+/// On any mid-checkout filesystem or ref-update failure, modified/removed files are restored and
+/// newly created files/directories are removed before returning `Err`.
+pub fn checkout_ref_safely(
+    repo_path: &Path,
+    ref_name: &str,
+    opts: SafeCheckoutOptions,
+) -> Result<SafeCheckoutOutcome, VcsError> {
+    // Step A: Refuse dirty worktrees (modified or deleted tracked files) before mutating anything.
+    let status = inspect_repo_status(repo_path)?;
+    let mut dirty_paths: Vec<String> = status
+        .modified
+        .into_iter()
+        .chain(status.deleted)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !dirty_paths.is_empty() {
+        dirty_paths.sort();
+        return Err(VcsError::DirtyWorktree { paths: dirty_paths });
+    }
+
     let repo = gix::open(repo_path).map_err(|e| VcsError::Git(e.to_string()))?;
     let workdir = repo
         .workdir()
         .ok_or_else(|| VcsError::Git("cannot checkout into a bare repository".into()))?
         .to_owned();
 
+    // Step B: Resolve HEAD and target commit, enforcing unborn-HEAD and fast-forward guards.
+    let head = read_head_state(&repo)?;
+    if head.commit_oid.is_none() && !opts.allow_unborn_head {
+        return Err(VcsError::Git("cannot checkout onto an unborn HEAD".into()));
+    }
+
     let mut reference = repo
         .find_reference(ref_name)
         .map_err(|e| VcsError::Git(e.to_string()))?;
-    let commit = reference
+    let target_commit = reference
         .peel_to_commit()
         .map_err(|e| VcsError::Git(e.to_string()))?;
-    let commit_hex = commit.id.to_hex().to_string();
-    let tree = commit.tree().map_err(|e| VcsError::Git(e.to_string()))?;
+    let target_oid = target_commit.id;
+    let previous_head = head.commit_oid.map(|oid| oid.to_hex().to_string());
+    let new_head = target_oid.to_hex().to_string();
 
-    let mut files = Vec::new();
-    collect_tree_entries(&repo, tree, &mut files, false)?;
-
-    for (rel_path, _, _) in &files {
-        ensure_no_symlink_components(&workdir, rel_path)?;
+    if opts.require_fast_forward {
+        if let Some(local_oid) = head.commit_oid {
+            if local_oid != target_oid && !is_ancestor(&repo, local_oid, target_oid)? {
+                return Err(VcsError::NonFastForward {
+                    local_head: local_oid.to_hex().to_string(),
+                    remote_head: new_head,
+                });
+            }
+        }
     }
 
-    for (rel_path, kind, oid) in files {
-        ensure_no_symlink_components(&workdir, &rel_path)?;
-        let dest = workdir.join(rel_path);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
+    let old_snapshot = match head.commit_oid {
+        Some(oid) => load_commit_tree_snapshot(&repo, oid)?,
+        None => TreeSnapshot::default(),
+    };
+    let target_snapshot = load_commit_tree_snapshot(&repo, target_oid)?;
+
+    // Step C: Reject symlinks in incoming/removed paths and colliding untracked files.
+    let to_remove: Vec<String> = old_snapshot
+        .files
+        .keys()
+        .filter(|rel| !target_snapshot.files.contains_key(*rel))
+        .cloned()
+        .collect();
+    let to_write: Vec<(String, EntryKind, ObjectId)> = target_snapshot
+        .files
+        .iter()
+        .filter(|(rel, entry)| old_snapshot.files.get(*rel) != Some(*entry))
+        .map(|(rel, (kind, oid))| (rel.clone(), *kind, *oid))
+        .collect();
+
+    for rel in target_snapshot.files.keys() {
+        ensure_no_symlink_components(&workdir, &rel_string_to_path(rel))?;
+    }
+    for rel in &to_remove {
+        ensure_no_symlink_components(&workdir, &rel_string_to_path(rel))?;
+    }
+
+    let collisions = find_untracked_collisions(&status.untracked, &target_snapshot.files);
+    if !collisions.is_empty() {
+        return Err(VcsError::UntrackedCollision { paths: collisions });
+    }
+
+    // Step D & E: Apply removals/writes with disk-backed rollback journal, then advance HEAD.
+    let updated_files = to_write.len();
+    let removed_files = to_remove.len();
+    apply_snapshot_and_advance_head(
+        &repo, &workdir, &head, target_oid, &to_remove, &to_write, true,
+    )?;
+
+    Ok(SafeCheckoutOutcome {
+        previous_head,
+        new_head,
+        updated_files,
+        removed_files,
+    })
+}
+
+/// Restore `repo_path`'s working tree and `HEAD` to `target_commit_oid`.
+///
+/// When `create_safety_backup_commit` is `true` and the worktree has local changes, snapshots the
+/// full working tree onto `refs/netground/undo/<timestamp_ms>` first so no edits are lost, and
+/// removes untracked files absent from `target_commit_oid`. When `false`, non-colliding untracked
+/// files are left alone and colliding untracked files return [`VcsError::UntrackedCollision`].
+pub fn restore_worktree_to_commit(
+    repo_path: &Path,
+    target_commit_oid: &str,
+    create_safety_backup_commit: bool,
+) -> Result<SafeCheckoutOutcome, VcsError> {
+    if target_commit_oid.is_empty() || target_commit_oid.contains('\0') {
+        return Err(VcsError::Git(format!(
+            "invalid commit revision: {target_commit_oid:?}"
+        )));
+    }
+
+    let status = inspect_repo_status(repo_path)?;
+    let repo = gix::open(repo_path).map_err(|e| VcsError::Git(e.to_string()))?;
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| VcsError::Git("cannot checkout into a bare repository".into()))?
+        .to_owned();
+
+    let target_id = repo
+        .rev_parse_single(target_commit_oid)
+        .map_err(|e| VcsError::Git(format!("cannot resolve commit {target_commit_oid:?}: {e}")))?;
+    let target_commit = target_id
+        .object()
+        .map_err(|e| VcsError::Git(e.to_string()))?
+        .peel_to_commit()
+        .map_err(|e| {
+            VcsError::Git(format!(
+                "revision {target_commit_oid:?} is not a commit: {e}"
+            ))
+        })?;
+    let target_oid = target_commit.id;
+
+    let head = read_head_state(&repo)?;
+    let old_snapshot = match head.commit_oid {
+        Some(oid) => load_commit_tree_snapshot(&repo, oid)?,
+        None => TreeSnapshot::default(),
+    };
+    let target_snapshot = load_commit_tree_snapshot(&repo, target_oid)?;
+
+    for rel in target_snapshot.files.keys() {
+        ensure_no_symlink_components(&workdir, &rel_string_to_path(rel))?;
+    }
+    for rel in old_snapshot.files.keys() {
+        ensure_no_symlink_components(&workdir, &rel_string_to_path(rel))?;
+    }
+
+    if !create_safety_backup_commit {
+        let collisions = find_untracked_collisions(&status.untracked, &target_snapshot.files);
+        if !collisions.is_empty() {
+            return Err(VcsError::UntrackedCollision { paths: collisions });
         }
-        let blob = repo
-            .find_blob(oid)
+    }
+
+    let has_local_changes =
+        !status.modified.is_empty() || !status.deleted.is_empty() || !status.untracked.is_empty();
+    if create_safety_backup_commit && has_local_changes {
+        create_undo_safety_commit(&repo, &workdir, &head, &old_snapshot)?;
+    }
+
+    let mut to_remove_set: BTreeSet<String> = old_snapshot
+        .files
+        .keys()
+        .filter(|rel| !target_snapshot.files.contains_key(*rel))
+        .cloned()
+        .collect();
+    if create_safety_backup_commit {
+        for rel in &status.untracked {
+            if !target_snapshot.files.contains_key(rel) {
+                ensure_no_symlink_components(&workdir, &rel_string_to_path(rel))?;
+                to_remove_set.insert(rel.clone());
+            }
+        }
+    }
+    let to_remove: Vec<String> = to_remove_set.into_iter().collect();
+
+    let object_hash = repo.object_hash();
+    let mut to_write = Vec::new();
+    for (rel, (kind, oid)) in &target_snapshot.files {
+        let abs_path = workdir.join(rel_string_to_path(rel));
+        let needs_write = match std::fs::symlink_metadata(&abs_path) {
+            Ok(_) => is_worktree_file_modified(&repo, object_hash, &abs_path, *kind, *oid)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(err) => return Err(VcsError::Io(err)),
+        };
+        if needs_write {
+            to_write.push((rel.clone(), *kind, *oid));
+        }
+    }
+
+    let updated_files = to_write.len();
+    let removed_files = to_remove.len();
+    apply_snapshot_and_advance_head(
+        &repo, &workdir, &head, target_oid, &to_remove, &to_write, false,
+    )?;
+
+    Ok(SafeCheckoutOutcome {
+        previous_head: head.commit_oid.map(|oid| oid.to_hex().to_string()),
+        new_head: target_oid.to_hex().to_string(),
+        updated_files,
+        removed_files,
+    })
+}
+
+/// Materialize all files from `ref_name`'s peeled commit tree into `repo_path`'s working tree,
+/// rejecting path traversal components, `.git` entries, Windows drive separators, and symlinks.
+///
+/// Delegates to [`checkout_ref_safely`] with `allow_unborn_head: true` and
+/// `require_fast_forward: false`. Returns the checked-out commit OID as a lowercase hex string.
+pub fn checkout_ref_to_worktree(repo_path: &Path, ref_name: &str) -> Result<String, VcsError> {
+    let outcome = checkout_ref_safely(
+        repo_path,
+        ref_name,
+        SafeCheckoutOptions {
+            require_fast_forward: false,
+            allow_unborn_head: true,
+        },
+    )?;
+    Ok(outcome.new_head)
+}
+
+fn edit_refs_with_committer(repo: &gix::Repository, edits: Vec<RefEdit>) -> Result<(), VcsError> {
+    let fallback_sig = gix::actor::Signature {
+        name: "Netground".into(),
+        email: "netground@local".into(),
+        time: gix::date::Time {
+            seconds: 0,
+            offset: 0,
+        },
+    };
+    let mut time_buf = Default::default();
+    let committer = match repo
+        .committer()
+        .transpose()
+        .map_err(|e| VcsError::Git(e.to_string()))?
+    {
+        Some(sig) => sig,
+        None => fallback_sig.to_ref(&mut time_buf),
+    };
+    repo.edit_references_as(edits, Some(committer))
+        .map_err(|e| VcsError::Git(e.to_string()))?;
+    Ok(())
+}
+
+fn is_ancestor(
+    repo: &gix::Repository,
+    ancestor: ObjectId,
+    descendant: ObjectId,
+) -> Result<bool, VcsError> {
+    if ancestor == descendant {
+        return Ok(true);
+    }
+    let mut queue = VecDeque::from([descendant]);
+    let mut visited = HashSet::from([descendant]);
+    while let Some(oid) = queue.pop_front() {
+        let commit = repo
+            .find_commit(oid)
             .map_err(|e| VcsError::Git(e.to_string()))?;
-        std::fs::write(&dest, &blob.data)?;
-        #[cfg(unix)]
-        if kind == EntryKind::BlobExecutable {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&dest)?.permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&dest, perms)?;
+        let decoded = commit.decode().map_err(|e| VcsError::Git(e.to_string()))?;
+        for parent in decoded.parents() {
+            if parent == ancestor {
+                return Ok(true);
+            }
+            if visited.insert(parent) {
+                queue.push_back(parent);
+            }
         }
-        #[cfg(not(unix))]
-        let _ = kind;
+    }
+    Ok(false)
+}
+
+fn find_untracked_collisions(
+    untracked: &[String],
+    target_files: &BTreeMap<String, (EntryKind, ObjectId)>,
+) -> Vec<String> {
+    let mut collisions = BTreeSet::new();
+    for u in untracked {
+        for t in target_files.keys() {
+            if paths_collide(u, t) {
+                collisions.insert(u.clone());
+                break;
+            }
+        }
+    }
+    collisions.into_iter().collect()
+}
+
+fn paths_collide(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    let (a_cmp, b_cmp) = (a.to_lowercase(), b.to_lowercase());
+    #[cfg(not(windows))]
+    let (a_cmp, b_cmp) = (a, b);
+    let a_s: &str = a_cmp.as_ref();
+    let b_s: &str = b_cmp.as_ref();
+    if a_s == b_s {
+        return true;
+    }
+    let (short, long) = if a_s.len() < b_s.len() {
+        (a_s, b_s)
+    } else {
+        (b_s, a_s)
+    };
+    long.starts_with(short) && long.as_bytes().get(short.len()) == Some(&b'/')
+}
+
+struct BackupEntry {
+    rel_buf: PathBuf,
+    backup_path: PathBuf,
+    #[cfg(unix)]
+    mode: u32,
+}
+
+struct RollbackJournal {
+    dir: PathBuf,
+    rollback_root: PathBuf,
+    netground_dir: PathBuf,
+    had_netground_dir: bool,
+    had_rollback_root: bool,
+}
+
+impl RollbackJournal {
+    fn create(workdir: &Path) -> Result<Self, VcsError> {
+        let netground_dir = workdir.join(".netground");
+        let rollback_root = netground_dir.join("checkout-rollback");
+        let had_netground_dir = netground_dir.exists();
+        let had_rollback_root = rollback_root.exists();
+        let dir = rollback_root.join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir,
+            rollback_root,
+            netground_dir,
+            had_netground_dir,
+            had_rollback_root,
+        })
+    }
+}
+
+impl Drop for RollbackJournal {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+        if !self.had_rollback_root {
+            let _ = std::fs::remove_dir(&self.rollback_root);
+        }
+        if !self.had_netground_dir {
+            let _ = std::fs::remove_dir(&self.netground_dir);
+        }
+    }
+}
+
+fn apply_snapshot_and_advance_head(
+    repo: &gix::Repository,
+    workdir: &Path,
+    head: &HeadState,
+    target_oid: ObjectId,
+    to_remove: &[String],
+    to_write: &[(String, EntryKind, ObjectId)],
+    skip_head_if_equal: bool,
+) -> Result<(), VcsError> {
+    if !to_remove.is_empty() || !to_write.is_empty() {
+        let journal = RollbackJournal::create(workdir)?;
+        let mut backups: Vec<BackupEntry> = Vec::new();
+        let mut backed_up_paths: HashSet<PathBuf> = HashSet::new();
+        let mut next_backup_idx = 0usize;
+
+        for rel in to_remove {
+            let rel_buf = rel_string_to_path(rel);
+            backup_regular_file(
+                workdir,
+                &rel_buf,
+                &journal.dir,
+                &mut next_backup_idx,
+                &mut backups,
+                &mut backed_up_paths,
+            )?;
+        }
+        for (rel, _, _) in to_write {
+            let rel_buf = rel_string_to_path(rel);
+            if backed_up_paths.contains(&rel_buf) {
+                continue;
+            }
+            backup_regular_file(
+                workdir,
+                &rel_buf,
+                &journal.dir,
+                &mut next_backup_idx,
+                &mut backups,
+                &mut backed_up_paths,
+            )?;
+        }
+
+        let mut created_files: Vec<PathBuf> = Vec::new();
+        let mut created_dirs: Vec<PathBuf> = Vec::new();
+
+        let apply_result: Result<(), VcsError> = (|| {
+            for rel in to_remove {
+                let rel_buf = rel_string_to_path(rel);
+                ensure_no_symlink_components(workdir, &rel_buf)?;
+                let dest = workdir.join(&rel_buf);
+                match std::fs::remove_file(&dest) {
+                    Ok(()) => prune_empty_dirs(workdir, &dest),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(VcsError::Io(err)),
+                }
+            }
+
+            for (rel, kind, oid) in to_write {
+                let rel_buf = rel_string_to_path(rel);
+                ensure_no_symlink_components(workdir, &rel_buf)?;
+                let dest = workdir.join(&rel_buf);
+                if let Some(parent) = dest.parent() {
+                    create_missing_dirs_tracked(parent, &mut created_dirs)?;
+                }
+                let blob = repo
+                    .find_blob(*oid)
+                    .map_err(|e| VcsError::Git(e.to_string()))?;
+                let existed_as_file = backed_up_paths.contains(&rel_buf);
+                let existed_at_all = match std::fs::symlink_metadata(&dest) {
+                    Ok(_) => true,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(err) => return Err(VcsError::Io(err)),
+                };
+                if !existed_as_file && !existed_at_all {
+                    created_files.push(rel_buf.clone());
+                }
+                std::fs::write(&dest, &blob.data)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms = std::fs::metadata(&dest)?.permissions();
+                    perms.set_mode(if *kind == EntryKind::BlobExecutable {
+                        0o755
+                    } else {
+                        0o644
+                    });
+                    std::fs::set_permissions(&dest, perms)?;
+                }
+                #[cfg(not(unix))]
+                let _ = kind;
+            }
+
+            if !skip_head_if_equal || head.commit_oid != Some(target_oid) {
+                advance_head_ref(repo, head, target_oid)?;
+            }
+            Ok(())
+        })();
+
+        if let Err(orig_err) = apply_result {
+            let mut rollback_errors = Vec::new();
+            for rel_buf in created_files.iter().rev() {
+                let dest = workdir.join(rel_buf);
+                if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+                    if !is_symlink_or_reparse_point(&meta) && meta.is_file() {
+                        if let Err(err) = std::fs::remove_file(&dest) {
+                            rollback_errors.push(format!("{}: {err}", rel_buf.display()));
+                        }
+                    }
+                }
+            }
+            for dir in created_dirs.iter().rev() {
+                let _ = std::fs::remove_dir(dir);
+            }
+            for entry in backups.iter().rev() {
+                if let Err(err) = restore_backup_file(workdir, entry) {
+                    rollback_errors.push(format!("{}: {err}", entry.rel_buf.display()));
+                }
+            }
+            if !rollback_errors.is_empty() {
+                return Err(VcsError::Git(format!(
+                    "{orig_err} (rollback partially failed: {})",
+                    rollback_errors.join("; ")
+                )));
+            }
+            return Err(orig_err);
+        }
+        return Ok(());
     }
 
-    Ok(commit_hex)
+    if !skip_head_if_equal || head.commit_oid != Some(target_oid) {
+        advance_head_ref(repo, head, target_oid)?;
+    }
+    Ok(())
+}
+
+fn backup_regular_file(
+    workdir: &Path,
+    rel_buf: &Path,
+    journal_dir: &Path,
+    next_idx: &mut usize,
+    backups: &mut Vec<BackupEntry>,
+    backed_up_paths: &mut HashSet<PathBuf>,
+) -> Result<(), VcsError> {
+    let dest = workdir.join(rel_buf);
+    let meta = match std::fs::symlink_metadata(&dest) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(VcsError::Io(err)),
+    };
+    if is_symlink_or_reparse_point(&meta) {
+        return Err(VcsError::InvalidPath(format!(
+            "refusing to traverse symlink or reparse point during checkout: {}",
+            rel_buf.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Ok(());
+    }
+    let backup_path = journal_dir.join(format!("{}.bak", *next_idx));
+    *next_idx += 1;
+    std::fs::copy(&dest, &backup_path)?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode()
+    };
+    backups.push(BackupEntry {
+        rel_buf: rel_buf.to_path_buf(),
+        backup_path,
+        #[cfg(unix)]
+        mode,
+    });
+    backed_up_paths.insert(rel_buf.to_path_buf());
+    Ok(())
+}
+
+fn restore_backup_file(workdir: &Path, entry: &BackupEntry) -> Result<(), VcsError> {
+    ensure_no_symlink_components(workdir, &entry.rel_buf)?;
+    let dest = workdir.join(&entry.rel_buf);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(&entry.backup_path, &dest)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&dest)?.permissions();
+        perms.set_mode(entry.mode);
+        std::fs::set_permissions(&dest, perms)?;
+    }
+    Ok(())
+}
+
+fn create_missing_dirs_tracked(
+    target_dir: &Path,
+    created_dirs: &mut Vec<PathBuf>,
+) -> Result<(), VcsError> {
+    let mut missing = Vec::new();
+    let mut cur = target_dir;
+    while !cur.exists() {
+        missing.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        std::fs::create_dir(&dir)?;
+        created_dirs.push(dir);
+    }
+    Ok(())
+}
+
+fn prune_empty_dirs(workdir: &Path, file_path: &Path) {
+    let mut dir = file_path.parent();
+    while let Some(current) = dir {
+        if current == workdir || !current.starts_with(workdir) {
+            break;
+        }
+        if let Some(name) = current.file_name().and_then(|n| n.to_str()) {
+            if is_internal_repo_entry(name) {
+                break;
+            }
+        }
+        if std::fs::remove_dir(current).is_err() {
+            break;
+        }
+        dir = current.parent();
+    }
+}
+
+fn advance_head_ref(
+    repo: &gix::Repository,
+    head: &HeadState,
+    target_oid: ObjectId,
+) -> Result<(), VcsError> {
+    if head.commit_oid == Some(target_oid) {
+        return Ok(());
+    }
+    let full_name = FullName::try_from(head.target_ref.as_str())
+        .map_err(|_| VcsError::InvalidRefName(head.target_ref.clone()))?;
+    let previous = match head.commit_oid {
+        Some(prev_oid) => PreviousValue::ExistingMustMatch(gix::refs::Target::Object(prev_oid)),
+        None => PreviousValue::MustNotExist,
+    };
+    let edit = RefEdit::update(full_name, target_oid, previous, "netground checkout");
+    edit_refs_with_committer(repo, vec![edit])
+}
+
+fn create_undo_safety_commit(
+    repo: &gix::Repository,
+    workdir: &Path,
+    head: &HeadState,
+    old_snapshot: &TreeSnapshot,
+) -> Result<ObjectId, VcsError> {
+    let wt_files = scan_worktree_files(workdir, &old_snapshot.gitlinks, true)?;
+    let object_hash = repo.object_hash();
+    let mut snapshot_files = BTreeMap::new();
+    for (rel, abs_path) in wt_files {
+        let rel_buf = rel_string_to_path(&rel);
+        ensure_no_symlink_components(workdir, &rel_buf)?;
+        let (kind, oid) =
+            stage_worktree_file(repo, object_hash, &abs_path, old_snapshot.files.get(&rel))?;
+        snapshot_files.insert(rel, (kind, oid));
+    }
+    let tree_id = write_tree_recursive(repo, &snapshot_files, &old_snapshot.gitlinks)?;
+    let now_dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut ts_ms = now_dur.as_millis();
+    let undo_ref = loop {
+        let candidate = format!("refs/netground/undo/{ts_ms}");
+        if repo
+            .try_find_reference(candidate.as_str())
+            .map_err(|e| VcsError::Git(e.to_string()))?
+            .is_none()
+        {
+            break candidate;
+        }
+        ts_ms = ts_ms.saturating_add(1);
+    };
+    let fallback_sig = gix::actor::Signature {
+        name: "Netground".into(),
+        email: "netground@local".into(),
+        time: gix::date::Time {
+            seconds: i64::try_from(now_dur.as_secs()).unwrap_or(0),
+            offset: 0,
+        },
+    };
+    let mut time_buf = Default::default();
+    let committer = match repo
+        .committer()
+        .transpose()
+        .map_err(|e| VcsError::Git(e.to_string()))?
+    {
+        Some(sig) => sig,
+        None => fallback_sig.to_ref(&mut time_buf),
+    };
+    let parents: Vec<ObjectId> = head.commit_oid.into_iter().collect();
+    let commit_id = repo
+        .commit_as(
+            committer,
+            committer,
+            undo_ref.as_str(),
+            "netground undo safety snapshot",
+            tree_id,
+            parents,
+        )
+        .map_err(|e| VcsError::Git(e.to_string()))?
+        .detach();
+    Ok(commit_id)
 }
 
 fn open_or_init_repo(repo_path: &Path) -> Result<gix::Repository, VcsError> {

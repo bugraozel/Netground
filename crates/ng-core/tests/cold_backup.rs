@@ -799,6 +799,183 @@ async fn chunk_epoch_mismatch_and_trailing_bytes_are_rejected() {
 }
 
 #[tokio::test]
+async fn safe_pull_blocks_dirty_worktree_and_diverged_history_while_updating_remote_ref() {
+    let server = Arc::new(RwLock::new(MockServerState::default()));
+    let a_dir = TempDir::new().unwrap();
+    let b_dir = TempDir::new().unwrap();
+    let repo_a = TempDir::new().unwrap();
+    let repo_b = TempDir::new().unwrap();
+
+    let alice = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        a_dir.path(),
+    );
+    let bob = NetgroundClient::new(
+        MockTransport::new(Arc::clone(&server)),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        b_dir.path(),
+    );
+
+    alice.init_identity(None).await.unwrap();
+    bob.init_identity(None).await.unwrap();
+
+    let info = alice
+        .init_repo(repo_a.path(), "safe-pull", RepoPolicy::default())
+        .await
+        .unwrap();
+    let bob_inv = bob.export_member_invite_bundle().unwrap();
+    alice
+        .invite_member(repo_a.path(), &bob_inv, Role::Member)
+        .await
+        .unwrap();
+
+    let c1 = commit_files(
+        repo_a.path(),
+        "refs/heads/main",
+        &[("shared.txt", b"v1"), ("old.txt", b"remove-me")],
+        "c1",
+        None,
+    );
+    alice.push(repo_a.path(), None).await.unwrap();
+
+    bob.clone_repo(info.repo_id, repo_b.path()).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo_b.path().join("shared.txt")).unwrap(),
+        "v1"
+    );
+
+    // Alice pushes c2 which updates shared.txt and removes old.txt (via fresh tree).
+    let repo_a_git = gix::open(repo_a.path()).unwrap();
+    let mut editor = repo_a_git.empty_tree().edit().unwrap();
+    let v2_blob = repo_a_git.write_blob(b"v2-from-alice").unwrap().detach();
+    let added_blob = repo_a_git.write_blob(b"new-from-alice").unwrap().detach();
+    editor
+        .upsert("shared.txt", EntryKind::Blob, v2_blob)
+        .unwrap();
+    editor
+        .upsert("added.txt", EntryKind::Blob, added_blob)
+        .unwrap();
+    let tree_c2 = editor.write().unwrap().detach();
+    let sig = gix::actor::Signature {
+        name: "Alice".into(),
+        email: "alice@netground.invalid".into(),
+        time: gix::date::Time {
+            seconds: 1_766_580_010,
+            offset: 0,
+        },
+    };
+    let mut tbuf = Default::default();
+    let sig_ref = sig.to_ref(&mut tbuf);
+    let c2 = repo_a_git
+        .commit_as(sig_ref, sig_ref, "refs/heads/main", "c2", tree_c2, vec![c1])
+        .unwrap()
+        .detach();
+    alice.push(repo_a.path(), None).await.unwrap();
+
+    // 1. Dirty local modification blocks pull and preserves local file.
+    std::fs::write(repo_b.path().join("shared.txt"), b"bob-unsaved-work").unwrap();
+    let dirty_err = bob.pull(repo_b.path()).await.unwrap_err();
+    assert!(
+        matches!(
+            dirty_err,
+            CoreError::Vcs(ng_vcs::VcsError::DirtyWorktree { .. })
+        ),
+        "expected DirtyWorktree, got {dirty_err:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_b.path().join("shared.txt")).unwrap(),
+        "bob-unsaved-work"
+    );
+    assert!(!repo_b.path().join("added.txt").exists());
+    // Remote tracking ref was safely updated without touching local HEAD.
+    let bob_git = gix::open(repo_b.path()).unwrap();
+    assert_eq!(bob_git.head_id().unwrap().detach(), c1);
+    assert_eq!(
+        bob_git
+            .find_reference("refs/remotes/netground/main")
+            .unwrap()
+            .id()
+            .detach(),
+        c2
+    );
+
+    // 2. Clean untracked collision blocks pull and preserves untracked file.
+    std::fs::write(repo_b.path().join("shared.txt"), b"v1").unwrap();
+    std::fs::write(repo_b.path().join("added.txt"), b"bob-untracked").unwrap();
+    let col_err = bob.pull(repo_b.path()).await.unwrap_err();
+    assert!(
+        matches!(
+            col_err,
+            CoreError::Vcs(ng_vcs::VcsError::UntrackedCollision { .. })
+        ),
+        "expected UntrackedCollision, got {col_err:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_b.path().join("added.txt")).unwrap(),
+        "bob-untracked"
+    );
+    assert_eq!(bob_git.head_id().unwrap().detach(), c1);
+
+    // 3. Remove colliding untracked file -> clean fast-forward pull updates, adds, removes, and advances HEAD.
+    std::fs::remove_file(repo_b.path().join("added.txt")).unwrap();
+    let pulled = bob.pull(repo_b.path()).await.unwrap();
+    assert_eq!(pulled.checked_out_commit, Some(c2.to_hex().to_string()));
+    assert_eq!(
+        std::fs::read_to_string(repo_b.path().join("shared.txt")).unwrap(),
+        "v2-from-alice"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_b.path().join("added.txt")).unwrap(),
+        "new-from-alice"
+    );
+    assert!(!repo_b.path().join("old.txt").exists());
+    assert_eq!(bob_git.head_id().unwrap().detach(), c2);
+
+    // 4. Diverged local commit blocks pull with NonFastForward, keeps local HEAD/files, updates remote tracking ref.
+    let _bob_div = commit_files(
+        repo_b.path(),
+        "refs/heads/main",
+        &[("shared.txt", b"bob-diverged")],
+        "bob diverged",
+        Some(c2),
+    );
+    let alice_div = commit_files(
+        repo_a.path(),
+        "refs/heads/main",
+        &[("shared.txt", b"alice-diverged")],
+        "alice diverged",
+        Some(c2),
+    );
+    alice.push(repo_a.path(), None).await.unwrap();
+
+    let nff_err = bob.pull(repo_b.path()).await.unwrap_err();
+    assert!(
+        matches!(
+            nff_err,
+            CoreError::Vcs(ng_vcs::VcsError::NonFastForward { .. })
+        ),
+        "expected NonFastForward, got {nff_err:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_b.path().join("shared.txt")).unwrap(),
+        "bob-diverged"
+    );
+    let bob_git_after = gix::open(repo_b.path()).unwrap();
+    assert_ne!(bob_git_after.head_id().unwrap().detach(), alice_div);
+    assert_eq!(
+        bob_git_after
+            .find_reference("refs/remotes/netground/main")
+            .unwrap()
+            .id()
+            .detach(),
+        alice_div
+    );
+}
+
+#[tokio::test]
 async fn export_cold_backup_verifies_chunk_aead_and_does_not_desync_local_pin() {
     let server = Arc::new(RwLock::new(MockServerState::default()));
     let a_dir = TempDir::new().unwrap();

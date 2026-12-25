@@ -413,6 +413,9 @@ pub(crate) fn restore_verified_archive(
 
     let (checked_out_ref, checked_out_commit) =
         if let Some(target_ref) = select_default_checkout_ref(&remote_refs) {
+            if let Some(branch) = target_ref.strip_prefix("refs/remotes/netground/") {
+                point_unborn_head_to_branch(staging.path(), branch)?;
+            }
             let commit_oid = checkout_ref_to_worktree(staging.path(), &target_ref)?;
             setup_local_branch_refs_and_head(staging.path(), &remote_refs)?;
             (Some(target_ref), Some(commit_oid))
@@ -719,6 +722,30 @@ pub(crate) fn extract_bundle_oids(bundle_bytes: &[u8]) -> HashSet<String> {
         pos = next_pos;
     }
     oids
+}
+
+/// If `repo_path`'s `HEAD` is currently unborn, point it symbolically at `refs/heads/<branch>`
+/// without creating the branch ref yet so safe checkout creates the right local branch cleanly.
+pub(crate) fn point_unborn_head_to_branch(repo_path: &Path, branch: &str) -> Result<(), CoreError> {
+    if !is_safe_ref_subpath(branch) {
+        return Err(CoreError::Store(format!(
+            "invalid branch name for unborn HEAD setup: {branch}"
+        )));
+    }
+    let status = ng_vcs::inspect_repo_status(repo_path)?;
+    if status.head_oid.is_some() {
+        return Ok(());
+    }
+    let git_dir = if repo_path.join(".git").is_dir() {
+        repo_path.join(".git")
+    } else {
+        repo_path.to_path_buf()
+    };
+    write_file_atomic(
+        &git_dir.join("HEAD"),
+        format!("ref: refs/heads/{branch}\n").as_bytes(),
+    )?;
+    Ok(())
 }
 
 /// Populate local branch refs (`refs/heads/<branch>`) and `HEAD` in a freshly cloned or restored
