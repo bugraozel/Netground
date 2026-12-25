@@ -209,13 +209,27 @@ Her bağlı ajan (veya MCP istemcisi) için repo bazında izin seviyesi atanır:
 
 ## 8. Özel Masaüstü Yazılım Arayüzü (`ng-desktop`)
 
-`ng-desktop`, Netground'un birincil görsel deneyimidir (Tauri 2 + doğrudan gömülü `ng-core`):
-- **Ana Görünümler:**
-  1. **Repo & Kod Gezgini:** Şifresi yerelde çözülmüş dosya ağacı, sözdizimi renklendirmeli kod ve yan yana/birleşik diff görüntüleyici, branch/commit grafiği.
-  2. **Canlı Ekip Akışı (`"knk güncelledim"`):** Commit kartlarına gömülü sohbet/ping akışı, okunmamış ekip güncellemeleri, tek tıkla **"Fetchle & İncele"** ve satır içi şifreli yorumlar.
-  3. **Yedekleme Kasası (Backup Vault):** Sunucu snapshot zaman çizelgesi, tek tıkla geri yükleme önizlemesi ve çevrimdışı `.ngbak` soğuk yedek oluşturma/içe aktarma.
-  4. **Güvenlik & Üyeler:** Ekip üyeleri, cihaz listesi, **Güvenlik Numarası / QR doğrulama** durumu, aktif PQC epoch bilgisi ve tek tıkla üye çıkarma / anahtar döndürme.
-  5. **AI & MCP Merkezi:** Bağlı ajanlar (Claude, Codex, Antigravity vb.) için tek tıkla kurulum kılavuzu/config üretimi, repo bazlı izin anahtarları (`read` / `draft` / `write_guarded`), **canlı onay bildirim penceresi** ve denetim günlüğü.
+`ng-desktop`, Netground'un birincil görsel deneyimidir (**Tauri 2** + doğrudan süreç-içi gömülü `ng-core` / `ng-mcp`, sıfır `node_modules` bağımlılığı, katı çevrimdışı CSP `default-src 'self'; connect-src 'none'`).
+
+### 8.1 4 Bölgeli Hibrit Yerleşim (Discord Ergonomisi + GitHub Kod Çalışma Alanı)
+1. **En Sol Şerit (Workspace / Ekip Rayı):** Dahil olunan ekipler/organizasyonlar; altta Hızlı Arama (`Ctrl+K` / `Cmd+K`), Güvenlik/Anahtar Merkezi (Kurtarma Kiti, Güvenlik Numaraları & Cihazlar), AI & MCP Merkezi ve Ayarlar.
+2. **Sol Navigasyon Paneli (Repolar & Kanallar):**
+   - **Repolar:** Açılır-kapanır (accordion) repo listesi — altında **Kod / Dosyalar**, **Commit Geçmişi**, **Değişiklik İstekleri / Diff**, **Repo Sohbeti** ve **Yedekleme Kasası** sekmeleri.
+   - **Ekip Kanalları (`#`):** `#genel`, `#duyurular`, `#sistem-olaylari` gibi tamamen şifreli metin kanalları (kanal adları dahi şifreli sosyal zarf içinde taşınır; sunucu görmez).
+   - **Alt Durum Şeridi:** Kullanıcı profili, çevrimiçi/senkron durumu ve aktif **PQC (`ML-KEM-768 + ML-DSA-65`) / Epoch** göstergesi.
+3. **Ana Çalışma Alanı (Dinamik İçerik):**
+   - **Kod Modu (GitHub):** Üstte branch/epoch seçici, dosya yolu (breadcrumb), tek tıkla kopyalanabilir repo kimliği, sade senkronizasyon barı ve **Zero-Trust Doğrulandı Rozeti**; ortada dosya ağacı + sözdizimi renklendirmeli kod/diff görüntüleyici.
+   - **Sohbet & Akış Modu (Discord):** Gerçek zamanlı şifreli `"knk güncelledim"` mesajlaşma, kod blokları, satır içi **`#a1b2c3` commit önizleme kartları**, sistem olayları (yeni üye, epoch değişimi, manifest güncellemesi) ve tek tıkla **"Fetchle & İncele"**.
+4. **Sağ Bağlam Paneli (Açılır/Kapanır):**
+   - **Sohbet Modunda:** Ekip üyeleri, roller (`Admin` / `Member` / `ReadOnly`) ve Güvenlik Numarası doğrulama durumları.
+   - **Kod Modunda:** Seçili dosya/commit'in kriptografik özeti (yazarın PQC imzası `Ed25519 + ML-DSA-65`, CMT-4 `key_commitment` doğrulama durumu, epoch, `state_root_fingerprint`, zaman damgası, değişen satır sayısı).
+
+### 8.2 Temel Etkileşimler ve Görsel Dil
+- **Komut Paleti (`Ctrl+K` / `Cmd+K`):** Fare kullanmadan repolar, dosyalar, commit'ler ve kanallar arasında anında geçiş.
+- **Sohbet ↔ Kod Köprüsü:** Kod satırına tıklayıp doğrudan repo sohbetinde satır-bağlı tartışma (`ReviewComment`) başlatabilme; sohbetteki `#a1b2c3` commit kartına tıklandığında sayfadan kopmadan **bölünmüş ekranda (split-view)** diff açabilme.
+- **Zero-Trust Doğrulama Rozetleri:** Her doğrulanmış commit/manifest/olayda minimal `"Doğrulandı (Ed25519 + ML-DSA-65)"` rozeti ve tıklandığında teknik detayları (hash, epoch, `key_commitment`, imza) gösteren popover.
+- **AI & MCP Merkezi + Canlı Onay Penceresi:** Claude / Codex / Antigravity config üretimi, repo bazlı ajan izinleri, şifreli denetim günlüğü, **`ng mcp serve --transport stdio` ile yerel IPC köprüsü üzerinden canlı onay modalı** ve şeffaf bağlam önizlemeli **İnceleme & Taslak AI Paneli** (Ollama / BYOK).
+- **Görsel Estetik:** Varsayılan karanlık tema (`#0E1014`, `#161920`), sans-serif arayüz (`Inter` / `Geist` / sistem UI) + monospace kod/hash/epoch tipografisi (`JetBrains Mono` / `Geist Mono`), temiz inline SVG ikonlar, gereksiz gölge/animasyonsuz keskin native masaüstü hissi.
 
 ---
 
