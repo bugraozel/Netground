@@ -1,10 +1,18 @@
 //! Testable pure-Rust backend services for the Netground Tauri 2 desktop application.
 
+pub mod ai_assistant;
 pub mod backend;
 
+pub use ai_assistant::{
+    AiAssistant, AiContextFileSummary, AiContextPreview, AiEndpointConfig, AiProviderKind,
+    AiResponse, AiTaskMode, MAX_AI_CONTEXT_BYTES, MAX_AI_PROMPT_BYTES, MAX_AI_RESPONSE_BYTES,
+};
 pub use backend::{
     BackupExportView, ChannelInfo, ChannelMessageView, CommitAndPushResult, CryptoProofView,
     DesktopBackend, DesktopBackendError, FetchView, IdentityOverview, McpConfigView,
     MemberVerificationView, PaletteItem, PullView, PushReceiptView, RepoPolicyView,
     RestoredRepoView, SnapshotView, WorkspaceItem, WorkspaceOverview, DEFAULT_CHANNELS,
 };
+
+/// Alias for [`DesktopBackendError`] shared across desktop backend and AI assistant modules.
+pub type DesktopError = DesktopBackendError;

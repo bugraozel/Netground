@@ -75,6 +75,8 @@ pub enum DesktopBackendError {
     RepoNotFound(Uuid),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+    #[error("AI endpoint request failed: {0}")]
+    AiEndpoint(String),
 }
 
 /// Summary of the local identity shown in the sidebar and Security Center.
