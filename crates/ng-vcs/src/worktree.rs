@@ -380,6 +380,26 @@ pub fn create_worktree_commit(
     Ok((commit_id.to_hex().to_string(), changed_count))
 }
 
+/// Return the symbolic local branch ref targeted by `HEAD` (e.g. `Some("refs/heads/main")`)
+/// without requiring a working tree or scanning/hashing worktree files.
+///
+/// Returns `Ok(None)` when `HEAD` is detached, unborn, or points outside `refs/heads/`.
+pub fn read_head_branch_ref(repo_path: &Path) -> Result<Option<String>, VcsError> {
+    let repo = gix::open(repo_path).map_err(|e| VcsError::Git(e.to_string()))?;
+    let head = repo.head().map_err(|e| VcsError::Git(e.to_string()))?;
+    match head.detach_repo() {
+        gix::HeadOwned::Symbolic(reference) => {
+            let reference = reference.attach(&repo);
+            let target_ref = std::str::from_utf8(reference.name().as_bstr().as_ref())
+                .map_err(|_| VcsError::InvalidRefName("non-UTF-8 HEAD target".into()))?;
+            Ok(target_ref
+                .starts_with("refs/heads/")
+                .then(|| target_ref.to_owned()))
+        }
+        gix::HeadOwned::Unborn(_) | gix::HeadOwned::Detached { .. } => Ok(None),
+    }
+}
+
 pub(crate) struct HeadState {
     pub(crate) branch: Option<String>,
     pub(crate) commit_oid: Option<ObjectId>,

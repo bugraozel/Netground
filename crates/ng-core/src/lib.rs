@@ -781,26 +781,61 @@ impl<T: SyncTransport> NetgroundClient<T> {
             None => (None, Vec::new()),
         };
 
-        let use_fresh_baseline_export = if fresh_baseline_rollover {
-            true
-        } else if synced_policy.code_history == CodeHistoryPolicy::FreshBaseline {
-            match prev_refs.as_ref() {
-                Some(refs) => !all_remote_heads_in_local_ancestry(path, refs)?,
-                None => false,
-            }
-        } else {
-            false
-        };
-        if use_fresh_baseline_export {
-            cumulative_packs.clear();
-        }
+        let has_remote_heads = prev_refs
+            .as_ref()
+            .is_some_and(|refs| refs.keys().any(|k| k.starts_with("refs/heads/")));
 
-        let (bundle, refs_map, exported_oids) = if use_fresh_baseline_export {
-            let branch_ref = baseline_branch_ref(path)?;
-            export_fresh_baseline_bundle(path, &branch_ref, FRESH_BASELINE_COMMIT_MSG)?
-        } else {
-            export_git_objects_bundle(path, &state.known_oids)?
-        };
+        let (use_fresh_baseline_export, bundle, refs_map, exported_oids) =
+            if fresh_baseline_rollover
+                || (synced_policy.code_history == CodeHistoryPolicy::FreshBaseline
+                    && !has_remote_heads)
+            {
+                cumulative_packs.clear();
+                let branch_ref = baseline_branch_ref(path, prev_refs.as_ref())?;
+                let (bundle, refs_map, exported_oids) =
+                    export_fresh_baseline_bundle(path, &branch_ref, FRESH_BASELINE_COMMIT_MSG)?;
+                (true, bundle, refs_map, exported_oids)
+            } else if synced_policy.code_history == CodeHistoryPolicy::FreshBaseline {
+                let remote_refs = prev_refs.as_ref().expect("has_remote_heads implies Some");
+                if all_remote_heads_in_local_ancestry(path, remote_refs)? {
+                    let (bundle, refs_map, exported_oids) =
+                        export_git_objects_bundle(path, &state.known_oids)?;
+                    (false, bundle, refs_map, exported_oids)
+                } else {
+                    let branch_ref = baseline_branch_ref(path, Some(remote_refs))?;
+                    let (orphan_bundle, orphan_refs, orphan_oids) =
+                        export_fresh_baseline_bundle(path, &branch_ref, FRESH_BASELINE_COMMIT_MSG)?;
+                    if prev_refs.as_ref() == Some(&orphan_refs) {
+                        cumulative_packs.clear();
+                        (true, orphan_bundle, orphan_refs, orphan_oids)
+                    } else {
+                        let local_head = ng_vcs::list_commit_history(path, None, 1)?
+                            .into_iter()
+                            .next()
+                            .map(|c| c.oid)
+                            .or_else(|| orphan_refs.get(&branch_ref).cloned())
+                            .unwrap_or_else(|| "unborn".to_owned());
+                        let remote_head = remote_refs
+                            .get(&branch_ref)
+                            .or_else(|| {
+                                remote_refs
+                                    .iter()
+                                    .find(|(k, _)| k.starts_with("refs/heads/"))
+                                    .map(|(_, v)| v)
+                            })
+                            .cloned()
+                            .unwrap_or_else(|| "unknown".to_owned());
+                        return Err(CoreError::Vcs(VcsError::NonFastForward {
+                            local_head,
+                            remote_head,
+                        }));
+                    }
+                }
+            } else {
+                let (bundle, refs_map, exported_oids) =
+                    export_git_objects_bundle(path, &state.known_oids)?;
+                (false, bundle, refs_map, exported_oids)
+            };
         if refs_map.is_empty() && prev_refs.as_ref().is_some_and(|r| !r.is_empty()) {
             return Err(CoreError::InvalidArgument(
                 "refusing to overwrite non-empty remote refs with empty local refs".into(),
@@ -1350,8 +1385,28 @@ impl<T: SyncTransport> NetgroundClient<T> {
         save_repo_state(path, state)?;
 
         if needs_fresh_baseline {
-            self.push_fresh_baseline_pack(path, state, &next_vcs_key, device, root_public)
-                .await?;
+            let prev_refs = state
+                .latest_manifest
+                .as_ref()
+                .and_then(|prev_m| {
+                    let prev_epoch_bundle = find_epoch(&state.epochs, prev_m.epoch).ok()?;
+                    backup::verify_and_decrypt_manifest_for_epoch(
+                        prev_m,
+                        &vcs_keys,
+                        prev_epoch_bundle,
+                    )
+                    .ok()
+                })
+                .map(|payload| payload.refs);
+            self.push_fresh_baseline_pack(
+                path,
+                state,
+                &next_vcs_key,
+                prev_refs.as_ref(),
+                device,
+                root_public,
+            )
+            .await?;
             save_repo_state(path, state)?;
         }
 
@@ -1363,10 +1418,11 @@ impl<T: SyncTransport> NetgroundClient<T> {
         path: &Path,
         state: &mut LocalRepoState,
         next_vcs_key: &VcsEpochKey,
+        prev_refs: Option<&BTreeMap<String, String>>,
         device: &DeviceIdentity,
         root_public: &UserPublicBundle,
     ) -> Result<(), CoreError> {
-        let branch_ref = baseline_branch_ref(path)?;
+        let branch_ref = baseline_branch_ref(path, prev_refs)?;
         let (bundle, refs_map, exported_oids) =
             export_fresh_baseline_bundle(path, &branch_ref, FRESH_BASELINE_COMMIT_MSG)?;
         let prior_manifest_older_epoch = state
@@ -1620,11 +1676,18 @@ impl<T: SyncTransport> NetgroundClient<T> {
     }
 }
 
-fn baseline_branch_ref(path: &Path) -> Result<String, CoreError> {
-    let status = ng_vcs::inspect_repo_status(path)?;
-    if status.head_oid.is_some() {
-        if let Some(branch) = status.head_branch {
-            return Ok(format!("refs/heads/{branch}"));
+fn baseline_branch_ref(
+    path: &Path,
+    prev_refs: Option<&BTreeMap<String, String>>,
+) -> Result<String, CoreError> {
+    if let Some(branch_ref) = ng_vcs::read_head_branch_ref(path)? {
+        return Ok(branch_ref);
+    }
+    if let Some(refs) = prev_refs {
+        if let Some(default_ref) = backup::select_default_checkout_ref(refs) {
+            if let Some(branch) = default_ref.strip_prefix("refs/remotes/netground/") {
+                return Ok(format!("refs/heads/{branch}"));
+            }
         }
     }
     Ok("refs/heads/main".to_owned())

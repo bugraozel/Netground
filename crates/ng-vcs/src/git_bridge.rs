@@ -221,11 +221,12 @@ pub fn export_fresh_baseline_bundle(
 
     let mut visited = HashSet::new();
     let mut worklist = Vec::new();
+    let mut entries_seen = 0usize;
     if !tree_id.is_empty_tree() {
-        worklist.push(tree_id);
+        worklist.push((tree_id, 0usize));
     }
 
-    while let Some(oid) = worklist.pop() {
+    while let Some((oid, depth)) = worklist.pop() {
         if oid.is_empty_tree() || !visited.insert(oid) {
             continue;
         }
@@ -245,12 +246,31 @@ pub fn export_fresh_baseline_bundle(
                     .decode()
                     .map_err(|e| VcsError::Git(e.to_string()))?;
                 for entry in decoded.entries {
+                    entries_seen = entries_seen
+                        .checked_add(1)
+                        .ok_or_else(|| VcsError::InvalidPath("tree entry count overflow".into()))?;
+                    if entries_seen > MAX_TREE_ENTRIES {
+                        return Err(VcsError::InvalidPath(format!(
+                            "tree exceeds maximum entry count ({MAX_TREE_ENTRIES})"
+                        )));
+                    }
                     if entry.mode.kind() == EntryKind::Commit {
                         continue;
                     }
                     let entry_oid = entry.oid.to_owned();
-                    if !entry_oid.is_empty_tree() {
-                        worklist.push(entry_oid);
+                    if entry_oid.is_empty_tree() {
+                        continue;
+                    }
+                    if entry.mode.kind() == EntryKind::Tree {
+                        let next_depth = depth + 1;
+                        if next_depth > MAX_TREE_DEPTH {
+                            return Err(VcsError::InvalidPath(format!(
+                                "tree exceeds maximum nesting depth ({MAX_TREE_DEPTH})"
+                            )));
+                        }
+                        worklist.push((entry_oid, next_depth));
+                    } else {
+                        worklist.push((entry_oid, depth));
                     }
                 }
             }

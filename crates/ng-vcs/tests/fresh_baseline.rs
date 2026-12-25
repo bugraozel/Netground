@@ -3,7 +3,7 @@ use std::path::Path;
 use gix::objs::tree::EntryKind;
 use ng_vcs::{
     checkout_ref_to_worktree, commit_is_ancestor, export_fresh_baseline_bundle,
-    import_git_objects_bundle, list_commit_history, VcsError,
+    import_git_objects_bundle, list_commit_history, read_head_branch_ref, VcsError,
 };
 use tempfile::TempDir;
 
@@ -316,4 +316,78 @@ fn commit_is_ancestor_distinguishes_ancestors_unrelated_and_missing() {
         !commit_is_ancestor(dir.path(), &c1.to_hex().to_string(), "refs/heads/missing").unwrap()
     );
     assert!(!commit_is_ancestor(dir.path(), "not-hex", "refs/heads/main").unwrap());
+}
+
+#[test]
+fn export_fresh_baseline_bundle_rejects_excessively_nested_tree() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_repo(dir.path());
+    let mut cur_oid = repo.write_blob(b"leaf").unwrap().detach();
+    let mut cur_kind = EntryKind::Blob;
+
+    // Build a 258-level nested tree directly in the ODB (exceeds MAX_TREE_DEPTH = 256).
+    for level in 0..258 {
+        let mut editor = repo.empty_tree().edit().unwrap();
+        let name = if level == 0 { "leaf.txt" } else { "d" };
+        editor.upsert(name, cur_kind, cur_oid).unwrap();
+        cur_oid = editor.write().unwrap().detach();
+        cur_kind = EntryKind::Tree;
+    }
+
+    let sig = gix::actor::Signature {
+        name: "Dev".into(),
+        email: "dev@local".into(),
+        time: gix::date::Time {
+            seconds: 1_766_580_000,
+            offset: 0,
+        },
+    };
+    let mut tbuf = Default::default();
+    let sig_ref = sig.to_ref(&mut tbuf);
+    repo.commit_as(
+        sig_ref,
+        sig_ref,
+        "refs/heads/main",
+        "too deep",
+        cur_oid,
+        std::iter::empty::<gix::ObjectId>(),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    let err =
+        export_fresh_baseline_bundle(dir.path(), "refs/heads/main", "Fresh baseline snapshot")
+            .unwrap_err();
+    assert!(
+        matches!(err, VcsError::InvalidPath(ref msg) if msg.contains("depth")),
+        "expected depth InvalidPath error, got {err:?}"
+    );
+}
+
+#[test]
+fn read_head_branch_ref_handles_attached_detached_and_unborn() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_repo(dir.path());
+    // Unborn HEAD -> None.
+    assert_eq!(read_head_branch_ref(dir.path()).unwrap(), None);
+
+    let c1 = commit_tree_snapshot(
+        &repo,
+        "refs/heads/dev",
+        &[("a.txt", b"1")],
+        "Dev",
+        "dev@local",
+        "c1",
+        None,
+    );
+    // Attached to refs/heads/dev -> Some("refs/heads/dev").
+    std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/dev\n").unwrap();
+    assert_eq!(
+        read_head_branch_ref(dir.path()).unwrap(),
+        Some("refs/heads/dev".to_owned())
+    );
+
+    // Detached HEAD -> None.
+    std::fs::write(dir.path().join(".git/HEAD"), format!("{}\n", c1.to_hex())).unwrap();
+    assert_eq!(read_head_branch_ref(dir.path()).unwrap(), None);
 }
