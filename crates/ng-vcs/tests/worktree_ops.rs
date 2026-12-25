@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use gix::objs::tree::EntryKind;
 use ng_vcs::{
-    compute_repo_diff, create_worktree_commit, export_git_objects_bundle, inspect_repo_status,
-    VcsError, MAX_DIFF_OUTPUT_BYTES,
+    compute_commit_diff, compute_repo_diff, create_worktree_commit, export_git_objects_bundle,
+    inspect_repo_status, VcsError, MAX_DIFF_OUTPUT_BYTES,
 };
 use tempfile::TempDir;
 
@@ -866,4 +866,70 @@ fn rejects_partial_path_exceeding_max_tree_depth() {
         }
         other => panic!("expected InvalidPath, got {other:?}"),
     }
+}
+
+#[test]
+fn compute_commit_diff_handles_root_commit_and_deep_history_commits() {
+    let dir = TempDir::new().unwrap();
+    init_main_repo(dir.path());
+
+    // Root commit with text + binary files.
+    write_file(dir.path(), "root.txt", b"root line 1\nroot line 2\n");
+    write_file(dir.path(), "bin.dat", b"\x00\x01root-bin-secret\xff");
+    let (root_oid, _) =
+        create_worktree_commit(dir.path(), "root", "Alice", "alice@example.invalid", None).unwrap();
+
+    // Advance 55 more commits so root and early commits are older than 50 commits from HEAD.
+    let mut commit_2_oid = String::new();
+    let mut commit_3_oid = String::new();
+    for i in 1..=55 {
+        write_file(dir.path(), "root.txt", format!("line v{i}\n").as_bytes());
+        let (oid, _) = create_worktree_commit(
+            dir.path(),
+            &format!("commit {i}"),
+            "Alice",
+            "alice@example.invalid",
+            None,
+        )
+        .unwrap();
+        if i == 2 {
+            commit_2_oid = oid;
+        } else if i == 3 {
+            commit_3_oid = oid;
+        }
+    }
+
+    // Root commit must diff empty_tree -> root_oid (all additions, never deletions from HEAD).
+    let root_diff = compute_commit_diff(dir.path(), &root_oid).expect("root commit diff");
+    assert!(
+        root_diff.contains("--- /dev/null\n+++ b/root.txt\n"),
+        "{root_diff}"
+    );
+    assert!(root_diff.contains("+root line 1\n"), "{root_diff}");
+    assert!(root_diff.contains("+root line 2\n"), "{root_diff}");
+    assert!(
+        !root_diff.contains("-line v55"),
+        "must not diff backwards from HEAD:\n{root_diff}"
+    );
+    assert!(root_diff.contains("Binary files a/bin.dat and b/bin.dat differ"));
+    assert!(!root_diff.contains("root-bin-secret"));
+
+    // Deep non-root commit (> 50 behind HEAD) must diff parent0 -> commit_oid.
+    let deep_diff = compute_commit_diff(dir.path(), &commit_3_oid).expect("deep commit diff");
+    let expected = compute_repo_diff(dir.path(), Some(&commit_2_oid), Some(&commit_3_oid)).unwrap();
+    assert_eq!(deep_diff, expected);
+    assert!(deep_diff.contains("-line v2\n+line v3\n"), "{deep_diff}");
+    assert!(
+        !deep_diff.contains("line v55"),
+        "must not reference HEAD:\n{deep_diff}"
+    );
+
+    assert!(matches!(
+        compute_commit_diff(dir.path(), ""),
+        Err(VcsError::Git(_))
+    ));
+    assert!(matches!(
+        compute_commit_diff(dir.path(), "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+        Err(VcsError::Git(_))
+    ));
 }

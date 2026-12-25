@@ -1,0 +1,217 @@
+/**
+ * Lightweight reactive UI state store for Netground desktop.
+ */
+
+export const DEFAULT_STATE = Object.freeze({
+  runtimeReady: false,
+  loading: false,
+  syncing: false,
+  syncLabel: "Hazır",
+  lastError: null,
+
+  // Global identity & server state
+  serverUrl: null,
+  identity: null,
+  workspaces: [],
+  expandedRepoIds: [],
+
+  // Shell navigation
+  activeRepoId: null,
+  activeMode: "code", // "code" | "chat" | "vault" | "security" | "mcp" | "settings"
+  activeCodeTab: "files", // "files" | "commits" | "diff"
+  activeChannel: "genel",
+  inspectorOpen: true,
+
+  // Code Explorer state (scoped to activeRepoId)
+  repoFiles: [],
+  selectedFilePath: null,
+  selectedFileView: null,
+  selectedLineRange: null, // { startLine: number, endLine: number } | null
+  repoStatus: null,
+  repoDiff: "",
+  splitDiffCommit: null, // { summary, diff, proof } | null
+  commitHistory: [],
+  selectedCommitOid: null,
+  cryptoProof: null,
+
+  // Chat & Feed state
+  channels: [],
+  messages: [],
+  members: [],
+
+  // Backup Vault, MCP & AI state
+  snapshots: [],
+  mcpClient: "claude",
+  mcpConfig: null,
+  mcpGrants: [],
+  mcpAudit: [],
+  aiSelectedPaths: [],
+  aiIncludeDiff: false,
+  aiMode: "CodeReview",
+  aiPreview: null,
+  aiResponse: null,
+
+  // Overlays & notifications
+  paletteOpen: false,
+  pendingApprovals: [],
+  toasts: [],
+});
+
+let nextToastId = 1;
+
+/**
+ * Create an isolated reactive store instance.
+ * @param {Partial<typeof DEFAULT_STATE>} [initialState]
+ */
+export function createStore(initialState = {}) {
+  let state = {
+    ...DEFAULT_STATE,
+    ...initialState,
+    workspaces: Array.isArray(initialState.workspaces) ? [...initialState.workspaces] : [],
+    expandedRepoIds: Array.isArray(initialState.expandedRepoIds)
+      ? [...initialState.expandedRepoIds]
+      : [],
+    repoFiles: Array.isArray(initialState.repoFiles) ? [...initialState.repoFiles] : [],
+    commitHistory: Array.isArray(initialState.commitHistory) ? [...initialState.commitHistory] : [],
+    channels: Array.isArray(initialState.channels) ? [...initialState.channels] : [],
+    messages: Array.isArray(initialState.messages) ? [...initialState.messages] : [],
+    members: Array.isArray(initialState.members) ? [...initialState.members] : [],
+    snapshots: Array.isArray(initialState.snapshots) ? [...initialState.snapshots] : [],
+    mcpGrants: Array.isArray(initialState.mcpGrants) ? [...initialState.mcpGrants] : [],
+    mcpAudit: Array.isArray(initialState.mcpAudit) ? [...initialState.mcpAudit] : [],
+    aiSelectedPaths: Array.isArray(initialState.aiSelectedPaths)
+      ? [...initialState.aiSelectedPaths]
+      : [],
+    pendingApprovals: Array.isArray(initialState.pendingApprovals)
+      ? [...initialState.pendingApprovals]
+      : [],
+    toasts: Array.isArray(initialState.toasts) ? [...initialState.toasts] : [],
+  };
+
+  const listeners = new Set();
+
+  function notify(prevState) {
+    for (const listener of listeners) {
+      listener(state, prevState);
+    }
+  }
+
+  function getState() {
+    return state;
+  }
+
+  function setState(patchOrUpdater) {
+    const prevState = state;
+    const patch =
+      typeof patchOrUpdater === "function" ? patchOrUpdater(prevState) : patchOrUpdater;
+    if (!patch || typeof patch !== "object") {
+      return state;
+    }
+    state = { ...prevState, ...patch };
+    notify(prevState);
+    return state;
+  }
+
+  function subscribe(listener) {
+    if (typeof listener !== "function") {
+      return () => {};
+    }
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  }
+
+  function selectActiveRepo() {
+    if (!state.activeRepoId) {
+      return null;
+    }
+    return state.workspaces.find((ws) => ws.repo_id === state.activeRepoId) ?? null;
+  }
+
+  function toggleRepoExpanded(repoId) {
+    if (!repoId) {
+      return;
+    }
+    setState((prev) => {
+      const exists = prev.expandedRepoIds.includes(repoId);
+      const expandedRepoIds = exists
+        ? prev.expandedRepoIds.filter((id) => id !== repoId)
+        : [...prev.expandedRepoIds, repoId];
+      return { expandedRepoIds };
+    });
+  }
+
+  function ensureRepoExpanded(repoId) {
+    if (!repoId || state.expandedRepoIds.includes(repoId)) {
+      return;
+    }
+    setState((prev) => ({
+      expandedRepoIds: [...prev.expandedRepoIds, repoId],
+    }));
+  }
+
+  function toggleInspector() {
+    setState((prev) => ({ inspectorOpen: !prev.inspectorOpen }));
+  }
+
+  function resetRepoScopedState() {
+    setState({
+      repoFiles: [],
+      selectedFilePath: null,
+      selectedFileView: null,
+      selectedLineRange: null,
+      repoStatus: null,
+      repoDiff: "",
+      splitDiffCommit: null,
+      commitHistory: [],
+      selectedCommitOid: null,
+      cryptoProof: null,
+      channels: [],
+      messages: [],
+      members: [],
+      snapshots: [],
+      aiSelectedPaths: [],
+      aiPreview: null,
+      aiResponse: null,
+    });
+  }
+
+  function dismissToast(id) {
+    setState((prev) => ({
+      toasts: prev.toasts.filter((t) => t.id !== id),
+    }));
+  }
+
+  function pushToast({ kind = "info", message, timeoutMs = 4200 }) {
+    const text = String(message ?? "").trim();
+    if (!text) {
+      return null;
+    }
+    const id = nextToastId++;
+    const toast = { id, kind, message: text };
+    setState((prev) => ({
+      toasts: [...prev.toasts.slice(-4), toast],
+    }));
+    if (timeoutMs > 0 && typeof globalThis.setTimeout === "function") {
+      globalThis.setTimeout(() => dismissToast(id), timeoutMs);
+    }
+    return id;
+  }
+
+  return {
+    getState,
+    setState,
+    subscribe,
+    selectActiveRepo,
+    toggleRepoExpanded,
+    ensureRepoExpanded,
+    toggleInspector,
+    resetRepoScopedState,
+    pushToast,
+    dismissToast,
+  };
+}
+
+/** Shared singleton store used across desktop views. */
+export const store = createStore();

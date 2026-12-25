@@ -11,7 +11,9 @@ use ng_crypto::{
     ObjectType, RecoveryKit, RepoPolicy, Role, SocialEpochKey, SocialHistoryPolicy,
     UserPublicBundle, UserRootIdentity, VcsEpochKey, PROTOCOL_VERSION,
 };
-use ng_social::{create_signed_event, SocialError, SocialEventKind, SocialEventPayload};
+use ng_social::{
+    create_signed_event, ReviewStatus, SocialError, SocialEventKind, SocialEventPayload,
+};
 use ng_sync::{SnapshotRecord, SyncError, SyncTransport};
 use ng_vcs::{
     checkout_ref_to_worktree, create_signed_manifest, decrypt_and_join_pack,
@@ -598,6 +600,58 @@ impl<T: SyncTransport> NetgroundClient<T> {
         Ok(summary)
     }
 
+    /// Verify write membership against synced remote epochs and obtain `HumanApprovalGate`
+    /// approval (when `strict_human_presence` is enabled locally or remotely) before creating
+    /// a local commit.
+    ///
+    /// Returns `Ok(Some(epoch))` if strict approval succeeded for that epoch so
+    /// [`Self::push_after_preflight`] can avoid prompting the user twice for the same epoch,
+    /// or `Ok(None)` when strict mode is disabled. Does not mutate local repository state on disk.
+    pub async fn preflight_push(
+        &self,
+        path: &Path,
+        ping_message: Option<&str>,
+    ) -> Result<Option<u64>, CoreError> {
+        let state = load_repo_state(path)?;
+        let cached_policy = state.current_policy()?;
+        let (root_public, _device) = self.load_identity_keys()?;
+
+        let mut candidate = state.clone();
+        self.sync_epochs(&mut candidate).await?;
+        let synced_epoch_bundle = candidate.current_epoch()?;
+        let synced_epoch = synced_epoch_bundle.epoch;
+        let synced_policy = synced_epoch_bundle.policy;
+
+        let self_hash = root_public.pubkey_hash();
+        let can_write = synced_epoch_bundle
+            .members
+            .iter()
+            .find(|m| m.user_pubkey_hash == self_hash)
+            .is_some_and(|m| matches!(m.role, Role::Admin | Role::Member));
+        if !can_write {
+            return Err(CoreError::Sync(SyncError::Forbidden));
+        }
+
+        if cached_policy.strict_human_presence || synced_policy.strict_human_presence {
+            let effective_policy = RepoPolicy {
+                strict_human_presence: true,
+                ..synced_policy
+            };
+            enforce_strict_mode(
+                &effective_policy,
+                self.approval_gate.as_ref(),
+                ApprovalAction::Push {
+                    repo_name: state.repo_name,
+                    message: ping_message.map(str::to_owned),
+                },
+            )
+            .await?;
+            return Ok(Some(synced_epoch));
+        }
+
+        Ok(None)
+    }
+
     /// Encrypt, hybrid-PQC sign, upload new Git object chunks, CAS-push manifest, and optionally
     /// append a `"knk güncelledim"` [`SocialEventKind::CommitPing`].
     pub async fn push(
@@ -605,22 +659,63 @@ impl<T: SyncTransport> NetgroundClient<T> {
         path: &Path,
         ping_message: Option<String>,
     ) -> Result<PushReceipt, CoreError> {
+        self.push_inner(path, ping_message, None).await
+    }
+
+    /// Variant of [`Self::push`] used after [`Self::preflight_push`] succeeded.
+    ///
+    /// If the synced remote epoch rotated to a different epoch or strict approval was not obtained
+    /// for the current epoch, `HumanApprovalGate` is still enforced before uploading.
+    pub async fn push_after_preflight(
+        &self,
+        path: &Path,
+        ping_message: Option<String>,
+        preapproved_epoch: Option<u64>,
+    ) -> Result<PushReceipt, CoreError> {
+        self.push_inner(path, ping_message, preapproved_epoch).await
+    }
+
+    async fn push_inner(
+        &self,
+        path: &Path,
+        ping_message: Option<String>,
+        preapproved_epoch: Option<u64>,
+    ) -> Result<PushReceipt, CoreError> {
         let mut state = load_repo_state(path)?;
         let cached_policy = state.current_policy()?;
-        enforce_strict_mode(
-            &cached_policy,
-            self.approval_gate.as_ref(),
-            ApprovalAction::Push {
-                repo_name: state.repo_name.clone(),
-                message: ping_message.clone(),
-            },
-        )
-        .await?;
+        let cached_epoch = state.current_epoch()?.epoch;
+        let cached_already_approved = preapproved_epoch == Some(cached_epoch);
+        if !cached_already_approved {
+            enforce_strict_mode(
+                &cached_policy,
+                self.approval_gate.as_ref(),
+                ApprovalAction::Push {
+                    repo_name: state.repo_name.clone(),
+                    message: ping_message.clone(),
+                },
+            )
+            .await?;
+        }
 
         let (root_public, device) = self.load_identity_keys()?;
         self.sync_epochs(&mut state).await?;
-        let synced_policy = state.current_policy()?;
-        if !cached_policy.strict_human_presence && synced_policy.strict_human_presence {
+        let current_epoch_bundle = state.current_epoch()?;
+        let current_epoch = current_epoch_bundle.epoch;
+        let synced_policy = current_epoch_bundle.policy;
+        let self_hash = root_public.pubkey_hash();
+        let can_write = current_epoch_bundle
+            .members
+            .iter()
+            .find(|m| m.user_pubkey_hash == self_hash)
+            .is_some_and(|m| matches!(m.role, Role::Admin | Role::Member));
+        if !can_write {
+            return Err(CoreError::Sync(SyncError::Forbidden));
+        }
+
+        let need_synced_approval = synced_policy.strict_human_presence
+            && preapproved_epoch != Some(current_epoch)
+            && (cached_already_approved || !cached_policy.strict_human_presence);
+        if need_synced_approval {
             enforce_strict_mode(
                 &synced_policy,
                 self.approval_gate.as_ref(),
@@ -633,8 +728,6 @@ impl<T: SyncTransport> NetgroundClient<T> {
         }
         let (vcs_keys, social_keys) =
             backup::unwrap_all_epoch_keys_for_kem(&state.epochs, &device.kem)?;
-
-        let current_epoch = state.current_epoch()?.epoch;
         let current_vcs_key = vcs_keys
             .get(&current_epoch)
             .ok_or(VcsError::MissingEpochKey(current_epoch))?;
@@ -811,9 +904,67 @@ impl<T: SyncTransport> NetgroundClient<T> {
         message: &str,
         commit_oid: Option<String>,
     ) -> Result<u64, CoreError> {
+        let preview: String = message.chars().take(80).collect();
+        let kind = match commit_oid {
+            Some(oid) => SocialEventKind::CommitPing {
+                message: message.to_owned(),
+                commit_oid: oid,
+                changed_files_count: 0,
+                mentions: Vec::new(),
+            },
+            None => SocialEventKind::ChatNote {
+                message: message.to_owned(),
+                mentions: Vec::new(),
+            },
+        };
+        self.send_social_event(path, kind, preview).await
+    }
+
+    /// Send an encrypted chat note (including channel-prefixed team messages) to the social feed.
+    pub async fn send_chat_note(&self, path: &Path, message: &str) -> Result<u64, CoreError> {
+        let preview: String = message.chars().take(80).collect();
+        let kind = SocialEventKind::ChatNote {
+            message: message.to_owned(),
+            mentions: Vec::new(),
+        };
+        self.send_social_event(path, kind, preview).await
+    }
+
+    /// Send an encrypted line-scoped code review comment to the repository social feed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_review_comment(
+        &self,
+        path: &Path,
+        commit_oid: String,
+        file_path: String,
+        start_line: u32,
+        end_line: u32,
+        body: String,
+        status: ReviewStatus,
+    ) -> Result<u64, CoreError> {
+        let preview: String = format!("{file_path}:{start_line}-{end_line} {body}")
+            .chars()
+            .take(80)
+            .collect();
+        let kind = SocialEventKind::ReviewComment {
+            commit_oid,
+            file_path,
+            start_line,
+            end_line,
+            body,
+            status,
+        };
+        self.send_social_event(path, kind, preview).await
+    }
+
+    async fn send_social_event(
+        &self,
+        path: &Path,
+        kind: SocialEventKind,
+        preview: String,
+    ) -> Result<u64, CoreError> {
         let mut state = load_repo_state(path)?;
         let cached_policy = state.current_policy()?;
-        let preview: String = message.chars().take(80).collect();
         enforce_strict_mode(
             &cached_policy,
             self.approval_gate.as_ref(),
@@ -838,6 +989,16 @@ impl<T: SyncTransport> NetgroundClient<T> {
             )
             .await?;
         }
+        let current_epoch_bundle = state.current_epoch()?;
+        let self_hash = root_public.pubkey_hash();
+        let can_post = current_epoch_bundle
+            .members
+            .iter()
+            .find(|m| m.user_pubkey_hash == self_hash)
+            .is_some_and(|m| matches!(m.role, Role::Admin | Role::Member));
+        if !can_post {
+            return Err(CoreError::Sync(SyncError::Forbidden));
+        }
         let (_vcs_keys, social_keys) =
             backup::unwrap_all_epoch_keys_for_kem(&state.epochs, &device.kem)?;
         self.sync_social_events(&mut state, &social_keys).await?;
@@ -846,18 +1007,6 @@ impl<T: SyncTransport> NetgroundClient<T> {
         let current_social_key = social_keys.get(&current_epoch).ok_or_else(|| {
             CoreError::Store(format!("missing social key for epoch {current_epoch}"))
         })?;
-        let kind = match commit_oid {
-            Some(oid) => SocialEventKind::CommitPing {
-                message: message.to_owned(),
-                commit_oid: oid,
-                changed_files_count: 0,
-                mentions: Vec::new(),
-            },
-            None => SocialEventKind::ChatNote {
-                message: message.to_owned(),
-                mentions: Vec::new(),
-            },
-        };
         let seq = self
             .push_social_event_unchecked(
                 &mut state,

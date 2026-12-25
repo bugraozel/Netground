@@ -1,0 +1,829 @@
+/**
+ * Backup Vault (`.ngbak` & Server Snapshots) and Security / Key Center
+ * (Identity summary, Invite Bundle export, Recovery Kit creation,
+ * Strict Signing Mode & epoch policy rotation, member invite/revoke, Safety Numbers).
+ */
+
+import { createIcon } from "../icons.js";
+import { formatUnixTime } from "../security_popover.js";
+
+let latestInviteBundleJson = "";
+let pendingRevokeHash = null;
+
+function makeKvRow(key, value, mono = false) {
+  const row = document.createElement("div");
+  row.className = "kv-row";
+  const k = document.createElement("span");
+  k.className = "kv-key";
+  k.textContent = key;
+  const v = document.createElement("span");
+  v.className = mono ? "kv-val mono" : "kv-val";
+  v.textContent = String(value);
+  row.append(k, v);
+  return row;
+}
+
+/**
+ * Render Backup Vault view (`activeMode === "vault"`).
+ *
+ * @param {HTMLElement | null} container
+ * @param {object | null} activeRepo
+ * @param {object} state
+ * @param {object} actions
+ */
+export function renderVaultView(container, activeRepo, state, actions) {
+  if (!container) {
+    return;
+  }
+
+  const wrap = document.createElement("div");
+  wrap.className = "panel-scroll";
+
+  if (!activeRepo) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.appendChild(createIcon("archive", { size: 28 }));
+    const title = document.createElement("div");
+    title.className = "empty-state-title";
+    title.textContent = "Yedekleme Kasası için bir depo seçin";
+    const desc = document.createElement("div");
+    desc.className = "empty-state-desc";
+    desc.textContent =
+      "Sol menüden bir depo seçerek sunucu snapshot zaman çizelgesini ve .ngbak soğuk yedeklerini yönetin.";
+    empty.append(title, desc);
+    wrap.appendChild(empty);
+    container.replaceChildren(wrap);
+    return;
+  }
+
+  // Card 1: Server Snapshots Timeline
+  const snapCard = document.createElement("div");
+  snapCard.className = "card";
+
+  const snapHead = document.createElement("div");
+  snapHead.className = "card-header";
+  const snapTitle = document.createElement("h2");
+  snapTitle.className = "card-title";
+  snapTitle.appendChild(createIcon("clock", { size: 16 }));
+  const stText = document.createElement("span");
+  stText.textContent = `Sunucu Snapshot Zaman Çizelgesi (${state.snapshots.length})`;
+  snapTitle.appendChild(stText);
+
+  const refreshBtn = document.createElement("button");
+  refreshBtn.type = "button";
+  refreshBtn.className = "btn btn-sm";
+  refreshBtn.appendChild(createIcon("refresh", { size: 13 }));
+  const rLbl = document.createElement("span");
+  rLbl.textContent = "Yenile";
+  refreshBtn.appendChild(rLbl);
+  refreshBtn.addEventListener("click", () => actions.onRefreshSnapshots());
+
+  snapHead.append(snapTitle, refreshBtn);
+
+  const snapBody = document.createElement("div");
+  snapBody.className = "card-body";
+
+  const createForm = document.createElement("form");
+  createForm.className = "row";
+  const labelInput = document.createElement("input");
+  labelInput.type = "text";
+  labelInput.className = "input";
+  labelInput.placeholder = "Yeni snapshot etiketi (ör. v1.0-release-hazir)";
+  labelInput.setAttribute("aria-label", "Snapshot etiketi");
+  labelInput.required = true;
+
+  const createBtn = document.createElement("button");
+  createBtn.type = "submit";
+  createBtn.className = "btn btn-primary";
+  createBtn.appendChild(createIcon("plus", { size: 14 }));
+  const cLbl = document.createElement("span");
+  cLbl.textContent = "Snapshot Oluştur";
+  createBtn.appendChild(cLbl);
+
+  createForm.append(labelInput, createBtn);
+  createForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const label = labelInput.value.trim();
+    if (!label) {
+      return;
+    }
+    createBtn.disabled = true;
+    try {
+      await actions.onCreateSnapshot(label);
+      labelInput.value = "";
+    } finally {
+      createBtn.disabled = false;
+    }
+  });
+  snapBody.appendChild(createForm);
+
+  if (state.snapshots.length === 0) {
+    const emptySnap = document.createElement("div");
+    emptySnap.className = "text-sm text-muted";
+    emptySnap.textContent = "Henüz kayıtlı sunucu snapshot noktası yok.";
+    snapBody.appendChild(emptySnap);
+  } else {
+    const tableWrap = document.createElement("div");
+    tableWrap.className = "audit-table-wrap";
+    const table = document.createElement("table");
+    table.className = "data-table";
+
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    for (const col of ["Etiket", "Manifest", "Zaman", "Snapshot ID"]) {
+      const th = document.createElement("th");
+      th.textContent = col;
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+
+    const tbody = document.createElement("tbody");
+    for (const snap of state.snapshots) {
+      const tr = document.createElement("tr");
+
+      const lblTd = document.createElement("td");
+      lblTd.textContent = snap.label || "Şifreli etiket (yerel anahtar mevcut değil)";
+
+      const seqTd = document.createElement("td");
+      seqTd.className = "mono";
+      seqTd.textContent = `#${snap.manifest_seq}`;
+
+      const timeTd = document.createElement("td");
+      timeTd.className = "mono text-xs text-muted";
+      timeTd.textContent = formatUnixTime(snap.created_at_unix);
+
+      const idTd = document.createElement("td");
+      idTd.className = "mono text-xs text-secondary break-all";
+      idTd.textContent = snap.snapshot_id;
+
+      tr.append(lblTd, seqTd, timeTd, idTd);
+      tbody.appendChild(tr);
+    }
+
+    table.append(thead, tbody);
+    tableWrap.appendChild(table);
+    snapBody.appendChild(tableWrap);
+  }
+
+  snapCard.append(snapHead, snapBody);
+  wrap.appendChild(snapCard);
+
+  // Two-column grid: Export .ngbak + Offline Restore
+  const grid = document.createElement("div");
+  grid.className = "two-col-grid";
+
+  // Card 2: Export Cold Backup
+  const exportCard = document.createElement("div");
+  exportCard.className = "card";
+  const exportHead = document.createElement("div");
+  exportHead.className = "card-header";
+  const exportTitle = document.createElement("h2");
+  exportTitle.className = "card-title";
+  exportTitle.appendChild(createIcon("archive", { size: 16 }));
+  const et = document.createElement("span");
+  et.textContent = "Soğuk Yedek Dışa Aktar (.ngbak)";
+  exportTitle.appendChild(et);
+  exportHead.appendChild(exportTitle);
+
+  const exportBody = document.createElement("form");
+  exportBody.className = "card-body";
+  const exportHint = document.createElement("div");
+  exportHint.className = "text-xs text-muted";
+  exportHint.textContent =
+    "Tüm şifreli paketler, epoch zinciri ve sosyal akış PQC imzalı tek bir .ngbak dosyasında toplanır.";
+
+  const outField = document.createElement("div");
+  outField.className = "field";
+  const outLabel = document.createElement("label");
+  outLabel.className = "field-label";
+  outLabel.htmlFor = "vault-export-path";
+  outLabel.textContent = "Çıktı Dosya Yolu";
+  const outInput = document.createElement("input");
+  outInput.id = "vault-export-path";
+  outInput.type = "text";
+  outInput.className = "input mono";
+  outInput.placeholder = `${activeRepo.repo_name}.ngbak`;
+  outInput.required = true;
+  outField.append(outLabel, outInput);
+
+  const exportBtn = document.createElement("button");
+  exportBtn.type = "submit";
+  exportBtn.className = "btn btn-primary";
+  exportBtn.appendChild(createIcon("download", { size: 14 }));
+  const expLbl = document.createElement("span");
+  expLbl.textContent = ".ngbak Olarak Dışa Aktar";
+  exportBtn.appendChild(expLbl);
+
+  exportBody.append(exportHint, outField, exportBtn);
+  exportBody.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const outFile = outInput.value.trim();
+    if (!outFile) {
+      return;
+    }
+    exportBtn.disabled = true;
+    try {
+      await actions.onExportColdBackup(outFile);
+    } finally {
+      exportBtn.disabled = false;
+    }
+  });
+  exportCard.append(exportHead, exportBody);
+
+  // Card 3: Offline Restore
+  const restoreCard = document.createElement("div");
+  restoreCard.className = "card";
+  const restoreHead = document.createElement("div");
+  restoreHead.className = "card-header";
+  const restoreTitle = document.createElement("h2");
+  restoreTitle.className = "card-title";
+  restoreTitle.appendChild(createIcon("upload", { size: 16 }));
+  const rt = document.createElement("span");
+  rt.textContent = "Çevrimdışı Kurtarma (.ngbak)";
+  restoreTitle.appendChild(rt);
+  restoreHead.appendChild(restoreTitle);
+
+  const restoreBody = document.createElement("form");
+  restoreBody.className = "card-body";
+  const restoreHint = document.createElement("div");
+  restoreHint.className = "text-xs text-muted";
+  restoreHint.textContent =
+    "Sunucu bağlantısı gerekmeden .ngbak arşivi ve Recovery Kit ile tamamen çevrimdışı kurtarın.";
+
+  function makeField(id, labelText, type, placeholder) {
+    const f = document.createElement("div");
+    f.className = "field";
+    const l = document.createElement("label");
+    l.className = "field-label";
+    l.htmlFor = id;
+    l.textContent = labelText;
+    const inp = document.createElement("input");
+    inp.id = id;
+    inp.type = type;
+    inp.className = type === "password" ? "input" : "input mono";
+    inp.placeholder = placeholder;
+    inp.required = true;
+    f.append(l, inp);
+    return { field: f, input: inp };
+  }
+
+  const bakField = makeField(
+    "vault-restore-backup",
+    ".ngbak Arşiv Yolu",
+    "text",
+    "C:\\yedek\\depo.ngbak",
+  );
+  const kitField = makeField(
+    "vault-restore-kit",
+    "Recovery Kit Yolu",
+    "text",
+    "C:\\yedek\\recovery-kit.json",
+  );
+  const passField = makeField(
+    "vault-restore-pass",
+    "Recovery Kit Parolası",
+    "password",
+    "Parolanızı girin",
+  );
+  const destField = makeField(
+    "vault-restore-dest",
+    "Hedef Klasör",
+    "text",
+    "C:\\projeler\\kurtarilan-depo",
+  );
+
+  const restoreBtn = document.createElement("button");
+  restoreBtn.type = "submit";
+  restoreBtn.className = "btn btn-success";
+  restoreBtn.appendChild(createIcon("shield-check", { size: 14 }));
+  const resLbl = document.createElement("span");
+  resLbl.textContent = "Çevrimdışı Kurtar";
+  restoreBtn.appendChild(resLbl);
+
+  restoreBody.append(
+    restoreHint,
+    bakField.field,
+    kitField.field,
+    passField.field,
+    destField.field,
+    restoreBtn,
+  );
+  restoreBody.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    restoreBtn.disabled = true;
+    try {
+      await actions.onRestoreColdBackup({
+        backupFile: bakField.input.value.trim(),
+        recoveryKitPath: kitField.input.value.trim(),
+        passphrase: passField.input.value,
+        destDir: destField.input.value.trim(),
+      });
+      passField.input.value = "";
+    } finally {
+      restoreBtn.disabled = false;
+    }
+  });
+  restoreCard.append(restoreHead, restoreBody);
+
+  grid.append(exportCard, restoreCard);
+  wrap.appendChild(grid);
+  container.replaceChildren(wrap);
+}
+
+/**
+ * Render Security & Key Center view (`activeMode === "security"`).
+ *
+ * @param {HTMLElement | null} container
+ * @param {object | null} activeRepo
+ * @param {object} state
+ * @param {object} actions
+ */
+export function renderSecurityView(container, activeRepo, state, actions) {
+  if (!container) {
+    return;
+  }
+
+  const wrap = document.createElement("div");
+  wrap.className = "panel-scroll";
+
+  // Card 1: Identity & Key Overview
+  const idCard = document.createElement("div");
+  idCard.className = "card";
+  const idHead = document.createElement("div");
+  idHead.className = "card-header";
+  const idTitle = document.createElement("h2");
+  idTitle.className = "card-title";
+  idTitle.appendChild(createIcon("key", { size: 16, className: "text-green" }));
+  const idT = document.createElement("span");
+  idT.textContent = "Kimlik ve PQC Anahtar Özeti";
+  idTitle.appendChild(idT);
+  idHead.appendChild(idTitle);
+
+  const idBody = document.createElement("div");
+  idBody.className = "card-body";
+
+  if (!state.identity) {
+    const warn = document.createElement("div");
+    warn.className = "status-banner status-banner--warning";
+    warn.appendChild(createIcon("alert-triangle", { size: 14 }));
+    const txt = document.createElement("span");
+    txt.textContent =
+      "Henüz yerel bir kök kimlik oluşturulmadı. Başlangıç ekranından veya Ayarlar bölümünden kimliğinizi oluşturun.";
+    warn.appendChild(txt);
+    idBody.appendChild(warn);
+  } else {
+    const list = document.createElement("div");
+    list.className = "kv-list";
+    list.append(
+      makeKvRow("Kısa Parmak İzi", state.identity.short_fingerprint, true),
+      makeKvRow("Genel Anahtar Özeti", state.identity.pubkey_hash, true),
+      makeKvRow("Kök Kimlik Kasada", state.identity.has_root_identity ? "Mevcut" : "Yok"),
+      makeKvRow("PQC Takımı", state.identity.pqc_suite, true),
+    );
+    idBody.appendChild(list);
+
+    const copyRow = document.createElement("div");
+    copyRow.className = "row-wrap";
+    const copyPubBtn = document.createElement("button");
+    copyPubBtn.type = "button";
+    copyPubBtn.className = "btn btn-sm";
+    copyPubBtn.appendChild(createIcon("copy", { size: 13 }));
+    const cpl = document.createElement("span");
+    cpl.textContent = "Genel Anahtar Özetini Kopyala";
+    copyPubBtn.appendChild(cpl);
+    copyPubBtn.addEventListener("click", () =>
+      actions.onCopyText(state.identity.pubkey_hash, "Genel anahtar özeti"),
+    );
+    copyRow.appendChild(copyPubBtn);
+    idBody.appendChild(copyRow);
+  }
+  idCard.append(idHead, idBody);
+  wrap.appendChild(idCard);
+
+  // Two-col grid: Invite Bundle Export + Recovery Kit Creation
+  const topGrid = document.createElement("div");
+  topGrid.className = "two-col-grid";
+
+  const inviteExportCard = document.createElement("div");
+  inviteExportCard.className = "card";
+  const ieHead = document.createElement("div");
+  ieHead.className = "card-header";
+  const ieTitle = document.createElement("h2");
+  ieTitle.className = "card-title";
+  ieTitle.appendChild(createIcon("user-plus", { size: 16 }));
+  const iet = document.createElement("span");
+  iet.textContent = "Davet Paketi Dışa Aktar";
+  ieTitle.appendChild(iet);
+  ieHead.appendChild(ieTitle);
+
+  const ieBody = document.createElement("form");
+  ieBody.className = "card-body";
+  const ieOut = document.createElement("input");
+  ieOut.type = "text";
+  ieOut.className = "input mono";
+  ieOut.placeholder = "İsteğe bağlı çıktı dosya yolu (davet.json)";
+  ieOut.setAttribute("aria-label", "Davet paketi dosya yolu");
+
+  const ieBtnRow = document.createElement("div");
+  ieBtnRow.className = "row-wrap";
+  const ieBtn = document.createElement("button");
+  ieBtn.type = "submit";
+  ieBtn.className = "btn btn-primary";
+  ieBtn.disabled = !state.identity;
+  ieBtn.textContent = "Davet JSON Oluştur";
+  ieBtnRow.appendChild(ieBtn);
+
+  ieBody.append(ieOut, ieBtnRow);
+  if (latestInviteBundleJson) {
+    const pre = document.createElement("pre");
+    pre.className = "code-snippet-box";
+    pre.textContent = latestInviteBundleJson;
+    const copyInv = document.createElement("button");
+    copyInv.type = "button";
+    copyInv.className = "btn btn-sm";
+    copyInv.appendChild(createIcon("copy", { size: 13 }));
+    const cil = document.createElement("span");
+    cil.textContent = "JSON Kopyala";
+    copyInv.appendChild(cil);
+    copyInv.addEventListener("click", () =>
+      actions.onCopyText(latestInviteBundleJson, "Davet paketi"),
+    );
+    ieBody.append(pre, copyInv);
+  }
+  ieBody.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    ieBtn.disabled = true;
+    try {
+      const json = await actions.onExportInviteBundle(ieOut.value.trim() || null);
+      if (json) {
+        latestInviteBundleJson = json;
+        actions.onRerender();
+      }
+    } finally {
+      ieBtn.disabled = !state.identity;
+    }
+  });
+  inviteExportCard.append(ieHead, ieBody);
+
+  const kitCard = document.createElement("div");
+  kitCard.className = "card";
+  const kitHead = document.createElement("div");
+  kitHead.className = "card-header";
+  const kitTitle = document.createElement("h2");
+  kitTitle.className = "card-title";
+  kitTitle.appendChild(createIcon("lock", { size: 16 }));
+  const kt = document.createElement("span");
+  kt.textContent = "Kurtarma Kiti Oluştur (Recovery Kit)";
+  kitTitle.appendChild(kt);
+  kitHead.appendChild(kitTitle);
+
+  const kitBody = document.createElement("form");
+  kitBody.className = "card-body";
+  const kitHint = document.createElement("div");
+  kitHint.className = "text-xs text-muted";
+  kitHint.textContent =
+    "Kök kimliğiniz Argon2id ile şifrelenerek belirtilen yola 0600 izinleriyle kaydedilir.";
+
+  const kitPath = document.createElement("input");
+  kitPath.type = "text";
+  kitPath.className = "input mono";
+  kitPath.placeholder = "Çıktı yolu (ör. C:\\guvenli\\recovery-kit.json)";
+  kitPath.setAttribute("aria-label", "Kurtarma kiti dosya yolu");
+  kitPath.required = true;
+
+  const kitPass = document.createElement("input");
+  kitPass.type = "password";
+  kitPass.className = "input";
+  kitPass.placeholder = "Güçlü parola";
+  kitPass.setAttribute("aria-label", "Kurtarma kiti parolası");
+  kitPass.required = true;
+
+  const kitPassConfirm = document.createElement("input");
+  kitPassConfirm.type = "password";
+  kitPassConfirm.className = "input";
+  kitPassConfirm.placeholder = "Parola tekrarı";
+  kitPassConfirm.setAttribute("aria-label", "Kurtarma kiti parola tekrarı");
+  kitPassConfirm.required = true;
+
+  const kitErr = document.createElement("div");
+  kitErr.className = "text-xs text-red";
+  kitErr.hidden = true;
+
+  const kitBtn = document.createElement("button");
+  kitBtn.type = "submit";
+  kitBtn.className = "btn btn-success";
+  kitBtn.disabled = !state.identity?.has_root_identity;
+  kitBtn.textContent = "Kurtarma Kiti Kaydet";
+
+  kitBody.append(kitHint, kitPath, kitPass, kitPassConfirm, kitErr, kitBtn);
+  kitBody.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    kitErr.hidden = true;
+    if (!kitPass.value) {
+      kitErr.textContent = "Parola boş olamaz.";
+      kitErr.hidden = false;
+      return;
+    }
+    if (kitPass.value !== kitPassConfirm.value) {
+      kitErr.textContent = "Parolalar eşleşmiyor.";
+      kitErr.hidden = false;
+      return;
+    }
+    kitBtn.disabled = true;
+    try {
+      await actions.onExportRecoveryKit(kitPass.value, kitPath.value.trim());
+      kitPass.value = "";
+      kitPassConfirm.value = "";
+    } finally {
+      kitBtn.disabled = !state.identity?.has_root_identity;
+    }
+  });
+  kitCard.append(kitHead, kitBody);
+
+  topGrid.append(inviteExportCard, kitCard);
+  wrap.appendChild(topGrid);
+
+  // Repo Policy, Strict Signing Mode & Membership
+  if (activeRepo) {
+    const repoGrid = document.createElement("div");
+    repoGrid.className = "two-col-grid";
+
+    // Strict Mode & Policy Card
+    const policyCard = document.createElement("div");
+    policyCard.className = "card";
+    const polHead = document.createElement("div");
+    polHead.className = "card-header";
+    const polTitle = document.createElement("h2");
+    polTitle.className = "card-title";
+    polTitle.appendChild(createIcon("shield", { size: 16 }));
+    const pt = document.createElement("span");
+    pt.textContent = `Depo Politikası (${activeRepo.repo_name})`;
+    polTitle.appendChild(pt);
+    polHead.appendChild(polTitle);
+
+    const polBody = document.createElement("form");
+    polBody.className = "card-body";
+
+    const socialField = document.createElement("div");
+    socialField.className = "field";
+    const sLbl = document.createElement("label");
+    sLbl.className = "field-label";
+    sLbl.htmlFor = "sec-social-policy";
+    sLbl.textContent = "Sosyal Geçmiş Politikası";
+    const socialSelect = document.createElement("select");
+    socialSelect.id = "sec-social-policy";
+    socialSelect.className = "select";
+    for (const [val, txt] of [
+      ["FromJoin", "Katılım Sonrası (from-join)"],
+      ["Full", "Tam Geçmiş (full)"],
+    ]) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = txt;
+      socialSelect.appendChild(opt);
+    }
+    socialSelect.value = activeRepo.social_history_policy === "full" ? "Full" : "FromJoin";
+    socialField.append(sLbl, socialSelect);
+
+    const codeField = document.createElement("div");
+    codeField.className = "field";
+    const cLbl = document.createElement("label");
+    cLbl.className = "field-label";
+    cLbl.htmlFor = "sec-code-policy";
+    cLbl.textContent = "Kod Geçmişi Politikası";
+    const codeSelect = document.createElement("select");
+    codeSelect.id = "sec-code-policy";
+    codeSelect.className = "select";
+    for (const [val, txt] of [
+      ["Full", "Tam Geçmiş (full)"],
+      ["FreshBaseline", "Yeni Başlangıç Çizgisi (fresh-baseline)"],
+    ]) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = txt;
+      codeSelect.appendChild(opt);
+    }
+    codeSelect.value =
+      activeRepo.code_history_policy === "fresh-baseline" ? "FreshBaseline" : "Full";
+    codeField.append(cLbl, codeSelect);
+
+    const strictRow = document.createElement("label");
+    strictRow.className = "checkbox-row";
+    const strictCheck = document.createElement("input");
+    strictCheck.type = "checkbox";
+    strictCheck.checked = activeRepo.strict_human_presence === true;
+    const strictText = document.createElement("span");
+    strictText.textContent = "Katı İmzalama Modu (Strict Human Presence)";
+    strictRow.append(strictCheck, strictText);
+
+    const polNote = document.createElement("div");
+    polNote.className = "text-xs text-muted";
+    polNote.textContent =
+      "Politika değişikliği imzalı yeni bir epoch döndürür (Admin yetkisi gerekir).";
+
+    const polBtn = document.createElement("button");
+    polBtn.type = "submit";
+    polBtn.className = "btn btn-primary";
+    polBtn.textContent = "Politikayı Güncelle ve Epoch Döndür";
+
+    polBody.append(socialField, codeField, strictRow, polNote, polBtn);
+    polBody.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      polBtn.disabled = true;
+      try {
+        await actions.onUpdateRepoPolicy({
+          social_history: socialSelect.value,
+          code_history: codeSelect.value,
+          strict_human_presence: strictCheck.checked,
+        });
+      } finally {
+        polBtn.disabled = false;
+      }
+    });
+    policyCard.append(polHead, polBody);
+
+    // Invite Member Card
+    const inviteCard = document.createElement("div");
+    inviteCard.className = "card";
+    const invHead = document.createElement("div");
+    invHead.className = "card-header";
+    const invTitle = document.createElement("h2");
+    invTitle.className = "card-title";
+    invTitle.appendChild(createIcon("user-plus", { size: 16 }));
+    const it = document.createElement("span");
+    it.textContent = "Üye Davet Et";
+    invTitle.appendChild(it);
+    invHead.appendChild(invTitle);
+
+    const invBody = document.createElement("form");
+    invBody.className = "card-body";
+    const invJson = document.createElement("textarea");
+    invJson.className = "textarea mono";
+    invJson.placeholder = "Arkadaşınızın dışa aktardığı davet paketi JSON içeriğini yapıştırın";
+    invJson.setAttribute("aria-label", "Davet JSON içeriği");
+    invJson.required = true;
+
+    const roleSelect = document.createElement("select");
+    roleSelect.className = "select";
+    roleSelect.setAttribute("aria-label", "Üye rolü");
+    for (const [val, txt] of [
+      ["Member", "Member (Üye)"],
+      ["ReadOnly", "ReadOnly (Salt Okunur)"],
+      ["Admin", "Admin (Yönetici)"],
+    ]) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = txt;
+      roleSelect.appendChild(opt);
+    }
+
+    const invBtn = document.createElement("button");
+    invBtn.type = "submit";
+    invBtn.className = "btn btn-success";
+    invBtn.textContent = "Davet Et ve Epoch Döndür";
+
+    invBody.append(invJson, roleSelect, invBtn);
+    invBody.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const raw = invJson.value.trim();
+      if (!raw) {
+        return;
+      }
+      invBtn.disabled = true;
+      try {
+        await actions.onInviteMember(raw, roleSelect.value);
+        invJson.value = "";
+      } finally {
+        invBtn.disabled = false;
+      }
+    });
+    inviteCard.append(invHead, invBody);
+
+    repoGrid.append(policyCard, inviteCard);
+    wrap.appendChild(repoGrid);
+
+    // Members & Safety Numbers Verification Cards
+    const membersCard = document.createElement("div");
+    membersCard.className = "card";
+    const memHead = document.createElement("div");
+    memHead.className = "card-header";
+    const memTitle = document.createElement("h2");
+    memTitle.className = "card-title";
+    memTitle.appendChild(createIcon("users", { size: 16 }));
+    const mt = document.createElement("span");
+    mt.textContent = `Ekip Üyeleri ve Güvenlik Numaraları (${state.members.length})`;
+    memTitle.appendChild(mt);
+    memHead.appendChild(memTitle);
+
+    const memBody = document.createElement("div");
+    memBody.className = "card-body";
+
+    if (state.members.length === 0) {
+      const emptyM = document.createElement("div");
+      emptyM.className = "text-sm text-muted";
+      emptyM.textContent = "Kayıtlı üye bulunamadı.";
+      memBody.appendChild(emptyM);
+    } else {
+      const grid = document.createElement("div");
+      grid.className = "two-col-grid";
+
+      for (const member of state.members) {
+        const card = document.createElement("div");
+        card.className = "member-row";
+
+        const top = document.createElement("div");
+        top.className = "member-row-top";
+        const hashWrap = document.createElement("div");
+        hashWrap.className = "row";
+        const hash = document.createElement("span");
+        hash.className = "mono text-xs font-semibold";
+        hash.textContent = String(member.user_pubkey_hash ?? "").slice(0, 16);
+        hashWrap.appendChild(hash);
+        if (member.is_self) {
+          const self = document.createElement("span");
+          self.className = "badge badge-info";
+          self.textContent = "Sen";
+          hashWrap.appendChild(self);
+        }
+
+        const role = document.createElement("span");
+        role.className = member.role === "Admin" ? "badge badge-verified" : "badge";
+        role.textContent = String(member.role ?? "Member");
+        top.append(hashWrap, role);
+
+        const dev = document.createElement("div");
+        dev.className = "text-xs text-muted";
+        dev.textContent = `${Number(member.device_count ?? 0)} cihaz`;
+
+        const safetyRow = document.createElement("div");
+        safetyRow.className = "member-safety-row";
+        const sn = document.createElement("div");
+        sn.className = "safety-number";
+        sn.textContent = member.safety_number || "—";
+        const cp = document.createElement("button");
+        cp.type = "button";
+        cp.className = "btn btn-ghost btn-icon";
+        cp.setAttribute("aria-label", "Güvenlik numarasını kopyala");
+        cp.appendChild(createIcon("copy", { size: 13 }));
+        cp.addEventListener("click", () =>
+          actions.onCopyText(member.safety_number, "Güvenlik numarası"),
+        );
+        safetyRow.append(sn, cp);
+
+        card.append(top, dev, safetyRow);
+
+        if (!member.is_self) {
+          const actionRow = document.createElement("div");
+          actionRow.className = "row-wrap";
+          if (pendingRevokeHash === member.user_pubkey_hash) {
+            const confirmBtn = document.createElement("button");
+            confirmBtn.type = "button";
+            confirmBtn.className = "btn btn-sm btn-danger";
+            confirmBtn.textContent = "İptali Onayla";
+            confirmBtn.addEventListener("click", async () => {
+              confirmBtn.disabled = true;
+              try {
+                await actions.onRevokeMember(member.user_pubkey_hash);
+              } finally {
+                pendingRevokeHash = null;
+                actions.onRerender();
+              }
+            });
+            const cancelBtn = document.createElement("button");
+            cancelBtn.type = "button";
+            cancelBtn.className = "btn btn-sm btn-ghost";
+            cancelBtn.textContent = "Vazgeç";
+            cancelBtn.addEventListener("click", () => {
+              pendingRevokeHash = null;
+              actions.onRerender();
+            });
+            actionRow.append(confirmBtn, cancelBtn);
+          } else {
+            const revBtn = document.createElement("button");
+            revBtn.type = "button";
+            revBtn.className = "btn btn-sm btn-danger";
+            revBtn.appendChild(createIcon("user-minus", { size: 12 }));
+            const rl = document.createElement("span");
+            rl.textContent = "Erişimi İptal Et";
+            revBtn.appendChild(rl);
+            revBtn.addEventListener("click", () => {
+              pendingRevokeHash = member.user_pubkey_hash;
+              actions.onRerender();
+            });
+            actionRow.appendChild(revBtn);
+          }
+          card.appendChild(actionRow);
+        }
+
+        grid.appendChild(card);
+      }
+
+      memBody.appendChild(grid);
+    }
+
+    membersCard.append(memHead, memBody);
+    wrap.appendChild(membersCard);
+  }
+
+  container.replaceChildren(wrap);
+}

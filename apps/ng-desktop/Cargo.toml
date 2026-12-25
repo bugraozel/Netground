@@ -1,0 +1,41 @@
+[package]
+name = "ng-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "ng_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ng-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { workspace = true }
+
+[dependencies]
+tauri = { workspace = true }
+ng-crypto = { workspace = true }
+ng-vcs = { workspace = true }
+ng-social = { workspace = true }
+ng-sync = { workspace = true }
+ng-core = { workspace = true }
+ng-mcp = { workspace = true }
+gix = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+ng-server = { workspace = true }
+sqlx = { workspace = true }
+tempfile = { workspace = true }

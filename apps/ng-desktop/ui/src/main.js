@@ -1,0 +1,2151 @@
+/**
+ * Netground Desktop Application Bootstrap (`apps/ng-desktop/ui/src/main.js`).
+ * Wires all 4 zones, Command Palette (`Ctrl+K`), live MCP `WriteGuarded` Approval Modal,
+ * Tauri backend events (`netground://approval-requested`, `netground://repo-signal`),
+ * Zero-Trust Onboarding / Settings, and Repo / Commit modals.
+ */
+
+import { initApprovalModal } from "./approval_modal.js";
+import {
+  EVENTS,
+  cloneRepo,
+  commitAndPush,
+  createSnapshot,
+  exportColdBackup,
+  exportInviteBundle,
+  exportRecoveryKit,
+  fetchRepo,
+  getCommitDiff,
+  getCommitHistory,
+  getCryptoProof,
+  getMcpConfig,
+  getOverview,
+  getRepoDiff,
+  getRepoStatus,
+  hasTauriRuntime,
+  initIdentity,
+  initRepo,
+  inviteMember,
+  listChannels,
+  listMcpGrants,
+  listPendingApprovals,
+  listRepoFiles,
+  listRepoMembers,
+  listSnapshots,
+  listenEvent,
+  pullRepo,
+  readChannelMessages,
+  readMcpAudit,
+  readRepoFile,
+  restoreColdBackup,
+  revokeMcpGrant,
+  revokeMember,
+  searchPalette,
+  sendChannelMessage,
+  sendCommitPing,
+  sendReviewComment,
+  setMcpGrant,
+  setServerUrl,
+  updateRepoPolicy,
+} from "./bridge.js";
+import { buildDefaultQuickActions, initCommandPalette } from "./command_palette.js";
+import { createIcon } from "./icons.js";
+import { closeSecurityPopover, createVerificationBadge } from "./security_popover.js";
+import { store } from "./state.js";
+import { renderChatView } from "./views/chat_view.js";
+import { renderCodeView } from "./views/code_view.js";
+import { renderInspector } from "./views/inspector.js";
+import { renderMcpAiView } from "./views/mcp_ai_view.js";
+import { renderSidebar, renderWorkspaceRail } from "./views/sidebar.js";
+import { renderSecurityView, renderVaultView } from "./views/vault_security_view.js";
+
+const appShell = document.getElementById("app-shell");
+const railEl = document.getElementById("workspace-rail");
+const sidebarEl = document.getElementById("nav-sidebar");
+const topbarEl = document.getElementById("workspace-topbar");
+const syncBarEl = document.getElementById("sync-progress-bar");
+const contentEl = document.getElementById("workspace-content");
+const inspectorEl = document.getElementById("context-inspector");
+const paletteEl = document.getElementById("command-palette-modal");
+const approvalEl = document.getElementById("approval-modal");
+const toastRegionEl = document.getElementById("toast-region");
+const actionModalRootEl = document.getElementById("action-modal-root");
+
+let repoLoadSeq = 0;
+let channelLoadSeq = 0;
+let filePreviewSeq = 0;
+let mcpHubSeq = 0;
+let mcpConfigSeq = 0;
+let splitDiffSeq = 0;
+let commitProofSeq = 0;
+let commitDiffSeq = 0;
+let lineAnchor = null;
+const SIGNAL_TOAST_THROTTLE_MS = 2500;
+const SIGNAL_ERROR_TOAST_THROTTLE_MS = 10000;
+const SIGNAL_TOAST_CACHE_MAX = 128;
+
+let signalRefreshTimer = null;
+let signalFetchInFlight = false;
+let signalPendingRepoId = null;
+let lastSignalErrorToastAt = 0;
+const signalToastState = new Map();
+let activeActionModalClose = null;
+
+function formatRepoSignalToast(repoName, kind) {
+  if (kind === "ManifestUpdated") {
+    return `${repoName}: yeni şifreli commit / güncelleme (Fetchle & İncele)`;
+  }
+  if (kind === "SocialEventAppended") {
+    return `${repoName}: yeni şifreli ekip mesajı`;
+  }
+  if (kind === "EpochUpdated") {
+    return `${repoName}: ekip üyeliği veya politika güncellendi`;
+  }
+  if (kind === "SnapshotCreated") {
+    return `${repoName}: yeni sunucu snapshot oluşturuldu`;
+  }
+  return `${repoName}: yeni şifreli güncelleme alındı`;
+}
+
+function shouldEmitSignalToast(key, seq) {
+  const now = Date.now();
+  const prev = signalToastState.get(key);
+  if (prev) {
+    const duplicateSeq = seq !== null && prev.seq !== null && seq <= prev.seq;
+    const withinThrottle = now - prev.atMs < SIGNAL_TOAST_THROTTLE_MS;
+    if (duplicateSeq || withinThrottle) {
+      return false;
+    }
+  }
+  if (signalToastState.size >= SIGNAL_TOAST_CACHE_MAX && !signalToastState.has(key)) {
+    const oldestKey = signalToastState.keys().next().value;
+    if (oldestKey !== undefined) {
+      signalToastState.delete(oldestKey);
+    }
+  }
+  signalToastState.set(key, { seq, atMs: now });
+  return true;
+}
+
+function scheduleActiveRepoSignalSync(repoId) {
+  if (!repoId) {
+    return;
+  }
+  signalPendingRepoId = repoId;
+  if (signalRefreshTimer !== null) {
+    globalThis.clearTimeout(signalRefreshTimer);
+  }
+  signalRefreshTimer = globalThis.setTimeout(() => {
+    signalRefreshTimer = null;
+    drainSignalSync();
+  }, 250);
+}
+
+async function drainSignalSync() {
+  if (signalFetchInFlight) {
+    return;
+  }
+  signalFetchInFlight = true;
+  try {
+    while (signalPendingRepoId) {
+      const targetRepoId = signalPendingRepoId;
+      signalPendingRepoId = null;
+      if (store.getState().activeRepoId !== targetRepoId) {
+        continue;
+      }
+      try {
+        await fetchRepo(targetRepoId);
+      } catch (err) {
+        const now = Date.now();
+        if (now - lastSignalErrorToastAt >= SIGNAL_ERROR_TOAST_THROTTLE_MS) {
+          lastSignalErrorToastAt = now;
+          store.pushToast({
+            kind: "warning",
+            message: `Otomatik fetch başarısız: ${errMessage(err)}`,
+          });
+        }
+        continue;
+      }
+      if (store.getState().activeRepoId === targetRepoId) {
+        await loadRepoData(targetRepoId);
+      }
+    }
+  } finally {
+    signalFetchInFlight = false;
+  }
+}
+
+function isApprovalBlocking() {
+  return (
+    Boolean(approvalEl && !approvalEl.hidden) ||
+    store.getState().pendingApprovals.length > 0
+  );
+}
+
+function errMessage(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function parseServerUrlParts(rawUrl) {
+  const value = String(rawUrl ?? "").trim();
+  const idx = value.indexOf("://");
+  if (idx > 0) {
+    return {
+      scheme: value.slice(0, idx) === "http" ? "http" : "https",
+      host: value.slice(idx + 3),
+    };
+  }
+  return { scheme: "https", host: value };
+}
+
+function composeServerUrl(scheme, rawHost) {
+  const trimmed = String(rawHost ?? "").trim();
+  if (!trimmed) {
+    return "";
+  }
+  if (trimmed.includes("://")) {
+    return trimmed;
+  }
+  return `${scheme}://${trimmed}`;
+}
+
+async function copyToClipboard(text, label = "Metin") {
+  const str = String(text ?? "");
+  if (!str) {
+    return;
+  }
+  try {
+    if (globalThis.navigator?.clipboard?.writeText) {
+      await globalThis.navigator.clipboard.writeText(str);
+      store.pushToast({ kind: "success", message: `${label} panoya kopyalandı.` });
+    } else {
+      store.pushToast({
+        kind: "warning",
+        message: `${label} otomatik kopyalanamadı; metni seçip Ctrl+C ile kopyalayın.`,
+      });
+    }
+  } catch (err) {
+    store.pushToast({ kind: "error", message: `${label} kopyalanamadı: ${errMessage(err)}` });
+  }
+}
+
+function closeActionModal() {
+  if (activeActionModalClose) {
+    const fn = activeActionModalClose;
+    activeActionModalClose = null;
+    fn();
+  }
+}
+
+function openActionModal({ title, icon = "folder", wide = false, buildBody }) {
+  closeSecurityPopover();
+  closeActionModal();
+  if (!actionModalRootEl) {
+    return;
+  }
+
+  const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop action-modal-root";
+  backdrop.setAttribute("role", "dialog");
+  backdrop.setAttribute("aria-modal", "true");
+  backdrop.setAttribute("aria-label", title);
+
+  const dialog = document.createElement("div");
+  dialog.className = wide ? "modal-dialog modal-dialog--wide" : "modal-dialog";
+
+  const header = document.createElement("div");
+  header.className = "modal-header";
+  const h2 = document.createElement("h2");
+  h2.className = "modal-title";
+  h2.appendChild(createIcon(icon, { size: 17 }));
+  const t = document.createElement("span");
+  t.textContent = title;
+  h2.appendChild(t);
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "btn btn-ghost btn-icon";
+  closeBtn.setAttribute("aria-label", "Pencereyi kapat");
+  closeBtn.appendChild(createIcon("x", { size: 16 }));
+  closeBtn.addEventListener("click", () => closeActionModal());
+
+  header.append(h2, closeBtn);
+
+  const body = document.createElement("div");
+  body.className = "modal-body";
+  buildBody(body, () => closeActionModal());
+
+  dialog.append(header, body);
+  backdrop.appendChild(dialog);
+  actionModalRootEl.replaceChildren(backdrop);
+
+  function onBackdropClick(event) {
+    if (event.target === backdrop) {
+      closeActionModal();
+    }
+  }
+  function onKeydown(event) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeActionModal();
+    }
+  }
+
+  backdrop.addEventListener("click", onBackdropClick);
+  document.addEventListener("keydown", onKeydown, true);
+
+  activeActionModalClose = () => {
+    backdrop.removeEventListener("click", onBackdropClick);
+    document.removeEventListener("keydown", onKeydown, true);
+    actionModalRootEl.replaceChildren();
+    if (prevActive && typeof prevActive.focus === "function") {
+      prevActive.focus();
+    }
+  };
+
+  const firstInput = body.querySelector("input, textarea, select, button");
+  if (firstInput instanceof HTMLElement) {
+    firstInput.focus();
+  }
+}
+
+function openRepoCreateOrCloneModal() {
+  openActionModal({
+    title: "Yeni Şifreli Depo veya Klonla",
+    icon: "folder",
+    wide: true,
+    buildBody(body, close) {
+      const tabs = document.createElement("div");
+      tabs.className = "mode-switch";
+
+      const initTab = document.createElement("button");
+      initTab.type = "button";
+      initTab.className = "mode-tab active";
+      initTab.textContent = "Yeni Depo Başlat";
+
+      const cloneTab = document.createElement("button");
+      cloneTab.type = "button";
+      cloneTab.className = "mode-tab";
+      cloneTab.textContent = "Depo Klonla";
+      tabs.append(initTab, cloneTab);
+
+      const pane = document.createElement("div");
+      pane.className = "stack";
+
+      function showInit() {
+        initTab.className = "mode-tab active";
+        cloneTab.className = "mode-tab";
+
+        const form = document.createElement("form");
+        form.className = "stack";
+
+        const nameField = document.createElement("div");
+        nameField.className = "field";
+        const nLbl = document.createElement("label");
+        nLbl.className = "field-label";
+        nLbl.htmlFor = "repo-init-name";
+        nLbl.textContent = "Depo Adı";
+        const nameInput = document.createElement("input");
+        nameInput.id = "repo-init-name";
+        nameInput.type = "text";
+        nameInput.className = "input";
+        nameInput.placeholder = "ornek-proje";
+        nameInput.required = true;
+        nameField.append(nLbl, nameInput);
+
+        const pathField = document.createElement("div");
+        pathField.className = "field";
+        const pLbl = document.createElement("label");
+        pLbl.className = "field-label";
+        pLbl.htmlFor = "repo-init-path";
+        pLbl.textContent = "Yerel Klasör Yolu";
+        const pathInput = document.createElement("input");
+        pathInput.id = "repo-init-path";
+        pathInput.type = "text";
+        pathInput.className = "input mono";
+        pathInput.placeholder = "C:\\projeler\\ornek-proje";
+        pathInput.required = true;
+        pathField.append(pLbl, pathInput);
+
+        const polGrid = document.createElement("div");
+        polGrid.className = "form-grid";
+
+        const socSel = document.createElement("select");
+        socSel.className = "select";
+        for (const [val, txt] of [
+          ["FromJoin", "Sosyal Geçmiş: Katılım Sonrası"],
+          ["Full", "Sosyal Geçmiş: Tam"],
+        ]) {
+          const o = document.createElement("option");
+          o.value = val;
+          o.textContent = txt;
+          socSel.appendChild(o);
+        }
+
+        const codeSel = document.createElement("select");
+        codeSel.className = "select";
+        for (const [val, txt] of [
+          ["Full", "Kod Geçmişi: Tam"],
+          ["FreshBaseline", "Kod Geçmişi: Yeni Başlangıç"],
+        ]) {
+          const o = document.createElement("option");
+          o.value = val;
+          o.textContent = txt;
+          codeSel.appendChild(o);
+        }
+        polGrid.append(socSel, codeSel);
+
+        const strictRow = document.createElement("label");
+        strictRow.className = "checkbox-row";
+        const strictCb = document.createElement("input");
+        strictCb.type = "checkbox";
+        const strictLbl = document.createElement("span");
+        strictLbl.textContent = "Katı İmzalama Modu (Strict Human Presence)";
+        strictRow.append(strictCb, strictLbl);
+
+        const submitBtn = document.createElement("button");
+        submitBtn.type = "submit";
+        submitBtn.className = "btn btn-primary";
+        submitBtn.textContent = "Şifreli Depoyu Oluştur";
+
+        form.append(nameField, pathField, polGrid, strictRow, submitBtn);
+        form.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          submitBtn.disabled = true;
+          try {
+            const ws = await initRepo(pathInput.value.trim(), nameInput.value.trim(), {
+              social_history: socSel.value,
+              code_history: codeSel.value,
+              strict_human_presence: strictCb.checked,
+            });
+            store.pushToast({ kind: "success", message: `${ws.repo_name} deposu oluşturuldu.` });
+            close();
+            await refreshOverview(ws.repo_id);
+          } catch (err) {
+            store.pushToast({ kind: "error", message: errMessage(err) });
+          } finally {
+            submitBtn.disabled = false;
+          }
+        });
+        pane.replaceChildren(form);
+      }
+
+      function showClone() {
+        initTab.className = "mode-tab";
+        cloneTab.className = "mode-tab active";
+
+        const form = document.createElement("form");
+        form.className = "stack";
+
+        const idField = document.createElement("div");
+        idField.className = "field";
+        const iLbl = document.createElement("label");
+        iLbl.className = "field-label";
+        iLbl.htmlFor = "repo-clone-id";
+        iLbl.textContent = "Repo ID (UUID)";
+        const idInput = document.createElement("input");
+        idInput.id = "repo-clone-id";
+        idInput.type = "text";
+        idInput.className = "input mono";
+        idInput.placeholder = "00000000-0000-0000-0000-000000000000";
+        idInput.required = true;
+        idField.append(iLbl, idInput);
+
+        const destField = document.createElement("div");
+        destField.className = "field";
+        const dLbl = document.createElement("label");
+        dLbl.className = "field-label";
+        dLbl.htmlFor = "repo-clone-dest";
+        dLbl.textContent = "Hedef Klasör";
+        const destInput = document.createElement("input");
+        destInput.id = "repo-clone-dest";
+        destInput.type = "text";
+        destInput.className = "input mono";
+        destInput.placeholder = "C:\\projeler\\klon-depo";
+        destInput.required = true;
+        destField.append(dLbl, destInput);
+
+        const submitBtn = document.createElement("button");
+        submitBtn.type = "submit";
+        submitBtn.className = "btn btn-success";
+        submitBtn.textContent = "Depoyu Klonla";
+
+        form.append(idField, destField, submitBtn);
+        form.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          submitBtn.disabled = true;
+          try {
+            const repoId = idInput.value.trim();
+            await cloneRepo(repoId, destInput.value.trim());
+            store.pushToast({ kind: "success", message: "Depo başarıyla klonlandı." });
+            close();
+            await refreshOverview(repoId);
+          } catch (err) {
+            store.pushToast({ kind: "error", message: errMessage(err) });
+          } finally {
+            submitBtn.disabled = false;
+          }
+        });
+        pane.replaceChildren(form);
+      }
+
+      initTab.addEventListener("click", showInit);
+      cloneTab.addEventListener("click", showClone);
+      body.append(tabs, pane);
+      showInit();
+    },
+  });
+}
+
+function openCommitPushModal() {
+  const activeRepo = store.selectActiveRepo();
+  if (!activeRepo) {
+    return;
+  }
+
+  openActionModal({
+    title: `Commit & Push — ${activeRepo.repo_name}`,
+    icon: "upload",
+    buildBody(body, close) {
+      const form = document.createElement("form");
+      form.className = "stack";
+
+      const msgField = document.createElement("div");
+      msgField.className = "field";
+      const mLbl = document.createElement("label");
+      mLbl.className = "field-label";
+      mLbl.htmlFor = "commit-msg-input";
+      mLbl.textContent = "Commit Mesajı";
+      const msgInput = document.createElement("input");
+      msgInput.id = "commit-msg-input";
+      msgInput.type = "text";
+      msgInput.className = "input";
+      msgInput.placeholder = "Değişikliği özetleyen commit mesajı";
+      msgField.append(mLbl, msgInput);
+
+      const authorGrid = document.createElement("div");
+      authorGrid.className = "form-grid";
+      const nameInput = document.createElement("input");
+      nameInput.type = "text";
+      nameInput.className = "input";
+      nameInput.placeholder = "Yazar adı";
+      nameInput.value = store.getState().identity?.short_fingerprint || "Netground Kullanıcısı";
+      nameInput.required = true;
+
+      const emailInput = document.createElement("input");
+      emailInput.type = "email";
+      emailInput.className = "input";
+      emailInput.placeholder = "yazar@netground.local";
+      emailInput.value = "dev@netground.local";
+      emailInput.required = true;
+      authorGrid.append(nameInput, emailInput);
+
+      const pingField = document.createElement("div");
+      pingField.className = "field";
+      const pLbl = document.createElement("label");
+      pLbl.className = "field-label";
+      pLbl.htmlFor = "commit-ping-input";
+      pLbl.textContent = "İsteğe Bağlı Ekip Pingi";
+      const pingInput = document.createElement("input");
+      pingInput.id = "commit-ping-input";
+      pingInput.type = "text";
+      pingInput.className = "input";
+      pingInput.placeholder = "Örn. knk güncelledim";
+      pingField.append(pLbl, pingInput);
+
+      const submitBtn = document.createElement("button");
+      submitBtn.type = "submit";
+      submitBtn.className = "btn btn-primary";
+      submitBtn.textContent = "İmzala ve Push Et";
+
+      form.append(msgField, authorGrid, pingField, submitBtn);
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        submitBtn.disabled = true;
+        store.setState({ syncing: true, syncLabel: "İmzalanıp gönderiliyor..." });
+        try {
+          const result = await commitAndPush({
+            repoId: activeRepo.repo_id,
+            commitMessage: msgInput.value.trim(),
+            authorName: nameInput.value.trim(),
+            authorEmail: emailInput.value.trim(),
+            paths: null,
+            pingMessage: pingInput.value.trim() || null,
+          });
+          store.pushToast({
+            kind: "success",
+            message: `Push tamamlandı: #${String(result.commit_oid).slice(0, 8)} (Manifest #${result.receipt.manifest_seq})`,
+          });
+          close();
+          await refreshOverview(activeRepo.repo_id);
+        } catch (err) {
+          store.pushToast({ kind: "error", message: errMessage(err) });
+        } finally {
+          store.setState({ syncing: false, syncLabel: "Hazır" });
+          submitBtn.disabled = false;
+        }
+      });
+
+      body.appendChild(form);
+    },
+  });
+}
+
+function renderOnboardingView(container, state) {
+  const wrap = document.createElement("div");
+  wrap.className = "onboarding-wrap";
+
+  const card = document.createElement("div");
+  card.className = "onboarding-card";
+
+  const hero = document.createElement("div");
+  hero.className = "onboarding-hero";
+  const iconBox = document.createElement("div");
+  iconBox.className = "onboarding-icon-box";
+  iconBox.appendChild(createIcon("shield-check", { size: 24 }));
+  const heroText = document.createElement("div");
+  const title = document.createElement("h1");
+  title.className = "onboarding-title";
+  title.textContent = "Netground Sıfır Güven Masaüstü";
+  const sub = document.createElement("div");
+  sub.className = "text-sm text-secondary";
+  sub.textContent =
+    "Kuantum sonrası hibrit şifreleme (ML-KEM-768 + ML-DSA-65) ile kod, sohbet ve yedeklerinizi tek yerde yönetin.";
+  heroText.append(title, sub);
+  hero.append(iconBox, heroText);
+  card.appendChild(hero);
+
+  if (!state.runtimeReady) {
+    const step = document.createElement("div");
+    step.className = "onboarding-step";
+    const banner = document.createElement("div");
+    banner.className = "status-banner status-banner--warning";
+    banner.appendChild(createIcon("alert-triangle", { size: 16 }));
+    const txt = document.createElement("span");
+    txt.textContent =
+      "Tauri masaüstü çalışma zamanı algılanmadı. Bu arayüz sahte veri üretmez; tam işlevsellik için uygulamayı 'cargo tauri' / 'ng-desktop' ikilisiyle çalıştırın.";
+    banner.appendChild(txt);
+    step.appendChild(banner);
+    card.appendChild(step);
+    wrap.appendChild(card);
+    container.replaceChildren(wrap);
+    return;
+  }
+
+  // Step 1: Identity
+  const step1 = document.createElement("div");
+  step1.className = "onboarding-step";
+  const s1Title = document.createElement("div");
+  s1Title.className = "row";
+  s1Title.appendChild(
+    createIcon(state.identity ? "check-circle" : "key", {
+      size: 16,
+      className: state.identity ? "text-green" : "text-blue",
+    }),
+  );
+  const s1Text = document.createElement("span");
+  s1Text.className = "font-semibold";
+  s1Text.textContent = state.identity
+    ? `1. Kök Kimlik Hazır (${state.identity.short_fingerprint})`
+    : "1. Sunucu Bağlantısı ve Kök Kimlik Oluştur";
+  s1Title.appendChild(s1Text);
+  step1.appendChild(s1Title);
+
+  if (!state.identity) {
+    const parts = parseServerUrlParts(state.serverUrl || "127.0.0.1:8080");
+    const form = document.createElement("form");
+    form.className = "stack";
+
+    const urlField = document.createElement("div");
+    urlField.className = "field";
+    const uLbl = document.createElement("label");
+    uLbl.className = "field-label";
+    uLbl.htmlFor = "onboard-server-host";
+    uLbl.textContent = "Sunucu Adresi";
+    const urlGroup = document.createElement("div");
+    urlGroup.className = "url-input-group";
+    const schemeSel = document.createElement("select");
+    schemeSel.id = "onboard-server-scheme";
+    schemeSel.className = "select";
+    schemeSel.setAttribute("aria-label", "Sunucu protokolü");
+    for (const s of ["https", "http"]) {
+      const o = document.createElement("option");
+      o.value = s;
+      o.textContent = s;
+      schemeSel.appendChild(o);
+    }
+    schemeSel.value = state.serverUrl ? parts.scheme : "http";
+    const hostInput = document.createElement("input");
+    hostInput.id = "onboard-server-host";
+    hostInput.type = "text";
+    hostInput.className = "input mono";
+    hostInput.placeholder = "127.0.0.1:8080";
+    hostInput.value = parts.host || "127.0.0.1:8080";
+    hostInput.required = true;
+    urlGroup.append(schemeSel, hostInput);
+    urlField.append(uLbl, urlGroup);
+
+    const invField = document.createElement("div");
+    invField.className = "field";
+    const iLbl = document.createElement("label");
+    iLbl.className = "field-label";
+    iLbl.htmlFor = "onboard-invite-code";
+    iLbl.textContent = "Davet Kodu (isteğe bağlı)";
+    const invInput = document.createElement("input");
+    invInput.id = "onboard-invite-code";
+    invInput.type = "text";
+    invInput.className = "input mono";
+    invInput.placeholder = "Sunucu davet kodu gerektiriyorsa girin";
+    invField.append(iLbl, invInput);
+
+    const submitBtn = document.createElement("button");
+    submitBtn.type = "submit";
+    submitBtn.className = "btn btn-primary";
+    submitBtn.textContent = "Kök Kimliği Oluştur";
+
+    form.append(urlField, invField, submitBtn);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const targetUrl = composeServerUrl(schemeSel.value, hostInput.value);
+      if (!targetUrl) {
+        return;
+      }
+      submitBtn.disabled = true;
+      try {
+        await initIdentity(targetUrl, invInput.value.trim() || null);
+        store.pushToast({ kind: "success", message: "Hibrit PQC kök kimliği oluşturuldu." });
+        await refreshOverview();
+      } catch (err) {
+        store.pushToast({ kind: "error", message: errMessage(err) });
+      } finally {
+        submitBtn.disabled = false;
+      }
+    });
+    step1.appendChild(form);
+  }
+  card.appendChild(step1);
+
+  // Step 2: First Repo
+  const step2 = document.createElement("div");
+  step2.className = "onboarding-step";
+  const s2Title = document.createElement("div");
+  s2Title.className = "row";
+  s2Title.appendChild(createIcon("folder", { size: 16, className: "text-blue" }));
+  const s2Text = document.createElement("span");
+  s2Text.className = "font-semibold";
+  s2Text.textContent = "2. İlk Şifreli Deponuzu Başlatın veya Klonlayın";
+  s2Title.appendChild(s2Text);
+
+  const s2Btn = document.createElement("button");
+  s2Btn.type = "button";
+  s2Btn.className = "btn btn-success";
+  s2Btn.disabled = !state.identity;
+  s2Btn.appendChild(createIcon("plus", { size: 14 }));
+  const s2Lbl = document.createElement("span");
+  s2Lbl.textContent = "Yeni Depo veya Klonla";
+  s2Btn.appendChild(s2Lbl);
+  s2Btn.addEventListener("click", () => openRepoCreateOrCloneModal());
+  step2.append(s2Title, s2Btn);
+  card.appendChild(step2);
+
+  wrap.appendChild(card);
+  container.replaceChildren(wrap);
+}
+
+function renderSettingsView(container, state) {
+  const wrap = document.createElement("div");
+  wrap.className = "panel-scroll";
+
+  const card = document.createElement("div");
+  card.className = "card";
+  const head = document.createElement("div");
+  head.className = "card-header";
+  const title = document.createElement("h2");
+  title.className = "card-title";
+  title.appendChild(createIcon("settings", { size: 16 }));
+  const t = document.createElement("span");
+  t.textContent = "Ayarlar ve Sunucu Bağlantısı";
+  title.appendChild(t);
+  head.appendChild(title);
+
+  const body = document.createElement("div");
+  body.className = "card-body";
+
+  const parts = parseServerUrlParts(state.serverUrl || "127.0.0.1:8080");
+  const form = document.createElement("form");
+  form.className = "stack";
+
+  const urlField = document.createElement("div");
+  urlField.className = "field";
+  const uLbl = document.createElement("label");
+  uLbl.className = "field-label";
+  uLbl.htmlFor = "settings-server-host";
+  uLbl.textContent = "Netground Sunucu Adresi";
+  const urlGroup = document.createElement("div");
+  urlGroup.className = "url-input-group";
+  const schemeSel = document.createElement("select");
+  schemeSel.id = "settings-server-scheme";
+  schemeSel.className = "select";
+  schemeSel.setAttribute("aria-label", "Sunucu protokolü");
+  for (const s of ["https", "http"]) {
+    const o = document.createElement("option");
+    o.value = s;
+    o.textContent = s;
+    schemeSel.appendChild(o);
+  }
+  schemeSel.value = state.serverUrl ? parts.scheme : "http";
+  const hostInput = document.createElement("input");
+  hostInput.id = "settings-server-host";
+  hostInput.type = "text";
+  hostInput.className = "input mono";
+  hostInput.value = parts.host;
+  hostInput.placeholder = "127.0.0.1:8080";
+  hostInput.required = true;
+  urlGroup.append(schemeSel, hostInput);
+  urlField.append(uLbl, urlGroup);
+
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "submit";
+  saveBtn.className = "btn btn-primary";
+  saveBtn.disabled = !state.runtimeReady;
+  saveBtn.textContent = "Sunucu Adresini Kaydet";
+
+  form.append(urlField, saveBtn);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const url = composeServerUrl(schemeSel.value, hostInput.value);
+    if (!url) {
+      return;
+    }
+    saveBtn.disabled = true;
+    try {
+      const normalized = await setServerUrl(url);
+      store.setState({ serverUrl: normalized });
+      store.pushToast({ kind: "success", message: `Sunucu adresi güncellendi: ${normalized}` });
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    } finally {
+      saveBtn.disabled = !state.runtimeReady;
+    }
+  });
+
+  body.appendChild(form);
+
+  const extraRow = document.createElement("div");
+  extraRow.className = "row-wrap";
+  const repoBtn = document.createElement("button");
+  repoBtn.type = "button";
+  repoBtn.className = "btn";
+  repoBtn.disabled = !state.identity;
+  repoBtn.appendChild(createIcon("plus", { size: 14 }));
+  const rl = document.createElement("span");
+  rl.textContent = "Yeni Depo veya Klonla";
+  repoBtn.appendChild(rl);
+  repoBtn.addEventListener("click", () => openRepoCreateOrCloneModal());
+
+  const refreshBtn = document.createElement("button");
+  refreshBtn.type = "button";
+  refreshBtn.className = "btn";
+  refreshBtn.disabled = !state.runtimeReady;
+  refreshBtn.appendChild(createIcon("refresh", { size: 14 }));
+  const rfl = document.createElement("span");
+  rfl.textContent = "Durumu Yenile";
+  refreshBtn.appendChild(rfl);
+  refreshBtn.addEventListener("click", () => refreshOverview());
+
+  extraRow.append(repoBtn, refreshBtn);
+  body.appendChild(extraRow);
+
+  card.append(head, body);
+  wrap.appendChild(card);
+  container.replaceChildren(wrap);
+}
+
+function renderTopbar(state, activeRepo) {
+  if (!topbarEl) {
+    return;
+  }
+
+  const left = document.createElement("div");
+  left.className = "topbar-left";
+
+  const title = document.createElement("div");
+  title.className = "topbar-title";
+
+  if (state.activeMode === "security") {
+    title.appendChild(createIcon("shield-check", { size: 16, className: "text-green" }));
+    const s = document.createElement("span");
+    s.textContent = "Güvenlik ve Anahtar Merkezi";
+    title.appendChild(s);
+  } else if (state.activeMode === "mcp") {
+    title.appendChild(createIcon("sparkles", { size: 16, className: "text-blue" }));
+    const s = document.createElement("span");
+    s.textContent = "AI ve MCP Merkezi";
+    title.appendChild(s);
+  } else if (state.activeMode === "settings") {
+    title.appendChild(createIcon("settings", { size: 16 }));
+    const s = document.createElement("span");
+    s.textContent = "Ayarlar";
+    title.appendChild(s);
+  } else if (activeRepo) {
+    title.appendChild(createIcon(state.activeMode === "chat" ? "hash" : "folder", { size: 16 }));
+    const s = document.createElement("span");
+    s.textContent =
+      state.activeMode === "chat"
+        ? `${activeRepo.repo_name} / #${state.activeChannel}`
+        : activeRepo.repo_name;
+    title.appendChild(s);
+  } else {
+    title.appendChild(createIcon("shield", { size: 16, className: "text-green" }));
+    const s = document.createElement("span");
+    s.textContent = "Netground";
+    title.appendChild(s);
+  }
+  left.appendChild(title);
+
+  const right = document.createElement("div");
+  right.className = "topbar-right";
+
+  if (activeRepo && (state.activeMode === "code" || state.activeMode === "chat" || state.activeMode === "vault")) {
+    const switcher = document.createElement("div");
+    switcher.className = "mode-switch";
+
+    for (const [mode, label, icon] of [
+      ["code", "Kod", "code"],
+      ["chat", "Sohbet", "message-square"],
+      ["vault", "Kasa", "archive"],
+    ]) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = state.activeMode === mode ? "mode-tab active" : "mode-tab";
+      btn.appendChild(createIcon(icon, { size: 13 }));
+      const lbl = document.createElement("span");
+      lbl.textContent = label;
+      btn.appendChild(lbl);
+      btn.addEventListener("click", () => actions.onNavigateMode(mode));
+      switcher.appendChild(btn);
+    }
+    right.appendChild(switcher);
+
+    if (state.activeMode === "chat") {
+      right.appendChild(
+        createVerificationBadge(state.cryptoProof, { compact: true, placement: "top-right" }),
+      );
+    }
+  }
+
+  const paletteBtn = document.createElement("button");
+  paletteBtn.type = "button";
+  paletteBtn.className = "btn btn-sm btn-ghost";
+  paletteBtn.setAttribute("aria-label", "Komut Paletini aç (Ctrl+K)");
+  paletteBtn.appendChild(createIcon("search", { size: 13 }));
+  const pTxt = document.createElement("span");
+  pTxt.textContent = "Ctrl+K";
+  paletteBtn.appendChild(pTxt);
+  paletteBtn.addEventListener("click", () => actions.onOpenPalette());
+  right.appendChild(paletteBtn);
+
+  const inspBtn = document.createElement("button");
+  inspBtn.type = "button";
+  inspBtn.className = "btn btn-ghost btn-icon";
+  inspBtn.setAttribute(
+    "aria-label",
+    state.inspectorOpen ? "Sağ denetçiyi gizle" : "Sağ denetçiyi göster",
+  );
+  inspBtn.setAttribute("aria-pressed", state.inspectorOpen ? "true" : "false");
+  inspBtn.appendChild(createIcon("panel-right", { size: 15 }));
+  inspBtn.addEventListener("click", () => actions.onToggleInspector());
+  right.appendChild(inspBtn);
+
+  topbarEl.replaceChildren(left, right);
+}
+
+function renderToasts(toasts) {
+  if (!toastRegionEl) {
+    return;
+  }
+  const nodes = toasts.map((toast) => {
+    const el = document.createElement("div");
+    el.className = `toast toast-${toast.kind || "info"}`;
+    const iconName =
+      toast.kind === "success"
+        ? "check-circle"
+        : toast.kind === "warning"
+          ? "alert-triangle"
+          : toast.kind === "error"
+            ? "x-circle"
+            : "info";
+    el.appendChild(createIcon(iconName, { size: 16 }));
+    const text = document.createElement("div");
+    text.className = "toast-text";
+    text.textContent = toast.message;
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "btn btn-ghost btn-icon toast-close-btn";
+    closeBtn.setAttribute("aria-label", "Bildirimi kapat");
+    closeBtn.appendChild(createIcon("x", { size: 12 }));
+    closeBtn.addEventListener("click", () => store.dismissToast(toast.id));
+    el.append(text, closeBtn);
+    return el;
+  });
+  toastRegionEl.replaceChildren(...nodes);
+}
+
+async function loadRepoData(repoId, { keepSelectedFile = true } = {}) {
+  if (!repoId || !hasTauriRuntime()) {
+    return;
+  }
+  const seq = ++repoLoadSeq;
+  const chSeq = ++channelLoadSeq;
+  const state = store.getState();
+  const targetChannel = state.activeChannel;
+
+  const [
+    filesRes,
+    statusRes,
+    diffRes,
+    commitsRes,
+    proofRes,
+    channelsRes,
+    messagesRes,
+    membersRes,
+    snapshotsRes,
+  ] = await Promise.allSettled([
+    listRepoFiles(repoId, null),
+    getRepoStatus(repoId),
+    getRepoDiff(repoId, null, null),
+    getCommitHistory(repoId, null, 50),
+    getCryptoProof(repoId, null),
+    listChannels(repoId),
+    readChannelMessages(repoId, targetChannel),
+    listRepoMembers(repoId),
+    listSnapshots(repoId),
+  ]);
+
+  if (seq !== repoLoadSeq || store.getState().activeRepoId !== repoId) {
+    return;
+  }
+
+  const patch = { lastError: null };
+  if (filesRes.status === "fulfilled") {
+    patch.repoFiles = filesRes.value;
+  }
+  if (statusRes.status === "fulfilled") {
+    patch.repoStatus = statusRes.value;
+  }
+  if (diffRes.status === "fulfilled") {
+    patch.repoDiff = diffRes.value;
+  }
+  if (commitsRes.status === "fulfilled") {
+    patch.commitHistory = commitsRes.value;
+  }
+  if (proofRes.status === "fulfilled") {
+    patch.cryptoProof = proofRes.value;
+  }
+  if (channelsRes.status === "fulfilled") {
+    patch.channels = channelsRes.value;
+  }
+  if (
+    messagesRes.status === "fulfilled" &&
+    chSeq === channelLoadSeq &&
+    store.getState().activeChannel === targetChannel
+  ) {
+    patch.messages = messagesRes.value;
+  }
+  if (membersRes.status === "fulfilled") {
+    patch.members = membersRes.value;
+  }
+  if (snapshotsRes.status === "fulfilled") {
+    patch.snapshots = snapshotsRes.value;
+  }
+
+  store.setState(patch);
+
+  if (keepSelectedFile && store.getState().selectedFilePath) {
+    await loadFilePreview(repoId, store.getState().selectedFilePath, store.getState().selectedCommitOid);
+  } else if (patch.repoFiles && patch.repoFiles.length > 0 && !store.getState().selectedFilePath) {
+    await loadFilePreview(repoId, patch.repoFiles[0].path, null);
+  }
+}
+
+async function loadFilePreview(repoId, relPath, rev = null) {
+  const seq = ++filePreviewSeq;
+  if (!repoId || !relPath) {
+    lineAnchor = null;
+    store.setState({
+      selectedFilePath: null,
+      selectedFileView: null,
+      selectedLineRange: null,
+    });
+    return;
+  }
+  try {
+    const view = await readRepoFile(repoId, relPath, rev);
+    if (seq !== filePreviewSeq || store.getState().activeRepoId !== repoId) {
+      return;
+    }
+    lineAnchor = null;
+    store.setState({
+      selectedFilePath: view.path,
+      selectedFileView: view,
+      selectedLineRange: null,
+    });
+  } catch (err) {
+    if (seq !== filePreviewSeq || store.getState().activeRepoId !== repoId) {
+      return;
+    }
+    store.pushToast({ kind: "error", message: `Dosya okunamadı: ${errMessage(err)}` });
+  }
+}
+
+async function loadMcpHubData() {
+  if (!hasTauriRuntime()) {
+    return;
+  }
+  const seq = ++mcpHubSeq;
+  const cfgSeq = ++mcpConfigSeq;
+  const client = store.getState().mcpClient || "claude";
+  const [cfgRes, grantsRes, auditRes] = await Promise.allSettled([
+    getMcpConfig(client, null),
+    listMcpGrants(null),
+    readMcpAudit(),
+  ]);
+  if (seq !== mcpHubSeq) {
+    return;
+  }
+  const patch = {};
+  if (cfgRes.status === "fulfilled" && cfgSeq === mcpConfigSeq) {
+    patch.mcpConfig = cfgRes.value;
+  }
+  if (grantsRes.status === "fulfilled") {
+    patch.mcpGrants = grantsRes.value;
+  }
+  if (auditRes.status === "fulfilled") {
+    patch.mcpAudit = auditRes.value;
+  }
+  store.setState(patch);
+}
+
+async function refreshOverview(preferredRepoId = null) {
+  if (!hasTauriRuntime()) {
+    store.setState({ runtimeReady: false, loading: false, syncLabel: "Önizleme modu" });
+    return;
+  }
+
+  store.setState({ loading: true, syncLabel: "Yükleniyor..." });
+  try {
+    const overview = await getOverview();
+    const current = store.getState();
+    const candidateId = preferredRepoId ?? current.activeRepoId;
+    const stillExists = overview.workspaces.some((ws) => ws.repo_id === candidateId);
+    const nextRepoId = stillExists
+      ? candidateId
+      : overview.workspaces[0]?.repo_id ?? null;
+    const expanded =
+      current.expandedRepoIds.length > 0
+        ? current.expandedRepoIds.filter((id) =>
+            overview.workspaces.some((ws) => ws.repo_id === id),
+          )
+        : nextRepoId
+          ? [nextRepoId]
+          : [];
+
+    store.setState({
+      runtimeReady: true,
+      loading: false,
+      lastError: null,
+      syncLabel: overview.server_url ? "Senkronize" : "Çevrimdışı",
+      serverUrl: overview.server_url,
+      identity: overview.identity,
+      workspaces: overview.workspaces,
+      activeRepoId: nextRepoId,
+      expandedRepoIds:
+        nextRepoId && !expanded.includes(nextRepoId) ? [...expanded, nextRepoId] : expanded,
+    });
+
+    if (nextRepoId) {
+      await loadRepoData(nextRepoId);
+    } else {
+      store.resetRepoScopedState();
+    }
+  } catch (err) {
+    store.setState({
+      runtimeReady: true,
+      loading: false,
+      lastError: errMessage(err),
+      syncLabel: "Hata",
+    });
+    store.pushToast({ kind: "error", message: errMessage(err) });
+  }
+}
+
+async function openSplitDiffForCommit(oid) {
+  const activeRepo = store.selectActiveRepo();
+  if (!activeRepo || !oid) {
+    return;
+  }
+  const seq = ++splitDiffSeq;
+  const repoId = activeRepo.repo_id;
+  const summary =
+    store.getState().commitHistory.find((c) => c.oid === oid || c.short_oid === oid) ?? null;
+
+  try {
+    const [diffText, proof] = await Promise.all([
+      getCommitDiff(repoId, oid),
+      getCryptoProof(repoId, oid),
+    ]);
+    if (seq !== splitDiffSeq || store.getState().activeRepoId !== repoId) {
+      return;
+    }
+    store.setState({
+      splitDiffCommit: {
+        oid,
+        summary: summary ?? { oid, short_oid: oid.slice(0, 8), message_summary: "Commit Farkı" },
+        diff: diffText,
+        proof,
+      },
+    });
+  } catch (err) {
+    if (seq !== splitDiffSeq || store.getState().activeRepoId !== repoId) {
+      return;
+    }
+    store.pushToast({ kind: "error", message: `Diff açılamadı: ${errMessage(err)}` });
+  }
+}
+
+const approvalModal = initApprovalModal({
+  container: approvalEl,
+  onBeforeOpen() {
+    closeSecurityPopover();
+    closeActionModal();
+    palette.close();
+  },
+  async onRefreshQueue() {
+    const pending = await listPendingApprovals();
+    store.setState({ pendingApprovals: Array.isArray(pending) ? pending : [] });
+  },
+  onResolved(requestId, approved) {
+    store.setState((prev) => ({
+      pendingApprovals: prev.pendingApprovals.filter((req) => req.request_id !== requestId),
+    }));
+    store.pushToast({
+      kind: approved ? "success" : "warning",
+      message: approved ? "MCP isteği onaylandı." : "MCP isteği reddedildi.",
+    });
+  },
+  onError(err) {
+    store.pushToast({ kind: "error", message: `Onay yanıtı iletilemedi: ${errMessage(err)}` });
+  },
+});
+
+const palette = initCommandPalette({
+  container: paletteEl,
+  searchRemote: hasTauriRuntime() ? (q) => searchPalette(q) : null,
+  isBlocked: isApprovalBlocking,
+  getLocalItems() {
+    const state = store.getState();
+    const activeRepo = store.selectActiveRepo();
+    const items = [...buildDefaultQuickActions(activeRepo)];
+    for (const ws of state.workspaces) {
+      items.push({
+        kind: "repo",
+        repo_id: ws.repo_id,
+        repo_name: ws.repo_name,
+        title: ws.repo_name,
+        subtitle: `Epoch ${ws.epoch} · ${ws.repo_id}`,
+        target: ws.repo_id,
+      });
+    }
+    if (activeRepo) {
+      for (const ch of state.channels) {
+        items.push({
+          kind: "channel",
+          repo_id: activeRepo.repo_id,
+          repo_name: activeRepo.repo_name,
+          title: `#${ch.name}`,
+          subtitle: `${activeRepo.repo_name} şifreli kanal`,
+          target: ch.name,
+        });
+      }
+    }
+    return items;
+  },
+  async onSelect(item) {
+    if (item.kind === "action") {
+      const target = String(item.target ?? "");
+      if (target.startsWith("mode:code:")) {
+        actions.onNavigateMode("code", target.split(":")[2]);
+      } else if (target.startsWith("mode:")) {
+        actions.onNavigateMode(target.split(":")[1]);
+      }
+      return;
+    }
+
+    if (item.repo_id && item.repo_id !== store.getState().activeRepoId) {
+      await actions.onSelectRepo(item.repo_id, { expand: true });
+    }
+
+    if (item.kind === "channel") {
+      await actions.onSelectChannel(item.target);
+    } else if (item.kind === "file") {
+      store.setState({ activeMode: "code", activeCodeTab: "files" });
+      await loadFilePreview(item.repo_id, item.target, null);
+    } else if (item.kind === "commit") {
+      await actions.onJumpToCommit(item.target);
+    } else if (item.kind === "repo") {
+      store.setState({ activeMode: "code", activeCodeTab: "files" });
+    }
+  },
+  onOpenChange(open) {
+    store.setState({ paletteOpen: open });
+  },
+});
+
+const actions = {
+  getState() {
+    return store.getState();
+  },
+  onRerender() {
+    renderApp(store.getState());
+  },
+  onOpenPalette() {
+    palette.open();
+  },
+  onOpenRepoModal() {
+    openRepoCreateOrCloneModal();
+  },
+  onOpenCommitPushModal() {
+    openCommitPushModal();
+  },
+  onToggleInspector() {
+    store.toggleInspector();
+  },
+  onToggleRepoExpanded(repoId) {
+    store.toggleRepoExpanded(repoId);
+  },
+  async onSelectRepo(repoId, { expand = true } = {}) {
+    if (expand) {
+      store.ensureRepoExpanded(repoId);
+    }
+    const isSame = store.getState().activeRepoId === repoId;
+    if (!isSame) {
+      store.resetRepoScopedState();
+      store.setState({
+        activeRepoId: repoId,
+        activeMode:
+          store.getState().activeMode === "security" ||
+          store.getState().activeMode === "mcp" ||
+          store.getState().activeMode === "settings"
+            ? "code"
+            : store.getState().activeMode,
+      });
+      await loadRepoData(repoId, { keepSelectedFile: false });
+    } else {
+      store.setState({ activeMode: "code" });
+    }
+  },
+  async onSelectRepoSubItem(repoId, mode, codeTab = null) {
+    store.ensureRepoExpanded(repoId);
+    const switching = store.getState().activeRepoId !== repoId;
+    if (switching) {
+      store.resetRepoScopedState();
+    }
+    const patch = { activeRepoId: repoId, activeMode: mode };
+    if (codeTab) {
+      patch.activeCodeTab = codeTab;
+    }
+    store.setState(patch);
+    if (switching) {
+      await loadRepoData(repoId, { keepSelectedFile: false });
+    } else if (mode === "vault") {
+      await actions.onRefreshSnapshots();
+    } else if (mode === "chat") {
+      await actions.onSelectChannel(store.getState().activeChannel);
+    }
+  },
+  async onNavigateMode(mode, codeTab = null) {
+    const patch = { activeMode: mode };
+    if (codeTab) {
+      patch.activeCodeTab = codeTab;
+    }
+    store.setState(patch);
+    if (mode === "mcp") {
+      await loadMcpHubData();
+    } else if (mode === "vault") {
+      await actions.onRefreshSnapshots();
+    }
+  },
+  async onSwitchCodeTab(tab) {
+    store.setState({ activeCodeTab: tab });
+    const activeRepo = store.selectActiveRepo();
+    if (activeRepo && tab === "diff" && !store.getState().selectedCommitOid) {
+      try {
+        const diff = await getRepoDiff(activeRepo.repo_id, null, null);
+        store.setState({ repoDiff: diff });
+      } catch (err) {
+        store.pushToast({ kind: "error", message: errMessage(err) });
+      }
+    }
+  },
+  async onSelectFile(relPath) {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo) {
+      return;
+    }
+    await loadFilePreview(activeRepo.repo_id, relPath, store.getState().selectedCommitOid);
+  },
+  onSelectLine(lineNum, shiftKey) {
+    if (shiftKey && lineAnchor !== null) {
+      const startLine = Math.min(lineAnchor, lineNum);
+      const endLine = Math.max(lineAnchor, lineNum);
+      store.setState({ selectedLineRange: { startLine, endLine } });
+    } else {
+      lineAnchor = lineNum;
+      store.setState({ selectedLineRange: { startLine: lineNum, endLine: lineNum } });
+    }
+  },
+  onClearLineSelection() {
+    lineAnchor = null;
+    store.setState({ selectedLineRange: null });
+  },
+  async onSendReviewComment({ commitOid, filePath, startLine, endLine, body, status }) {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo) {
+      return;
+    }
+    try {
+      await sendReviewComment({
+        repoId: activeRepo.repo_id,
+        commitOid,
+        filePath,
+        startLine,
+        endLine,
+        body,
+        status,
+      });
+      lineAnchor = null;
+      store.setState({ selectedLineRange: null, activeMode: "chat", activeChannel: "genel" });
+      store.pushToast({ kind: "success", message: "Satır yorumu şifreli sohbete gönderildi." });
+      await actions.onSelectChannel("genel");
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    }
+  },
+  async onSelectCommit(oid) {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo || !oid) {
+      return;
+    }
+    const seq = ++commitProofSeq;
+    const repoId = activeRepo.repo_id;
+    try {
+      const proof = await getCryptoProof(repoId, oid);
+      if (seq !== commitProofSeq || store.getState().activeRepoId !== repoId) {
+        return;
+      }
+      store.setState({ selectedCommitOid: oid, cryptoProof: proof, inspectorOpen: true });
+    } catch (err) {
+      if (seq !== commitProofSeq || store.getState().activeRepoId !== repoId) {
+        return;
+      }
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    }
+  },
+  async onOpenCommitDiffInCode(oid) {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo || !oid) {
+      return;
+    }
+    const seq = ++commitDiffSeq;
+    const pSeq = ++commitProofSeq;
+    const repoId = activeRepo.repo_id;
+    try {
+      const [diff, proof] = await Promise.all([
+        getCommitDiff(repoId, oid),
+        getCryptoProof(repoId, oid),
+      ]);
+      if (
+        seq !== commitDiffSeq ||
+        pSeq !== commitProofSeq ||
+        store.getState().activeRepoId !== repoId
+      ) {
+        return;
+      }
+      store.setState({
+        activeMode: "code",
+        activeCodeTab: "diff",
+        selectedCommitOid: oid,
+        repoDiff: diff,
+        cryptoProof: proof,
+      });
+    } catch (err) {
+      if (seq !== commitDiffSeq || store.getState().activeRepoId !== repoId) {
+        return;
+      }
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    }
+  },
+  async onClearCommitView() {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo) {
+      return;
+    }
+    const seq = ++commitDiffSeq;
+    const pSeq = ++commitProofSeq;
+    const repoId = activeRepo.repo_id;
+    try {
+      const [diff, proof] = await Promise.all([
+        getRepoDiff(repoId, null, null),
+        getCryptoProof(repoId, null),
+      ]);
+      if (
+        seq !== commitDiffSeq ||
+        pSeq !== commitProofSeq ||
+        store.getState().activeRepoId !== repoId
+      ) {
+        return;
+      }
+      store.setState({ selectedCommitOid: null, repoDiff: diff, cryptoProof: proof });
+      if (store.getState().selectedFilePath) {
+        await loadFilePreview(repoId, store.getState().selectedFilePath, null);
+      }
+    } catch (err) {
+      if (seq !== commitDiffSeq || store.getState().activeRepoId !== repoId) {
+        return;
+      }
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    }
+  },
+  async onFetchRepo() {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo) {
+      return;
+    }
+    store.setState({ syncing: true, syncLabel: "Fetch ediliyor..." });
+    try {
+      const res = await fetchRepo(activeRepo.repo_id);
+      store.pushToast({
+        kind: "success",
+        message: `Fetch tamamlandı (${res.new_social_events} yeni sosyal olay).`,
+      });
+      await loadRepoData(activeRepo.repo_id);
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    } finally {
+      store.setState({ syncing: false, syncLabel: "Senkronize" });
+    }
+  },
+  async onFetchAndRefresh() {
+    await actions.onFetchRepo();
+  },
+  async onPullRepo() {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo) {
+      return;
+    }
+    store.setState({ syncing: true, syncLabel: "Pull ediliyor..." });
+    try {
+      await pullRepo(activeRepo.repo_id);
+      store.pushToast({ kind: "success", message: "Pull tamamlandı ve çalışma ağacı güncellendi." });
+      await refreshOverview(activeRepo.repo_id);
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    } finally {
+      store.setState({ syncing: false, syncLabel: "Senkronize" });
+    }
+  },
+  async onSelectChannel(channelName) {
+    const activeRepo = store.selectActiveRepo();
+    store.setState({ activeMode: "chat", activeChannel: channelName });
+    if (!activeRepo || !hasTauriRuntime()) {
+      return;
+    }
+    const seq = ++channelLoadSeq;
+    const repoId = activeRepo.repo_id;
+    try {
+      const [messages, channels] = await Promise.all([
+        readChannelMessages(repoId, channelName),
+        listChannels(repoId),
+      ]);
+      if (
+        seq !== channelLoadSeq ||
+        store.getState().activeRepoId !== repoId ||
+        store.getState().activeChannel !== channelName
+      ) {
+        return;
+      }
+      store.setState({ messages, channels });
+    } catch (err) {
+      if (seq !== channelLoadSeq || store.getState().activeRepoId !== repoId) {
+        return;
+      }
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    }
+  },
+  async onSendChannelMessage(channel, message) {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo) {
+      return false;
+    }
+    try {
+      await sendChannelMessage(activeRepo.repo_id, channel, message);
+      await actions.onSelectChannel(channel);
+      return true;
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+      return false;
+    }
+  },
+  async onSendCommitPing(message, commitOid) {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo) {
+      return false;
+    }
+    try {
+      await sendCommitPing(activeRepo.repo_id, message, commitOid);
+      store.pushToast({ kind: "success", message: "Şifreli Commit Ping gönderildi." });
+      await actions.onSelectChannel(store.getState().activeChannel);
+      return true;
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+      return false;
+    }
+  },
+  onOpenSplitDiff(oid) {
+    openSplitDiffForCommit(oid);
+  },
+  onCloseSplitDiff() {
+    store.setState({ splitDiffCommit: null });
+  },
+  async onJumpToCommit(oid) {
+    await actions.onOpenCommitDiffInCode(oid);
+  },
+  async onJumpToFileLine(filePath, lineRange, commitOid) {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo || !filePath) {
+      return;
+    }
+    const repoId = activeRepo.repo_id;
+    const targetRev = commitOid || null;
+    const pSeq = ++commitProofSeq;
+    store.setState({
+      activeMode: "code",
+      activeCodeTab: "files",
+      selectedCommitOid: targetRev,
+      cryptoProof: null,
+    });
+    const proofPromise = getCryptoProof(repoId, targetRev)
+      .then((proof) => {
+        if (pSeq === commitProofSeq && store.getState().activeRepoId === repoId) {
+          store.setState({ cryptoProof: proof });
+        }
+      })
+      .catch((err) => {
+        if (pSeq === commitProofSeq && store.getState().activeRepoId === repoId) {
+          store.pushToast({ kind: "error", message: errMessage(err) });
+        }
+      });
+    await Promise.all([
+      loadFilePreview(repoId, filePath, targetRev),
+      proofPromise,
+    ]);
+    if (
+      pSeq === commitProofSeq &&
+      store.getState().activeRepoId === repoId &&
+      Array.isArray(lineRange) &&
+      lineRange.length === 2
+    ) {
+      lineAnchor = lineRange[0];
+      store.setState({
+        selectedLineRange: { startLine: lineRange[0], endLine: lineRange[1] },
+      });
+    }
+  },
+  async onRefreshSnapshots() {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo || !hasTauriRuntime()) {
+      return;
+    }
+    try {
+      const snapshots = await listSnapshots(activeRepo.repo_id);
+      store.setState({ snapshots });
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    }
+  },
+  async onCreateSnapshot(label) {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo) {
+      return;
+    }
+    try {
+      await createSnapshot(activeRepo.repo_id, label);
+      store.pushToast({ kind: "success", message: "Sunucu snapshot oluşturuldu." });
+      await actions.onRefreshSnapshots();
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    }
+  },
+  async onExportColdBackup(outFile) {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo) {
+      return;
+    }
+    try {
+      const res = await exportColdBackup(activeRepo.repo_id, outFile);
+      store.pushToast({
+        kind: "success",
+        message: `Yedek kaydedildi: ${res.archive_bytes} bayt (${res.chunk_count} parça).`,
+      });
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    }
+  },
+  async onRestoreColdBackup(params) {
+    try {
+      const res = await restoreColdBackup(params);
+      store.pushToast({
+        kind: "success",
+        message: `${res.repo_name} çevrimdışı kurtarıldı (Epoch ${res.epoch}).`,
+      });
+      await refreshOverview(res.repo_id);
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    }
+  },
+  async onExportInviteBundle(outPath) {
+    try {
+      const json = await exportInviteBundle(outPath);
+      store.pushToast({ kind: "success", message: "Davet paketi dışa aktarıldı." });
+      return json;
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+      return "";
+    }
+  },
+  async onExportRecoveryKit(passphrase, outPath) {
+    try {
+      const dest = await exportRecoveryKit(passphrase, outPath);
+      store.pushToast({ kind: "success", message: `Kurtarma kiti kaydedildi: ${dest}` });
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    }
+  },
+  async onUpdateRepoPolicy(patch) {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo) {
+      return;
+    }
+    try {
+      const res = await updateRepoPolicy(activeRepo.repo_id, patch);
+      store.pushToast({
+        kind: "success",
+        message: `Politika güncellendi (Epoch ${res.epoch}).`,
+      });
+      await refreshOverview(activeRepo.repo_id);
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    }
+  },
+  async onInviteMember(inviteJson, role) {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo) {
+      return;
+    }
+    try {
+      const epoch = await inviteMember(activeRepo.repo_id, inviteJson, role);
+      store.pushToast({ kind: "success", message: `Üye davet edildi (Epoch ${epoch}).` });
+      await refreshOverview(activeRepo.repo_id);
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    }
+  },
+  async onRevokeMember(pubkeyHashHex) {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo) {
+      return;
+    }
+    try {
+      const epoch = await revokeMember(activeRepo.repo_id, pubkeyHashHex);
+      store.pushToast({ kind: "warning", message: `Üye erişimi iptal edildi (Epoch ${epoch}).` });
+      await refreshOverview(activeRepo.repo_id);
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    }
+  },
+  async onLoadMcpConfig(client, binPath) {
+    const seq = ++mcpConfigSeq;
+    store.setState({ mcpClient: client });
+    try {
+      const cfg = await getMcpConfig(client, binPath);
+      if (seq !== mcpConfigSeq) {
+        return;
+      }
+      store.setState({ mcpConfig: cfg });
+    } catch (err) {
+      if (seq !== mcpConfigSeq) {
+        return;
+      }
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    }
+  },
+  async onRefreshMcpHub() {
+    await loadMcpHubData();
+  },
+  async onSetMcpGrant(agentId, repoId, tier) {
+    try {
+      await setMcpGrant(agentId, repoId, tier);
+      store.pushToast({ kind: "success", message: `İzin kaydedildi: ${agentId} -> ${tier}` });
+      await loadMcpHubData();
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    }
+  },
+  async onRevokeMcpGrant(agentId, repoId) {
+    try {
+      await revokeMcpGrant(agentId, repoId);
+      store.pushToast({ kind: "warning", message: `${agentId} depo izni iptal edildi.` });
+      await loadMcpHubData();
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    }
+  },
+  async onRefreshMcpAudit() {
+    try {
+      const audit = await readMcpAudit();
+      store.setState({ mcpAudit: audit });
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+    }
+  },
+  onUpdateAiDraft(patch) {
+    store.setState(patch);
+  },
+  onCopyText(text, label) {
+    copyToClipboard(text, label);
+  },
+};
+
+function renderApp(state) {
+  const activeRepo =
+    state.workspaces.find((ws) => ws.repo_id === state.activeRepoId) ?? null;
+
+  if (appShell) {
+    appShell.classList.toggle("inspector-collapsed", !state.inspectorOpen);
+  }
+  if (syncBarEl) {
+    syncBarEl.hidden = !state.syncing && !state.loading;
+  }
+
+  renderWorkspaceRail(railEl, state, actions);
+  renderSidebar(sidebarEl, state, actions);
+  renderTopbar(state, activeRepo);
+  renderInspector(inspectorEl, activeRepo, state, actions);
+  renderToasts(state.toasts);
+  approvalModal.update(state.pendingApprovals);
+
+  if (contentEl) {
+    const needsOnboarding =
+      !state.runtimeReady || !state.identity || state.workspaces.length === 0;
+    if (state.activeMode === "settings") {
+      renderSettingsView(contentEl, state);
+    } else if (state.activeMode === "security") {
+      renderSecurityView(contentEl, activeRepo, state, actions);
+    } else if (state.activeMode === "mcp") {
+      renderMcpAiView(contentEl, activeRepo, state, actions);
+    } else if (needsOnboarding) {
+      renderOnboardingView(contentEl, state);
+    } else if (state.activeMode === "chat") {
+      renderChatView(contentEl, activeRepo, state, actions);
+    } else if (state.activeMode === "vault") {
+      renderVaultView(contentEl, activeRepo, state, actions);
+    } else {
+      renderCodeView(contentEl, activeRepo, state, actions);
+    }
+  }
+}
+
+function anyChanged(next, prev, keys) {
+  for (const key of keys) {
+    if (next[key] !== prev[key]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+store.subscribe((nextState, prevState) => {
+  const activeRepo =
+    nextState.workspaces.find((ws) => ws.repo_id === nextState.activeRepoId) ?? null;
+
+  if (nextState.toasts !== prevState.toasts) {
+    renderToasts(nextState.toasts);
+  }
+  if (nextState.pendingApprovals !== prevState.pendingApprovals) {
+    approvalModal.update(nextState.pendingApprovals);
+  }
+  if (appShell && nextState.inspectorOpen !== prevState.inspectorOpen) {
+    appShell.classList.toggle("inspector-collapsed", !nextState.inspectorOpen);
+  }
+  if (
+    syncBarEl &&
+    anyChanged(nextState, prevState, ["syncing", "loading"])
+  ) {
+    syncBarEl.hidden = !nextState.syncing && !nextState.loading;
+  }
+
+  if (
+    anyChanged(nextState, prevState, [
+      "workspaces",
+      "activeRepoId",
+      "activeMode",
+      "pendingApprovals",
+    ])
+  ) {
+    renderWorkspaceRail(railEl, nextState, actions);
+  }
+
+  if (
+    anyChanged(nextState, prevState, [
+      "runtimeReady",
+      "syncing",
+      "syncLabel",
+      "lastError",
+      "serverUrl",
+      "identity",
+      "workspaces",
+      "expandedRepoIds",
+      "activeRepoId",
+      "activeMode",
+      "activeCodeTab",
+      "activeChannel",
+      "channels",
+      "cryptoProof",
+    ])
+  ) {
+    renderSidebar(sidebarEl, nextState, actions);
+  }
+
+  if (
+    anyChanged(nextState, prevState, [
+      "activeRepoId",
+      "activeMode",
+      "activeChannel",
+      "inspectorOpen",
+      "workspaces",
+      "cryptoProof",
+    ])
+  ) {
+    renderTopbar(nextState, activeRepo);
+  }
+
+  if (
+    anyChanged(nextState, prevState, [
+      "activeRepoId",
+      "activeMode",
+      "workspaces",
+      "members",
+      "cryptoProof",
+      "repoStatus",
+      "selectedFileView",
+    ])
+  ) {
+    renderInspector(inspectorEl, activeRepo, nextState, actions);
+  }
+
+  const contentKeys = [
+    "runtimeReady",
+    "identity",
+    "serverUrl",
+    "workspaces",
+    "activeRepoId",
+    "activeMode",
+    "activeCodeTab",
+    "activeChannel",
+  ];
+  let shouldRenderContent = anyChanged(nextState, prevState, contentKeys);
+  if (!shouldRenderContent) {
+    if (nextState.activeMode === "code") {
+      shouldRenderContent = anyChanged(nextState, prevState, [
+        "syncing",
+        "repoFiles",
+        "selectedFilePath",
+        "selectedFileView",
+        "selectedLineRange",
+        "repoStatus",
+        "repoDiff",
+        "commitHistory",
+        "selectedCommitOid",
+        "cryptoProof",
+      ]);
+    } else if (nextState.activeMode === "chat") {
+      shouldRenderContent = anyChanged(nextState, prevState, [
+        "syncing",
+        "messages",
+        "splitDiffCommit",
+      ]);
+    } else if (nextState.activeMode === "vault") {
+      shouldRenderContent = anyChanged(nextState, prevState, ["snapshots"]);
+    } else if (nextState.activeMode === "security") {
+      shouldRenderContent = anyChanged(nextState, prevState, ["members"]);
+    } else if (nextState.activeMode === "mcp") {
+      shouldRenderContent = anyChanged(nextState, prevState, [
+        "mcpClient",
+        "mcpConfig",
+        "mcpGrants",
+        "mcpAudit",
+        "repoFiles",
+        "aiSelectedPaths",
+        "aiIncludeDiff",
+        "aiMode",
+        "aiPreview",
+        "aiResponse",
+        "pendingApprovals",
+      ]);
+    }
+  }
+
+  if (shouldRenderContent && contentEl) {
+    const needsOnboarding =
+      !nextState.runtimeReady ||
+      !nextState.identity ||
+      nextState.workspaces.length === 0;
+    if (nextState.activeMode === "settings") {
+      renderSettingsView(contentEl, nextState);
+    } else if (nextState.activeMode === "security") {
+      renderSecurityView(contentEl, activeRepo, nextState, actions);
+    } else if (nextState.activeMode === "mcp") {
+      renderMcpAiView(contentEl, activeRepo, nextState, actions);
+    } else if (needsOnboarding) {
+      renderOnboardingView(contentEl, nextState);
+    } else if (nextState.activeMode === "chat") {
+      renderChatView(contentEl, activeRepo, nextState, actions);
+    } else if (nextState.activeMode === "vault") {
+      renderVaultView(contentEl, activeRepo, nextState, actions);
+    } else {
+      renderCodeView(contentEl, activeRepo, nextState, actions);
+    }
+  }
+});
+
+document.addEventListener("keydown", (event) => {
+  if (isApprovalBlocking()) {
+    return;
+  }
+  const target = event.target;
+  const inInput =
+    target instanceof HTMLElement &&
+    (target.tagName === "INPUT" ||
+      target.tagName === "TEXTAREA" ||
+      target.tagName === "SELECT" ||
+      target.isContentEditable);
+
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "b" && !inInput) {
+    event.preventDefault();
+    store.toggleInspector();
+  } else if ((event.ctrlKey || event.metaKey) && !inInput) {
+    if (event.key === "1") {
+      event.preventDefault();
+      actions.onNavigateMode("code", "files");
+    } else if (event.key === "2") {
+      event.preventDefault();
+      actions.onNavigateMode("chat");
+    } else if (event.key === "3") {
+      event.preventDefault();
+      actions.onNavigateMode("vault");
+    } else if (event.key === "4") {
+      event.preventDefault();
+      actions.onNavigateMode("security");
+    } else if (event.key === "5") {
+      event.preventDefault();
+      actions.onNavigateMode("mcp");
+    }
+  }
+});
+
+async function bootstrap() {
+  renderApp(store.getState());
+
+  if (!hasTauriRuntime()) {
+    store.setState({ runtimeReady: false, syncLabel: "Önizleme modu" });
+    return;
+  }
+
+  store.setState({ runtimeReady: true });
+
+  await listenEvent(EVENTS.APPROVAL_REQUESTED, (event) => {
+    const req = event?.payload;
+    if (!req || typeof req !== "object" || !req.request_id) {
+      return;
+    }
+    store.setState((prev) => {
+      if (prev.pendingApprovals.some((item) => item.request_id === req.request_id)) {
+        return prev;
+      }
+      return { pendingApprovals: [...prev.pendingApprovals, req] };
+    });
+    store.pushToast({
+      kind: "warning",
+      message: `Canlı MCP onay isteği alındı: ${req.agent_id || "ajan"}`,
+    });
+  });
+
+  await listenEvent(EVENTS.REPO_SIGNAL, (event) => {
+    const payload = event?.payload;
+    if (!payload || typeof payload !== "object") {
+      return;
+    }
+    const signalRepoId = typeof payload.repo_id === "string" ? payload.repo_id : null;
+    if (!signalRepoId) {
+      return;
+    }
+    const signalKind = typeof payload.kind === "string" ? payload.kind : "";
+    const signalSeq =
+      typeof payload.seq === "number" && Number.isFinite(payload.seq) ? payload.seq : null;
+
+    const state = store.getState();
+    const matchedRepo = state.workspaces.find((ws) => ws.repo_id === signalRepoId) ?? null;
+    const repoName = matchedRepo?.repo_name || signalRepoId.slice(0, 8);
+    const toastKey = `${signalRepoId}:${signalKind}`;
+
+    if (shouldEmitSignalToast(toastKey, signalSeq)) {
+      store.pushToast({
+        kind: "info",
+        message: formatRepoSignalToast(repoName, signalKind),
+      });
+    }
+
+    if (state.activeRepoId && signalRepoId === state.activeRepoId) {
+      scheduleActiveRepoSignalSync(signalRepoId);
+    }
+  });
+
+  try {
+    const pending = await listPendingApprovals();
+    if (Array.isArray(pending) && pending.length > 0) {
+      store.setState((prev) => {
+        const seen = new Set(prev.pendingApprovals.map((item) => item.request_id));
+        const merged = [...prev.pendingApprovals];
+        for (const item of pending) {
+          if (item && item.request_id && !seen.has(item.request_id)) {
+            seen.add(item.request_id);
+            merged.push(item);
+          }
+        }
+        return { pendingApprovals: merged };
+      });
+    }
+  } catch (err) {
+    store.pushToast({
+      kind: "error",
+      message: `Bekleyen MCP onayları alınamadı: ${errMessage(err)}`,
+    });
+  }
+
+  await refreshOverview();
+}
+
+bootstrap();

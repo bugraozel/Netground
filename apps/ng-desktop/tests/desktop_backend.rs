@@ -1,0 +1,1288 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ng_core::{
+    load_repo_state, save_repo_state, AllowAllGate, CoreError, MemoryVault, SecretVault,
+};
+use ng_crypto::{CodeHistoryPolicy, RepoPolicy, Role, SocialHistoryPolicy};
+use ng_desktop::{DesktopBackend, DesktopBackendError, RepoPolicyView, WorkspaceOverview};
+use ng_mcp::{
+    AgentTier, AuditDecision, AuditEntry, DesktopApprovalBridge, DesktopIpcApprovalGate,
+    EncryptedAuditLog, McpClientKind, McpError, McpPolicyStore, McpRouter, DESKTOP_APPROVAL_FILE,
+};
+use ng_server::{build_router, ServerConfig};
+use ng_social::ReviewStatus;
+use ng_sync::{HttpWsTransport, SyncError, SyncTransport as _};
+use ng_vcs::create_worktree_commit;
+use sqlx::Row as _;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+struct TestServer {
+    _tmp: TempDir,
+    url: String,
+    db_path: PathBuf,
+    blob_dir: PathBuf,
+    handle: JoinHandle<()>,
+}
+
+impl TestServer {
+    async fn start() -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("server.db");
+        let blob_dir = tmp.path().join("blobs");
+        let db_url = format!("sqlite://{}", db_path.display());
+
+        let router = build_router(ServerConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            db_url,
+            blob_dir: blob_dir.clone(),
+            registration_invite_code: None,
+        })
+        .await
+        .expect("build ng-server router");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        Self {
+            _tmp: tmp,
+            url: format!("http://{addr}"),
+            db_path,
+            blob_dir,
+            handle,
+        }
+    }
+
+    async fn dump_all_raw_server_bytes(&self) -> Vec<u8> {
+        let mut all = Vec::new();
+        let db_url = format!("sqlite://{}", self.db_path.display());
+        let pool = sqlx::SqlitePool::connect(&db_url)
+            .await
+            .expect("connect sqlite for audit");
+
+        let social_rows = sqlx::query("SELECT event_bytes FROM social_events")
+            .fetch_all(&pool)
+            .await
+            .expect("query social_events");
+        for row in social_rows {
+            let bytes: Vec<u8> = row.get("event_bytes");
+            all.extend_from_slice(&bytes);
+        }
+
+        let manifest_rows = sqlx::query("SELECT manifest_bytes FROM manifests")
+            .fetch_all(&pool)
+            .await
+            .expect("query manifests");
+        for row in manifest_rows {
+            let bytes: Vec<u8> = row.get("manifest_bytes");
+            all.extend_from_slice(&bytes);
+        }
+
+        let epoch_rows = sqlx::query("SELECT bundle_bytes FROM epochs")
+            .fetch_all(&pool)
+            .await
+            .expect("query epochs");
+        for row in epoch_rows {
+            let bytes: Vec<u8> = row.get("bundle_bytes");
+            all.extend_from_slice(&bytes);
+        }
+
+        let snap_rows = sqlx::query("SELECT label_encrypted_bytes FROM snapshots")
+            .fetch_all(&pool)
+            .await
+            .expect("query snapshots");
+        for row in snap_rows {
+            let bytes: Vec<u8> = row.get("label_encrypted_bytes");
+            all.extend_from_slice(&bytes);
+        }
+
+        pool.close().await;
+
+        fn walk_dir(dir: &std::path::Path, out: &mut Vec<u8>) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        walk_dir(&path, out);
+                    } else if let Ok(data) = std::fs::read(&path) {
+                        out.extend_from_slice(&data);
+                    }
+                }
+            }
+        }
+        walk_dir(&self.blob_dir, &mut all);
+        all
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn make_backend(data_dir: PathBuf) -> (DesktopBackend, Arc<MemoryVault>) {
+    let vault = Arc::new(MemoryVault::new());
+    let backend = DesktopBackend::new(
+        data_dir,
+        Arc::clone(&vault) as Arc<dyn SecretVault>,
+        Arc::new(AllowAllGate),
+    );
+    (backend, vault)
+}
+
+fn default_full_policy() -> RepoPolicy {
+    RepoPolicy {
+        social_history: SocialHistoryPolicy::Full,
+        code_history: CodeHistoryPolicy::Full,
+        strict_human_presence: false,
+    }
+}
+
+#[tokio::test]
+async fn crypto_proof_is_honest_for_unsigned_dirty_unpushed_signed_and_tampered_states() {
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (alice, _vault) = make_backend(tmp.path().join("alice-data"));
+    let repo_dir = tmp.path().join("my-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    alice
+        .init_identity(&format!("{}/", server.url), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        alice.server_url().unwrap().as_deref(),
+        Some(server.url.as_str())
+    );
+
+    let config_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(alice.data_dir().join("config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config_json["server_url"], server.url);
+
+    let ws = alice
+        .init_repo(&repo_dir, "netground-demo", default_full_policy())
+        .await
+        .unwrap();
+    let repo_id = ws.repo_id;
+
+    // 1. Fresh repo with no signed manifest yet -> NOT verified.
+    let proof_empty = alice.get_crypto_proof(repo_id, None).unwrap();
+    assert!(!proof_empty.verified);
+    assert_eq!(proof_empty.status_label, "Yerel Değişiklik — İmzalanmadı");
+    assert!(!proof_empty.key_commitment_verified);
+
+    // 2. Uncommitted worktree edit -> NOT verified, positive added lines.
+    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+    std::fs::write(
+        repo_dir.join("src/main.rs"),
+        "fn main() {\n    println!(\"hello\");\n}\n",
+    )
+    .unwrap();
+    let status_dirty = alice.get_repo_status(repo_id).unwrap();
+    assert_eq!(status_dirty.untracked, vec!["src/main.rs"]);
+    let proof_dirty = alice.get_crypto_proof(repo_id, None).unwrap();
+    assert!(!proof_dirty.verified);
+    assert_eq!(proof_dirty.status_label, "Yerel Değişiklik — İmzalanmadı");
+    assert!(!proof_dirty.key_commitment_verified);
+    assert!(proof_dirty.changed_lines_added >= 3);
+
+    // 3. Commit and push -> live Ed25519 + ML-DSA-65 + CMT-4 key_commitment verified.
+    let pushed = alice
+        .commit_and_push(
+            repo_id,
+            "initial commit",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            Some("knk güncelledim".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pushed.receipt.manifest_seq, 1);
+
+    let files = alice.list_repo_files(repo_id, None).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "src/main.rs");
+    let file_view = alice.read_repo_file(repo_id, "src/main.rs", None).unwrap();
+    assert!(file_view.content.unwrap().contains("hello"));
+    let commits = alice.get_commit_history(repo_id, None, 10).unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].oid, pushed.commit_oid);
+
+    let proof_head = alice.get_crypto_proof(repo_id, None).unwrap();
+    assert!(proof_head.verified);
+    assert_eq!(proof_head.status_label, "Doğrulandı (Ed25519 + ML-DSA-65)");
+    assert_eq!(proof_head.signature_scheme, "Ed25519 + ML-DSA-65");
+    assert!(proof_head.key_commitment_verified);
+    assert_eq!(proof_head.epoch, 0);
+    assert_eq!(proof_head.manifest_seq, 1);
+    assert_eq!(
+        proof_head.state_root_fingerprint.as_deref(),
+        Some(pushed.receipt.state_root_fingerprint.as_str())
+    );
+    assert_eq!(
+        proof_head.commit_oid.as_deref(),
+        Some(pushed.commit_oid.as_str())
+    );
+    assert!(proof_head.author_pubkey_hash.is_some());
+    assert!(proof_head.timestamp_unix.is_some());
+    assert!(proof_head.changed_lines_added >= 3);
+    assert_eq!(proof_head.changed_lines_removed, 0);
+
+    // 4. Local uncommitted edit after push -> HEAD view becomes unsigned, old commit stays verified.
+    std::fs::write(
+        repo_dir.join("src/main.rs"),
+        "fn main() {\n    println!(\"dirty\");\n}\n",
+    )
+    .unwrap();
+    let diff = alice.get_repo_diff(repo_id, None, None).unwrap();
+    assert!(diff.contains("-    println!(\"hello\");"));
+    assert!(diff.contains("+    println!(\"dirty\");"));
+
+    let proof_after_edit = alice.get_crypto_proof(repo_id, None).unwrap();
+    assert!(!proof_after_edit.verified);
+    assert_eq!(
+        proof_after_edit.status_label,
+        "Yerel Değişiklik — İmzalanmadı"
+    );
+    assert!(!proof_after_edit.key_commitment_verified);
+    assert_eq!(proof_after_edit.changed_lines_added, 1);
+    assert_eq!(proof_after_edit.changed_lines_removed, 1);
+
+    let proof_pinned_commit = alice
+        .get_crypto_proof(repo_id, Some(&pushed.commit_oid))
+        .unwrap();
+    assert!(proof_pinned_commit.verified);
+    assert!(proof_pinned_commit.key_commitment_verified);
+    assert_eq!(
+        proof_pinned_commit.status_label,
+        "Doğrulandı (Ed25519 + ML-DSA-65)"
+    );
+
+    // 5. Local unpushed commit (clean worktree!) -> MUST report unsigned!
+    let (unpushed_oid, _) = create_worktree_commit(
+        &repo_dir,
+        "local only",
+        "Alice",
+        "alice@example.invalid",
+        None,
+    )
+    .unwrap();
+    let proof_unpushed_head = alice.get_crypto_proof(repo_id, None).unwrap();
+    assert!(!proof_unpushed_head.verified);
+    assert_eq!(
+        proof_unpushed_head.status_label,
+        "Yerel Değişiklik — İmzalanmadı"
+    );
+    assert!(!proof_unpushed_head.key_commitment_verified);
+
+    let proof_unpushed_explicit = alice
+        .get_crypto_proof(repo_id, Some(&unpushed_oid))
+        .unwrap();
+    assert!(!proof_unpushed_explicit.verified);
+    assert!(!proof_unpushed_explicit.key_commitment_verified);
+
+    // 6a. Tampered manifest signature with stale pin hash -> MUST NOT report verified!
+    let original_state = load_repo_state(&repo_dir).unwrap();
+    let mut tampered_sig_stale_pin = original_state.clone();
+    tampered_sig_stale_pin
+        .latest_manifest
+        .as_mut()
+        .unwrap()
+        .signature
+        .ed25519_sig[0] ^= 0xFF;
+    save_repo_state(&repo_dir, &tampered_sig_stale_pin).unwrap();
+
+    let proof_stale_pin = alice
+        .get_crypto_proof(repo_id, Some(&pushed.commit_oid))
+        .unwrap();
+    assert!(!proof_stale_pin.verified);
+    assert!(!proof_stale_pin.key_commitment_verified);
+    assert_eq!(proof_stale_pin.status_label, "Doğrulama Başarısız");
+
+    // 6b. Tampered manifest signature with updated pin hash -> reaches live verify_and_decrypt_manifest!
+    let mut tampered_sig_matching_pin = original_state.clone();
+    let sig_manifest = tampered_sig_matching_pin.latest_manifest.as_mut().unwrap();
+    sig_manifest.signature.ed25519_sig[0] ^= 0xFF;
+    let new_sig_hash = sig_manifest.state_hash();
+    tampered_sig_matching_pin.pin.manifest_hash = new_sig_hash;
+    save_repo_state(&repo_dir, &tampered_sig_matching_pin).unwrap();
+
+    let proof_bad_sig = alice
+        .get_crypto_proof(repo_id, Some(&pushed.commit_oid))
+        .unwrap();
+    assert!(!proof_bad_sig.verified);
+    assert!(!proof_bad_sig.key_commitment_verified);
+    assert_eq!(proof_bad_sig.status_label, "Doğrulama Başarısız");
+
+    // 6c. Tampered CMT-4 key_commitment with updated pin hash -> rejected cleanly!
+    let mut tampered_cmt = original_state;
+    let cmt_manifest = tampered_cmt.latest_manifest.as_mut().unwrap();
+    cmt_manifest.encrypted_payload.key_commitment[0] ^= 0xFF;
+    let new_cmt_hash = cmt_manifest.state_hash();
+    tampered_cmt.pin.manifest_hash = new_cmt_hash;
+    save_repo_state(&repo_dir, &tampered_cmt).unwrap();
+
+    let proof_bad_cmt = alice
+        .get_crypto_proof(repo_id, Some(&pushed.commit_oid))
+        .unwrap();
+    assert!(!proof_bad_cmt.verified);
+    assert!(!proof_bad_cmt.key_commitment_verified);
+    assert_eq!(proof_bad_cmt.status_label, "Doğrulama Başarısız");
+}
+
+#[tokio::test]
+async fn encrypted_channels_inline_commit_refs_review_bridge_safety_numbers_and_palette() {
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (alice, _av) = make_backend(tmp.path().join("alice-data"));
+    let (bob, _bv) = make_backend(tmp.path().join("bob-data"));
+    let alice_repo = tmp.path().join("alice-repo");
+    let bob_repo = tmp.path().join("bob-repo");
+    std::fs::create_dir_all(&alice_repo).unwrap();
+
+    alice.init_identity(&server.url, None).await.unwrap();
+    bob.init_identity(&server.url, None).await.unwrap();
+
+    let ws = alice
+        .init_repo(&alice_repo, "AlphaCore", default_full_policy())
+        .await
+        .unwrap();
+    let repo_id = ws.repo_id;
+
+    std::fs::create_dir_all(alice_repo.join("src")).unwrap();
+    std::fs::write(
+        alice_repo.join("src/lib.rs"),
+        "pub fn answer() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    let pushed = alice
+        .commit_and_push(
+            repo_id,
+            "Add answer helper",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            Some("knk güncelledim".into()),
+        )
+        .await
+        .unwrap();
+    let short6 = &pushed.commit_oid[..6];
+
+    let bob_invite_json = bob.export_invite_bundle(None).unwrap();
+    alice
+        .invite_member(repo_id, &bob_invite_json, Role::Member)
+        .await
+        .unwrap();
+
+    let pulled = bob.clone_repo(repo_id, &bob_repo).await.unwrap();
+    assert_eq!(
+        pulled.checked_out_commit.as_deref(),
+        Some(pushed.commit_oid.as_str())
+    );
+
+    // Alice sends encrypted message to #duyurular referencing #<short6> and a custom #mimari channel.
+    alice
+        .send_channel_message(
+            repo_id,
+            "duyurular",
+            &format!("Yeni surum hazir, #{short6} inceleyin!"),
+        )
+        .await
+        .unwrap();
+    alice
+        .send_channel_message(repo_id, "mimari", "Moduler katman notu")
+        .await
+        .unwrap();
+    alice
+        .send_review_comment(
+            repo_id,
+            pushed.commit_oid.clone(),
+            "src/lib.rs".into(),
+            1,
+            1,
+            "Bu satir cok temiz".into(),
+            ReviewStatus::Lgtm,
+        )
+        .await
+        .unwrap();
+    alice
+        .send_commit_ping(
+            repo_id,
+            "ekstra commit ping",
+            Some(pushed.commit_oid.clone()),
+        )
+        .await
+        .unwrap();
+
+    // Bob fetches and reads channels.
+    bob.fetch_repo(repo_id).await.unwrap();
+    let channels = bob.list_channels(repo_id).await.unwrap();
+    let names: Vec<&str> = channels.iter().map(|c| c.name.as_str()).collect();
+    assert!(names.contains(&"genel"));
+    assert!(names.contains(&"duyurular"));
+    assert!(names.contains(&"sistem-olaylari"));
+    assert!(names.contains(&"mimari"));
+
+    let duyurular = bob
+        .read_channel_messages(repo_id, Some("duyurular"))
+        .await
+        .unwrap();
+    assert_eq!(duyurular.len(), 1);
+    assert_eq!(duyurular[0].channel, "duyurular");
+    assert_eq!(
+        duyurular[0].message,
+        format!("Yeni surum hazir, #{short6} inceleyin!")
+    );
+    assert!(duyurular[0].verified);
+    assert_eq!(duyurular[0].inline_commit_refs.len(), 1);
+    assert_eq!(duyurular[0].inline_commit_refs[0].oid, pushed.commit_oid);
+    assert_eq!(
+        duyurular[0].inline_commit_refs[0].message_summary,
+        "Add answer helper"
+    );
+
+    let genel = bob
+        .read_channel_messages(repo_id, Some("genel"))
+        .await
+        .unwrap();
+    assert!(genel
+        .iter()
+        .any(|m| m.kind == "commit_ping" && m.message == "knk güncelledim" && m.verified));
+    assert!(genel.iter().any(|m| {
+        m.kind == "review_comment"
+            && m.file_path.as_deref() == Some("src/lib.rs")
+            && m.line_range == Some((1, 1))
+            && m.review_status.as_deref() == Some("lgtm")
+            && m.message == "Bu satir cok temiz"
+            && m.verified
+    }));
+
+    // Zero-knowledge assertion: server raw DB + blob storage must contain ZERO plaintext.
+    let raw_server_bytes = server.dump_all_raw_server_bytes().await;
+    for secret in [
+        "duyurular",
+        "mimari",
+        "Yeni surum hazir",
+        "Moduler katman notu",
+        "knk güncelledim",
+        "Bu satir cok temiz",
+        "ekstra commit ping",
+    ] {
+        assert!(
+            !contains_bytes(&raw_server_bytes, secret.as_bytes()),
+            "server leaked plaintext {secret:?}"
+        );
+    }
+
+    // Safety number parity between Alice and Bob.
+    let alice_members = alice.list_repo_members(repo_id).unwrap();
+    let bob_members = bob.list_repo_members(repo_id).unwrap();
+    assert_eq!(alice_members.len(), 2);
+    assert_eq!(bob_members.len(), 2);
+    let alice_view_of_bob = alice_members.iter().find(|m| !m.is_self).unwrap();
+    let bob_view_of_alice = bob_members.iter().find(|m| !m.is_self).unwrap();
+    assert_eq!(
+        alice_view_of_bob.safety_number,
+        bob_view_of_alice.safety_number
+    );
+    assert_eq!(
+        alice_view_of_bob.safety_number.split_whitespace().count(),
+        12
+    );
+
+    // Command palette search finds repos, files, commits, and channels case-insensitively.
+    let repo_hits = bob.search_palette("alphacore").await.unwrap();
+    assert!(repo_hits
+        .iter()
+        .any(|i| i.kind == "repo" && i.repo_id == repo_id));
+
+    let file_hits = bob.search_palette("LIB.RS").await.unwrap();
+    assert!(file_hits
+        .iter()
+        .any(|i| i.kind == "file" && i.target == "src/lib.rs"));
+
+    let commit_hits = bob.search_palette("answer helper").await.unwrap();
+    assert!(commit_hits
+        .iter()
+        .any(|i| i.kind == "commit" && i.target == pushed.commit_oid));
+
+    let channel_hits = bob.search_palette("duyur").await.unwrap();
+    assert!(channel_hits
+        .iter()
+        .any(|i| i.kind == "channel" && i.target == "duyurular"));
+}
+
+#[tokio::test]
+async fn backup_snapshot_restore_policy_revoke_and_mcp_hub_roundtrip() {
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (alice, alice_vault) = make_backend(tmp.path().join("alice-data"));
+    let (bob, _bob_vault) = make_backend(tmp.path().join("bob-data"));
+    let repo_dir = tmp.path().join("vault-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    alice.init_identity(&server.url, None).await.unwrap();
+    bob.init_identity(&server.url, None).await.unwrap();
+
+    let ws = alice
+        .init_repo(&repo_dir, "VaultRepo", default_full_policy())
+        .await
+        .unwrap();
+    let repo_id = ws.repo_id;
+
+    std::fs::write(repo_dir.join("README.md"), "# Vault\n").unwrap();
+    alice
+        .commit_and_push(
+            repo_id,
+            "seed vault repo",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            Some("seed ping".into()),
+        )
+        .await
+        .unwrap();
+
+    // Snapshots with encrypted label decryption.
+    let created = alice
+        .create_snapshot(repo_id, "v0.1-release")
+        .await
+        .unwrap();
+    assert_eq!(created.label.as_deref(), Some("v0.1-release"));
+    let snaps = alice.list_snapshots(repo_id).await.unwrap();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].label.as_deref(), Some("v0.1-release"));
+
+    // Export Recovery Kit + .ngbak cold backup, then restore into a fresh directory.
+    let kit_path = tmp.path().join("alice.recovery");
+    let bak_path = tmp.path().join("vault.ngbak");
+    let restore_dir = tmp.path().join("restored-repo");
+    alice
+        .export_recovery_kit("correct-horse-battery-staple", &kit_path)
+        .unwrap();
+    let exported = alice.export_cold_backup(repo_id, &bak_path).await.unwrap();
+    assert!(exported.archive_bytes > 0);
+    assert!(bak_path.exists());
+
+    let restored = alice
+        .restore_cold_backup(
+            &bak_path,
+            &kit_path,
+            "correct-horse-battery-staple",
+            &restore_dir,
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored.repo_id, repo_id);
+    assert_eq!(
+        std::fs::read_to_string(restore_dir.join("README.md")).unwrap(),
+        "# Vault\n"
+    );
+
+    // Policy update & member invite/revoke.
+    let bob_invite = bob.export_invite_bundle(None).unwrap();
+    let bob_pubkey_hex = {
+        let bundle: ng_core::MemberInviteBundle = serde_json::from_str(&bob_invite).unwrap();
+        let mut h = String::with_capacity(64);
+        for b in bundle.pubkey_hash() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut h, "{b:02x}");
+        }
+        h
+    };
+    alice
+        .invite_member(repo_id, &bob_invite, Role::Member)
+        .await
+        .unwrap();
+    assert_eq!(alice.list_repo_members(repo_id).unwrap().len(), 2);
+
+    let updated: RepoPolicyView = alice
+        .update_repo_policy(
+            repo_id,
+            ng_core::RepoPolicyPatch {
+                strict_human_presence: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(updated.strict_human_presence);
+    let overview: WorkspaceOverview = alice.get_overview().await.unwrap();
+    assert!(overview.workspaces[0].strict_human_presence);
+
+    let revoke_epoch = alice.revoke_member(repo_id, &bob_pubkey_hex).await.unwrap();
+    assert!(revoke_epoch >= 2);
+    assert_eq!(alice.list_repo_members(repo_id).unwrap().len(), 1);
+
+    // MCP Hub: config, grants, and encrypted audit log decryption.
+    let cfg = alice.get_mcp_config(McpClientKind::Claude, None);
+    assert_eq!(cfg.client, "claude");
+    assert!(cfg.snippet.contains("netground"));
+    assert!(!cfg.snippet.to_ascii_lowercase().contains("secret"));
+
+    alice
+        .set_mcp_grant("claude", repo_id, AgentTier::Read)
+        .unwrap();
+    let grants = alice.list_mcp_grants(Some("claude")).unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].grants[0].repo_id, repo_id);
+    assert_eq!(grants[0].grants[0].tier, AgentTier::Read);
+
+    let device = alice_vault.load_device_identity().unwrap().unwrap();
+    let audit_log = EncryptedAuditLog::from_device(alice.data_dir(), &device);
+    audit_log
+        .append(AuditEntry {
+            seq: 0,
+            timestamp_unix: 1_766_606_954,
+            agent_id: "claude".into(),
+            repo_id: Some(repo_id),
+            action: "list_files".into(),
+            required_tier: "read".into(),
+            decision: AuditDecision::Allowed,
+            detail: "ok".into(),
+        })
+        .unwrap();
+    let entries = alice.read_mcp_audit().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].action, "list_files");
+
+    assert!(alice.revoke_mcp_grant("claude", repo_id).unwrap());
+    assert!(alice.list_mcp_grants(Some("claude")).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn readonly_member_cannot_post_social_events_and_review_validation_rejects_bad_inputs() {
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (alice, _av) = make_backend(tmp.path().join("alice-data"));
+    let (reader, _rv) = make_backend(tmp.path().join("reader-data"));
+    let alice_repo = tmp.path().join("alice-repo");
+    let reader_repo = tmp.path().join("reader-repo");
+    std::fs::create_dir_all(&alice_repo).unwrap();
+
+    alice.init_identity(&server.url, None).await.unwrap();
+    reader.init_identity(&server.url, None).await.unwrap();
+
+    let ws = alice
+        .init_repo(&alice_repo, "RoleGuardRepo", default_full_policy())
+        .await
+        .unwrap();
+    let repo_id = ws.repo_id;
+
+    std::fs::create_dir_all(alice_repo.join("src")).unwrap();
+    std::fs::write(alice_repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let pushed = alice
+        .commit_and_push(
+            repo_id,
+            "initial commit",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Validation rejects malformed commit_oid and unsafe file_path before hitting server.
+    for bad_oid in ["abc", "not-hex", &"a".repeat(41)] {
+        let err = alice
+            .send_review_comment(
+                repo_id,
+                bad_oid.into(),
+                "src/main.rs".into(),
+                1,
+                1,
+                "bad oid".into(),
+                ReviewStatus::CommentOnly,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DesktopBackendError::InvalidArgument(_)));
+    }
+    for bad_path in [
+        "../secret.rs",
+        "/abs/path.rs",
+        "src\\main.rs",
+        ".git/config",
+        ".netground/repo.bin",
+        "src/bad\nname.rs",
+    ] {
+        let err = alice
+            .send_review_comment(
+                repo_id,
+                pushed.commit_oid.clone(),
+                bad_path.into(),
+                1,
+                1,
+                "bad path".into(),
+                ReviewStatus::CommentOnly,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DesktopBackendError::InvalidArgument(_)));
+    }
+
+    // Invite reader as ReadOnly and clone.
+    let reader_invite = reader.export_invite_bundle(None).unwrap();
+    alice
+        .invite_member(repo_id, &reader_invite, Role::ReadOnly)
+        .await
+        .unwrap();
+    reader.clone_repo(repo_id, &reader_repo).await.unwrap();
+
+    // All three social send paths must fail locally with Forbidden before signing/pushing.
+    let err_chat = reader
+        .send_channel_message(repo_id, "genel", "nope")
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_chat,
+        DesktopBackendError::Core(CoreError::Sync(SyncError::Forbidden))
+    ));
+
+    let err_ping = reader
+        .send_commit_ping(repo_id, "nope", Some(pushed.commit_oid.clone()))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_ping,
+        DesktopBackendError::Core(CoreError::Sync(SyncError::Forbidden))
+    ));
+
+    let err_review = reader
+        .send_review_comment(
+            repo_id,
+            pushed.commit_oid,
+            "src/main.rs".into(),
+            1,
+            1,
+            "nope".into(),
+            ReviewStatus::Lgtm,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_review,
+        DesktopBackendError::Core(CoreError::Sync(SyncError::Forbidden))
+    ));
+
+    // Confirm server feed remained empty.
+    alice.fetch_repo(repo_id).await.unwrap();
+    let msgs = alice.read_channel_messages(repo_id, None).await.unwrap();
+    assert!(msgs.is_empty());
+}
+
+#[tokio::test]
+async fn live_mcp_ipc_approval_bridge_approves_and_denies_with_encrypted_audit() {
+    use std::time::Duration;
+
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("alice-data");
+    let repo_dir = tmp.path().join("alice-repo");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let bridge = Arc::new(DesktopApprovalBridge::start(&data_dir).expect("start approval bridge"));
+    let discovery_path = data_dir.join(DESKTOP_APPROVAL_FILE);
+    assert!(discovery_path.exists());
+    let mut rx = bridge.subscribe();
+
+    let vault = Arc::new(MemoryVault::new());
+    let alice = DesktopBackend::new(
+        &data_dir,
+        Arc::clone(&vault) as Arc<dyn SecretVault>,
+        Arc::new(AllowAllGate),
+    )
+    .with_approval_bridge(Arc::clone(&bridge));
+
+    alice.init_identity(&server.url, None).await.unwrap();
+    let ws = alice
+        .init_repo(&repo_dir, "McpLiveRepo", default_full_policy())
+        .await
+        .unwrap();
+    let repo_id = ws.repo_id;
+
+    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+    std::fs::write(repo_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    alice
+        .commit_and_push(
+            repo_id,
+            "seed mcp repo",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    alice
+        .set_mcp_grant("claude", repo_id, AgentTier::WriteGuarded)
+        .unwrap();
+
+    let device = vault.load_device_identity().unwrap().unwrap();
+    let root_public = vault.load_root_public().unwrap().unwrap();
+    let transport = HttpWsTransport::new(&server.url);
+    transport
+        .authenticate(root_public.pubkey_hash(), &device.signing)
+        .await
+        .unwrap();
+
+    let router = Arc::new(McpRouter::new(
+        transport,
+        Arc::clone(&vault) as Arc<dyn SecretVault>,
+        &data_dir,
+        Arc::new(McpPolicyStore::new(&data_dir)),
+        Arc::new(EncryptedAuditLog::from_device(&data_dir, &device)),
+        Arc::new(DesktopIpcApprovalGate::new(&data_dir, "claude")),
+    ));
+
+    // Path 1: WriteGuarded call approved live via DesktopApprovalBridge.
+    let router_approve = Arc::clone(&router);
+    let approve_task = tokio::spawn(async move {
+        router_approve
+            .call_tool(
+                "claude",
+                "netground_send_ping",
+                serde_json::json!({
+                    "repo_id": repo_id,
+                    "message": "knk onaylandi"
+                }),
+            )
+            .await
+    });
+
+    let pending_req = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("approval event must arrive")
+        .expect("broadcast channel must stay open");
+    assert_eq!(pending_req.agent_id, "claude");
+    assert_eq!(bridge.list_pending().len(), 1);
+    assert_eq!(alice.get_overview().await.unwrap().pending_approvals, 1);
+
+    bridge.respond(pending_req.request_id, true).unwrap();
+    let approve_res = tokio::time::timeout(Duration::from_secs(5), approve_task)
+        .await
+        .expect("approved tool call must finish")
+        .expect("task join");
+    assert!(approve_res.is_ok(), "expected Ok, got {approve_res:?}");
+    assert!(bridge.list_pending().is_empty());
+    assert_eq!(alice.get_overview().await.unwrap().pending_approvals, 0);
+
+    alice.fetch_repo(repo_id).await.unwrap();
+    let msgs_after_approve = alice
+        .read_channel_messages(repo_id, Some("genel"))
+        .await
+        .unwrap();
+    assert!(msgs_after_approve
+        .iter()
+        .any(|m| m.message == "knk onaylandi" && m.verified));
+
+    // Path 2: WriteGuarded call denied live via DesktopApprovalBridge.
+    let router_deny = Arc::clone(&router);
+    let deny_task = tokio::spawn(async move {
+        router_deny
+            .call_tool(
+                "claude",
+                "netground_send_ping",
+                serde_json::json!({
+                    "repo_id": repo_id,
+                    "message": "knk reddedildi"
+                }),
+            )
+            .await
+    });
+
+    let denied_req = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("second approval event must arrive")
+        .expect("broadcast channel must stay open");
+    assert_eq!(denied_req.agent_id, "claude");
+    assert_eq!(alice.get_overview().await.unwrap().pending_approvals, 1);
+
+    bridge.respond(denied_req.request_id, false).unwrap();
+    let deny_res = tokio::time::timeout(Duration::from_secs(5), deny_task)
+        .await
+        .expect("denied tool call must finish")
+        .expect("task join");
+    assert!(
+        matches!(deny_res, Err(McpError::ApprovalDenied)),
+        "expected ApprovalDenied, got {deny_res:?}"
+    );
+    assert!(bridge.list_pending().is_empty());
+
+    alice.fetch_repo(repo_id).await.unwrap();
+    let msgs_after_deny = alice
+        .read_channel_messages(repo_id, Some("genel"))
+        .await
+        .unwrap();
+    assert!(
+        !msgs_after_deny
+            .iter()
+            .any(|m| m.message == "knk reddedildi"),
+        "denied ping must never reach server feed"
+    );
+
+    // Verify encrypted audit log recorded both Approved and DeniedByHuman decisions.
+    let audit_entries = alice.read_mcp_audit().unwrap();
+    assert_eq!(audit_entries.len(), 2);
+    assert_eq!(audit_entries[0].agent_id, "claude");
+    assert_eq!(audit_entries[0].action, "netground_send_ping");
+    assert_eq!(audit_entries[0].decision, AuditDecision::Approved);
+    assert_eq!(audit_entries[1].agent_id, "claude");
+    assert_eq!(audit_entries[1].action, "netground_send_ping");
+    assert_eq!(audit_entries[1].decision, AuditDecision::DeniedByHuman);
+
+    // Shutdown cleanly removes desktop_approval.json.
+    drop(rx);
+    drop(alice);
+    Arc::try_unwrap(bridge)
+        .expect("all bridge clones dropped")
+        .shutdown();
+    assert!(!discovery_path.exists());
+}
+
+#[tokio::test]
+async fn app_state_shutdown_tears_down_bridge_and_denies_inflight_request_while_backend_clone_lives(
+) {
+    use std::time::Duration;
+
+    use ng_core::{ApprovalAction, HumanApprovalGate as _};
+    use ng_desktop::AppState;
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let bridge = Arc::new(DesktopApprovalBridge::start(&data_dir).expect("start approval bridge"));
+    let discovery_path = data_dir.join(DESKTOP_APPROVAL_FILE);
+    assert!(discovery_path.exists());
+    let mut rx = bridge.subscribe();
+
+    let backend = Arc::new(
+        DesktopBackend::new(
+            &data_dir,
+            Arc::new(MemoryVault::new()) as Arc<dyn SecretVault>,
+            Arc::new(AllowAllGate),
+        )
+        .with_approval_bridge(Arc::clone(&bridge)),
+    );
+    // Keep an extra Arc<DesktopBackend> clone alive simulating an in-flight command.
+    let alive_backend_clone = Arc::clone(&backend);
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let app_state = AppState::new(backend, Arc::clone(&bridge), shutdown_tx);
+
+    let gate = DesktopIpcApprovalGate::new(&data_dir, "claude");
+    let inflight = tokio::spawn(async move {
+        gate.request_approval(&ApprovalAction::Push {
+            repo_name: "shutdown-demo".to_owned(),
+            message: Some("waiting".to_owned()),
+        })
+        .await
+    });
+
+    let pending = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("approval request must arrive")
+        .expect("broadcast channel must stay open");
+    assert_eq!(pending.agent_id, "claude");
+    assert_eq!(bridge.list_pending().len(), 1);
+
+    // Tear down AppState while alive_backend_clone and bridge Arcs are still held.
+    app_state.shutdown();
+
+    assert!(*shutdown_rx.borrow());
+    assert!(
+        !discovery_path.exists(),
+        "desktop_approval.json must be deleted deterministically on AppState::shutdown()"
+    );
+    assert!(bridge.list_pending().is_empty());
+
+    let approved = tokio::time::timeout(Duration::from_secs(5), inflight)
+        .await
+        .expect("in-flight approval request must unblock immediately on teardown")
+        .expect("task join")
+        .expect("gate fails closed with Ok(false)");
+    assert!(!approved, "in-flight approval must fail closed (false)");
+
+    // Second shutdown call is idempotent.
+    app_state.shutdown();
+    drop(alive_backend_clone);
+    drop(bridge);
+    drop(rx);
+}
+
+#[tokio::test]
+async fn commit_and_push_preflights_auth_role_and_strict_gate_before_creating_local_commit() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use ng_core::{ApprovalAction, HumanApprovalGate};
+
+    struct CountingGate {
+        allow: AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    impl HumanApprovalGate for CountingGate {
+        fn request_approval<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _action: &'life1 ApprovalAction,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, CoreError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let allowed = self.allow.load(Ordering::SeqCst);
+            Box::pin(async move { Ok(allowed) })
+        }
+    }
+
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let alice_data = tmp.path().join("alice-data");
+    let alice_repo = tmp.path().join("alice-repo");
+    let reader_data = tmp.path().join("reader-data");
+    let reader_repo = tmp.path().join("reader-repo");
+    std::fs::create_dir_all(&alice_repo).unwrap();
+
+    let gate = Arc::new(CountingGate {
+        allow: AtomicBool::new(true),
+        calls: AtomicUsize::new(0),
+    });
+    let alice_vault = Arc::new(MemoryVault::new());
+    let alice = DesktopBackend::new(
+        &alice_data,
+        Arc::clone(&alice_vault) as Arc<dyn SecretVault>,
+        Arc::clone(&gate) as Arc<dyn HumanApprovalGate>,
+    );
+
+    alice.init_identity(&server.url, None).await.unwrap();
+    let ws = alice
+        .init_repo(
+            &alice_repo,
+            "StrictRepo",
+            RepoPolicy {
+                social_history: SocialHistoryPolicy::Full,
+                code_history: CodeHistoryPolicy::Full,
+                strict_human_presence: true,
+            },
+        )
+        .await
+        .unwrap();
+    let repo_id = ws.repo_id;
+
+    // Seed initial commit (approved once).
+    std::fs::write(alice_repo.join("app.txt"), "v1\n").unwrap();
+    let first = alice
+        .commit_and_push(
+            repo_id,
+            "initial",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+
+    // Deny approval with dirty worktree -> error AND HEAD untouched (no orphan local commit).
+    std::fs::write(alice_repo.join("app.txt"), "v2-denied\n").unwrap();
+    gate.allow.store(false, Ordering::SeqCst);
+    let denied_err = alice
+        .commit_and_push(
+            repo_id,
+            "should not commit",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        denied_err,
+        DesktopBackendError::Core(CoreError::ApprovalDenied)
+    ));
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
+    let status_after_deny = alice.get_repo_status(repo_id).unwrap();
+    assert_eq!(
+        status_after_deny.head_oid.as_deref(),
+        Some(first.commit_oid.as_str())
+    );
+    assert_eq!(status_after_deny.modified, vec!["app.txt"]);
+
+    // Re-allow approval -> commits and pushes cleanly with exactly one additional prompt.
+    gate.allow.store(true, Ordering::SeqCst);
+    let second = alice
+        .commit_and_push(
+            repo_id,
+            "second",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_ne!(second.commit_oid, first.commit_oid);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 3);
+
+    // ReadOnly member attempting commit_and_push with dirty worktree -> Forbidden AND HEAD unchanged.
+    let (reader, _rv) = make_backend(reader_data);
+    reader.init_identity(&server.url, None).await.unwrap();
+    let reader_invite = reader.export_invite_bundle(None).unwrap();
+    alice
+        .invite_member(repo_id, &reader_invite, Role::ReadOnly)
+        .await
+        .unwrap();
+    reader.clone_repo(repo_id, &reader_repo).await.unwrap();
+    std::fs::write(reader_repo.join("app.txt"), "v3-readonly\n").unwrap();
+    let ro_err = reader
+        .commit_and_push(
+            repo_id,
+            "readonly edit",
+            "Reader",
+            "reader@example.invalid",
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        ro_err,
+        DesktopBackendError::Core(CoreError::Sync(SyncError::Forbidden))
+    ));
+    let ro_status = reader.get_repo_status(repo_id).unwrap();
+    assert_eq!(
+        ro_status.head_oid.as_deref(),
+        Some(second.commit_oid.as_str())
+    );
+    assert_eq!(ro_status.modified, vec!["app.txt"]);
+}
+
+#[tokio::test]
+async fn get_overview_and_search_palette_skip_corrupt_repos() {
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (alice, _av) = make_backend(tmp.path().join("alice-data"));
+    let healthy_repo = tmp.path().join("healthy-repo");
+    let corrupt_repo = tmp.path().join("corrupt-repo");
+    let empty_epoch_repo = tmp.path().join("empty-epoch-repo");
+    std::fs::create_dir_all(&healthy_repo).unwrap();
+    std::fs::create_dir_all(&corrupt_repo).unwrap();
+    std::fs::create_dir_all(&empty_epoch_repo).unwrap();
+
+    alice.init_identity(&server.url, None).await.unwrap();
+    let healthy = alice
+        .init_repo(&healthy_repo, "HealthyRepo", default_full_policy())
+        .await
+        .unwrap();
+    let corrupt = alice
+        .init_repo(&corrupt_repo, "CorruptRepo", default_full_policy())
+        .await
+        .unwrap();
+    let empty_ep = alice
+        .init_repo(&empty_epoch_repo, "EmptyEpochRepo", default_full_policy())
+        .await
+        .unwrap();
+
+    // Corrupt Repo B's repo.bin with invalid bytes and clear Repo C's epochs.
+    std::fs::write(
+        corrupt_repo.join(".netground").join("repo.bin"),
+        b"not-a-valid-repo-bin",
+    )
+    .unwrap();
+    let mut empty_state = load_repo_state(&empty_epoch_repo).unwrap();
+    empty_state.epochs.clear();
+    save_repo_state(&empty_epoch_repo, &empty_state).unwrap();
+
+    let overview = alice.get_overview().await.unwrap();
+    assert_eq!(overview.workspaces.len(), 1);
+    assert_eq!(overview.workspaces[0].repo_id, healthy.repo_id);
+
+    let all_items = alice.search_palette("").await.unwrap();
+    assert!(all_items
+        .iter()
+        .any(|i| i.kind == "repo" && i.repo_id == healthy.repo_id));
+    assert!(!all_items
+        .iter()
+        .any(|i| i.repo_id == corrupt.repo_id || i.repo_id == empty_ep.repo_id));
+
+    let healthy_hits = alice.search_palette("healthy").await.unwrap();
+    assert!(healthy_hits
+        .iter()
+        .any(|i| i.kind == "repo" && i.repo_id == healthy.repo_id));
+}
+
+#[tokio::test]
+async fn get_commit_diff_handles_root_and_non_root_commits() {
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (alice, _av) = make_backend(tmp.path().join("alice-data"));
+    let repo_dir = tmp.path().join("diff-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    alice.init_identity(&server.url, None).await.unwrap();
+    let ws = alice
+        .init_repo(&repo_dir, "DiffRepo", default_full_policy())
+        .await
+        .unwrap();
+    let repo_id = ws.repo_id;
+
+    std::fs::write(repo_dir.join("hello.txt"), "first line\n").unwrap();
+    let root = alice
+        .commit_and_push(
+            repo_id,
+            "root commit",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    std::fs::write(repo_dir.join("hello.txt"), "second line\n").unwrap();
+    let second = alice
+        .commit_and_push(
+            repo_id,
+            "second commit",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let root_diff = alice.get_commit_diff(repo_id, &root.commit_oid).unwrap();
+    assert!(root_diff.contains("--- /dev/null\n+++ b/hello.txt\n"));
+    assert!(root_diff.contains("+first line\n"));
+    assert!(!root_diff.contains("-second line"));
+
+    let second_diff = alice.get_commit_diff(repo_id, &second.commit_oid).unwrap();
+    assert!(second_diff.contains("-first line\n+second line\n"));
+}

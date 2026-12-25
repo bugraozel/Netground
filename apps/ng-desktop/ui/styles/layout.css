@@ -1,0 +1,285 @@
+/* Netground 4-Zone Discord + GitHub Hybrid Shell Layout */
+
+.app-shell {
+  display: grid;
+  grid-template-columns:
+    var(--rail-width)
+    var(--sidebar-width)
+    minmax(0, 1fr)
+    var(--inspector-width);
+  grid-template-rows: 100vh;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background-color: var(--bg-canvas);
+}
+
+.app-shell.inspector-collapsed {
+  grid-template-columns:
+    var(--rail-width)
+    var(--sidebar-width)
+    minmax(0, 1fr)
+    0;
+}
+
+.app-shell.inspector-collapsed .context-inspector {
+  display: none;
+}
+
+/* Zone 1: Workspace / Utility Rail */
+.workspace-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3) 0;
+  background-color: var(--bg-rail);
+  border-right: 1px solid var(--border-default);
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.rail-workspaces {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+}
+
+.rail-spacer {
+  flex: 1 1 auto;
+}
+
+.rail-utilities {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* Zone 2: Left Navigation Sidebar */
+.nav-sidebar {
+  display: flex;
+  flex-direction: column;
+  background-color: var(--bg-sidebar);
+  border-right: 1px solid var(--border-default);
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.sidebar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  height: var(--topbar-height);
+  padding: 0 var(--space-3);
+  border-bottom: 1px solid var(--border-default);
+  flex-shrink: 0;
+}
+
+.sidebar-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: var(--space-3) var(--space-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.sidebar-footer {
+  flex-shrink: 0;
+  border-top: 1px solid var(--border-default);
+  background-color: var(--bg-rail);
+  padding: var(--space-2) var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+/* Zone 3: Main Workspace */
+.main-workspace {
+  display: flex;
+  flex-direction: column;
+  background-color: var(--bg-canvas);
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.workspace-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  height: var(--topbar-height);
+  padding: 0 var(--space-4);
+  background-color: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-default);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.workspace-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Inner workspace view layouts */
+.panel-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.code-explorer-layout {
+  display: grid;
+  grid-template-columns: 248px minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.code-main-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.split-diff-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(360px, 46%);
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.split-diff-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background-color: var(--bg-code);
+  border-left: 1px solid var(--border-default);
+}
+
+.two-col-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: var(--space-4);
+}
+
+/* Zone 4: Collapsible Right Context Inspector */
+.context-inspector {
+  display: flex;
+  flex-direction: column;
+  background-color: var(--bg-elevated);
+  border-left: 1px solid var(--border-default);
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.inspector-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  height: var(--topbar-height);
+  padding: 0 var(--space-3);
+  border-bottom: 1px solid var(--border-default);
+  flex-shrink: 0;
+}
+
+.inspector-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+/* Overlay mount points */
+.popover-root {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: var(--z-popover);
+}
+
+.toast-region {
+  position: fixed;
+  right: var(--space-4);
+  bottom: var(--space-4);
+  z-index: var(--z-toast);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-width: 380px;
+  pointer-events: none;
+}
+
+/* Responsive desktop resizing (down to 960px minWidth) */
+@media (max-width: 1200px) {
+  :root {
+    --sidebar-width: 232px;
+    --inspector-width: 268px;
+  }
+
+  .code-explorer-layout {
+    grid-template-columns: 208px minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 1020px) {
+  .app-shell {
+    grid-template-columns:
+      var(--rail-width)
+      224px
+      minmax(0, 1fr)
+      0;
+  }
+
+  .context-inspector {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(320px, 85vw);
+    z-index: var(--z-drawer);
+    box-shadow: var(--shadow-modal);
+  }
+
+  .app-shell.inspector-collapsed .context-inspector {
+    display: none;
+  }
+
+  .split-diff-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(240px, 46%);
+  }
+
+  .split-diff-pane {
+    border-left: none;
+    border-top: 1px solid var(--border-default);
+  }
+}

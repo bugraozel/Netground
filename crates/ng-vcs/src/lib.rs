@@ -3,10 +3,16 @@
 use ng_crypto::CryptoError;
 use thiserror::Error;
 
+pub mod browse;
 pub mod chunks;
 pub mod git_bridge;
 pub mod manifest;
 pub mod worktree;
+
+pub use browse::{
+    list_commit_history, list_tree_files, read_file_content, resolve_short_commit_hash,
+    CommitSummary, FileContentView, ShortHashResolution, TreeFileEntry, MAX_PREVIEW_FILE_BYTES,
+};
 
 pub use chunks::{
     decrypt_and_join_pack, split_and_encrypt_pack, EncryptedBlobChunk, MAX_CHUNK_BYTES,
@@ -20,8 +26,8 @@ pub use manifest::{
     ManifestPayload, PackRecord, SignedManifest, MANIFEST_SIG_DOMAIN,
 };
 pub use worktree::{
-    compute_repo_diff, create_worktree_commit, inspect_repo_status, RepoWorktreeStatus,
-    DIFF_TRUNCATION_MARKER, MAX_DIFF_OUTPUT_BYTES,
+    compute_commit_diff, compute_repo_diff, create_worktree_commit, inspect_repo_status,
+    RepoWorktreeStatus, DIFF_TRUNCATION_MARKER, MAX_DIFF_OUTPUT_BYTES,
 };
 
 /// Errors returned by Netground VCS chunking, manifest, and Git bridge operations.

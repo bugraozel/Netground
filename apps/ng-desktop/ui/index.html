@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Netground</title>
+    <link rel="stylesheet" href="./styles/tokens.css" />
+    <link rel="stylesheet" href="./styles/layout.css" />
+    <link rel="stylesheet" href="./styles/components.css" />
+  </head>
+  <body>
+    <div id="app-shell" class="app-shell">
+      <nav
+        id="workspace-rail"
+        class="workspace-rail"
+        aria-label="Çalışma Alanları"
+      ></nav>
+
+      <aside
+        id="nav-sidebar"
+        class="nav-sidebar"
+        aria-label="Depolar ve Ekip Kanalları"
+      ></aside>
+
+      <main
+        id="main-workspace"
+        class="main-workspace"
+        aria-label="Ana Çalışma Alanı"
+      >
+        <header id="workspace-topbar" class="workspace-topbar"></header>
+        <div
+          id="sync-progress-bar"
+          class="sync-progress-bar"
+          role="progressbar"
+          aria-label="Eşitleme durumu"
+          hidden
+        ></div>
+        <section id="workspace-content" class="workspace-content"></section>
+      </main>
+
+      <aside
+        id="context-inspector"
+        class="context-inspector"
+        aria-label="Bağlam Denetçisi"
+      ></aside>
+    </div>
+
+    <div
+      id="command-palette-modal"
+      class="modal-backdrop command-palette-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Komut Paleti"
+      hidden
+    ></div>
+
+    <div
+      id="approval-modal"
+      class="modal-backdrop approval-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="MCP Onay İsteği"
+      hidden
+    ></div>
+
+    <div
+      id="security-popover-root"
+      class="popover-root"
+      aria-live="polite"
+    ></div>
+
+    <div
+      id="action-modal-root"
+      class="popover-root"
+      aria-live="polite"
+    ></div>
+
+    <div
+      id="toast-region"
+      class="toast-region"
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+    ></div>
+
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>
