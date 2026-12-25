@@ -1,15 +1,17 @@
 //! Local public identity metadata, repository registry, pins, and cached encrypted epoch bundles.
 
 use std::collections::HashSet;
-use std::io::Write as _;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
 use ng_crypto::{verify_epoch_bundle, CryptoError, EpochBundle, RepoPolicy};
 use ng_social::SignedSocialEvent;
 use ng_sync::LocalStatePin;
 use ng_vcs::SignedManifest;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::{CoreError, MemberInviteBundle};
 
@@ -17,6 +19,18 @@ const IDENTITY_PUBLIC_FILE: &str = "identity_public.bin";
 const REPOS_REGISTRY_FILE: &str = "repos.json";
 const REPO_META_DIR: &str = ".netground";
 const REPO_STATE_FILE: &str = "repo.bin";
+const REPO_STATE_MAGIC: &[u8; 4] = b"NGRS";
+const REPO_STATE_VERSION: u8 = 2;
+const P2P_NODE_SEED_FILE: &str = "p2p_node.seed";
+const P2P_NODE_SEED_LEN: usize = 32;
+
+/// Synchronization backend mode persisted per repository in `repo.bin` (v2+) and `repos.json`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RepoSyncMode {
+    #[default]
+    Server,
+    P2p,
+}
 
 /// Entry in `<state_dir>/repos.json` tracking local Netground repositories.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,12 +38,14 @@ pub struct RepoRegistryEntry {
     pub repo_id: Uuid,
     pub repo_name: String,
     pub local_path: PathBuf,
+    #[serde(default)]
+    pub sync_mode: RepoSyncMode,
 }
 
 /// Per-repository local metadata stored at `<repo_path>/.netground/repo.bin`.
 ///
 /// Stores ONLY public/encrypted data (`EpochBundle`s, `SignedManifest`, `SignedSocialEvent`s),
-/// `LocalStatePin`, and pushed object IDs — never plaintext secret keys.
+/// `LocalStatePin`, pushed object IDs, and `sync_mode` — never plaintext secret keys.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalRepoState {
     pub repo_id: Uuid,
@@ -39,6 +55,75 @@ pub struct LocalRepoState {
     pub known_oids: HashSet<String>,
     pub latest_manifest: Option<SignedManifest>,
     pub social_events: Vec<SignedSocialEvent>,
+    pub sync_mode: RepoSyncMode,
+}
+
+/// Legacy Phase 1–3 `repo.bin` schema (no magic header, no `sync_mode` field).
+#[derive(Deserialize)]
+struct LocalRepoStateV1 {
+    repo_id: Uuid,
+    repo_name: String,
+    epochs: Vec<EpochBundle>,
+    pin: LocalStatePin,
+    known_oids: HashSet<String>,
+    latest_manifest: Option<SignedManifest>,
+    social_events: Vec<SignedSocialEvent>,
+}
+
+impl From<LocalRepoStateV1> for LocalRepoState {
+    fn from(v1: LocalRepoStateV1) -> Self {
+        Self {
+            repo_id: v1.repo_id,
+            repo_name: v1.repo_name,
+            epochs: v1.epochs,
+            pin: v1.pin,
+            known_oids: v1.known_oids,
+            latest_manifest: v1.latest_manifest,
+            social_events: v1.social_events,
+            sync_mode: RepoSyncMode::Server,
+        }
+    }
+}
+
+/// Versioned v2 `repo.bin` wire schema (borrowed view for zero-copy encoding).
+#[derive(Serialize)]
+struct LocalRepoStateV2Ref<'a> {
+    repo_id: Uuid,
+    repo_name: &'a str,
+    epochs: &'a [EpochBundle],
+    pin: &'a LocalStatePin,
+    known_oids: &'a HashSet<String>,
+    latest_manifest: &'a Option<SignedManifest>,
+    social_events: &'a [SignedSocialEvent],
+    sync_mode: RepoSyncMode,
+}
+
+/// Versioned v2 `repo.bin` wire schema (owned view for decoding).
+#[derive(Deserialize)]
+struct LocalRepoStateV2 {
+    repo_id: Uuid,
+    repo_name: String,
+    epochs: Vec<EpochBundle>,
+    pin: LocalStatePin,
+    known_oids: HashSet<String>,
+    latest_manifest: Option<SignedManifest>,
+    social_events: Vec<SignedSocialEvent>,
+    sync_mode: RepoSyncMode,
+}
+
+impl From<LocalRepoStateV2> for LocalRepoState {
+    fn from(v2: LocalRepoStateV2) -> Self {
+        Self {
+            repo_id: v2.repo_id,
+            repo_name: v2.repo_name,
+            epochs: v2.epochs,
+            pin: v2.pin,
+            known_oids: v2.known_oids,
+            latest_manifest: v2.latest_manifest,
+            social_events: v2.social_events,
+            sync_mode: v2.sync_mode,
+        }
+    }
 }
 
 impl LocalRepoState {
@@ -52,6 +137,7 @@ impl LocalRepoState {
             known_oids: HashSet::new(),
             latest_manifest: None,
             social_events: Vec::new(),
+            sync_mode: RepoSyncMode::Server,
         }
     }
 
@@ -137,22 +223,25 @@ pub fn repo_state_path(repo_path: &Path) -> PathBuf {
     repo_path.join(REPO_META_DIR).join(REPO_STATE_FILE)
 }
 
-/// Persist [`LocalRepoState`] atomically inside `<repo_path>/.netground/repo.bin`.
+/// Persist [`LocalRepoState`] atomically inside `<repo_path>/.netground/repo.bin`
+/// using the versioned `b"NGRS" || 2u8 || postcard(LocalRepoStateV2)` envelope.
 pub fn save_repo_state(repo_path: &Path, state: &LocalRepoState) -> Result<(), CoreError> {
-    let bytes = postcard::to_stdvec(state)
-        .map_err(|e| CoreError::Store(format!("failed to encode repo state: {e}")))?;
+    let bytes = encode_repo_state(state)?;
     write_file_atomic(&repo_state_path(repo_path), &bytes)
 }
 
 /// Load and cryptographically verify [`LocalRepoState`] from `<repo_path>/.netground/repo.bin`.
+///
+/// Files starting with `b"NGRS"` are decoded strictly according to their header version byte
+/// (currently `2`). Legacy Phase 1–3 files without the magic header fall back cleanly to
+/// `LocalRepoStateV1` with `sync_mode = RepoSyncMode::Server`.
 pub fn load_repo_state(repo_path: &Path) -> Result<LocalRepoState, CoreError> {
     let path = repo_state_path(repo_path);
     if !path.exists() {
         return Err(CoreError::RepoNotTracked(repo_path.display().to_string()));
     }
     let bytes = std::fs::read(&path)?;
-    let state = postcard::from_bytes::<LocalRepoState>(&bytes)
-        .map_err(|e| CoreError::Store(format!("corrupt repo.bin: {e}")))?;
+    let state = decode_repo_state(&bytes)?;
     if state.epochs.is_empty() {
         return Err(CoreError::Store(
             "corrupt repo.bin: repository has no epoch bundles".into(),
@@ -160,6 +249,100 @@ pub fn load_repo_state(repo_path: &Path) -> Result<LocalRepoState, CoreError> {
     }
     verify_epoch_chain(state.repo_id, &[], &state.epochs)?;
     Ok(state)
+}
+
+fn encode_repo_state(state: &LocalRepoState) -> Result<Vec<u8>, CoreError> {
+    let mut out = Vec::with_capacity(REPO_STATE_MAGIC.len() + 1);
+    out.extend_from_slice(REPO_STATE_MAGIC);
+    out.push(REPO_STATE_VERSION);
+    let view = LocalRepoStateV2Ref {
+        repo_id: state.repo_id,
+        repo_name: &state.repo_name,
+        epochs: &state.epochs,
+        pin: &state.pin,
+        known_oids: &state.known_oids,
+        latest_manifest: &state.latest_manifest,
+        social_events: &state.social_events,
+        sync_mode: state.sync_mode,
+    };
+    postcard::to_extend(&view, out)
+        .map_err(|e| CoreError::Store(format!("failed to encode repo state: {e}")))
+}
+
+fn decode_repo_state(bytes: &[u8]) -> Result<LocalRepoState, CoreError> {
+    if bytes.starts_with(REPO_STATE_MAGIC) {
+        let version = match bytes.get(REPO_STATE_MAGIC.len()) {
+            Some(&v) => v,
+            None => {
+                return Err(CoreError::Store(
+                    "unsupported repo.bin version: missing version byte".into(),
+                ));
+            }
+        };
+        if version != REPO_STATE_VERSION {
+            return Err(CoreError::Store(format!(
+                "unsupported repo.bin version: {version}"
+            )));
+        }
+        let payload = &bytes[REPO_STATE_MAGIC.len() + 1..];
+        let (v2, rest) = postcard::take_from_bytes::<LocalRepoStateV2>(payload)
+            .map_err(|e| CoreError::Store(format!("corrupt repo.bin: {e}")))?;
+        if !rest.is_empty() {
+            return Err(CoreError::Store(
+                "corrupt repo.bin: unexpected trailing bytes".into(),
+            ));
+        }
+        Ok(v2.into())
+    } else {
+        let (v1, rest) = postcard::take_from_bytes::<LocalRepoStateV1>(bytes)
+            .map_err(|e| CoreError::Store(format!("corrupt repo.bin: {e}")))?;
+        if !rest.is_empty() {
+            return Err(CoreError::Store(
+                "corrupt repo.bin: unexpected trailing bytes".into(),
+            ));
+        }
+        Ok(v1.into())
+    }
+}
+
+/// Load or generate the 32-byte persistent P2P node secret seed at `<state_dir>/p2p_node.seed`.
+///
+/// Newly created seeds are generated from the OS CSPRNG, checked to be non-zero, and written
+/// atomically with `0o600` permissions on Unix. Existing files with length != 32 or all-zero
+/// bytes are rejected.
+pub fn load_or_create_p2p_node_seed(state_dir: &Path) -> Result<Zeroizing<[u8; 32]>, CoreError> {
+    let path = state_dir.join(P2P_NODE_SEED_FILE);
+    match std::fs::read(&path) {
+        Ok(raw) => {
+            let raw = Zeroizing::new(raw);
+            if raw.len() != P2P_NODE_SEED_LEN {
+                return Err(CoreError::Store(format!(
+                    "corrupt {P2P_NODE_SEED_FILE}: expected {P2P_NODE_SEED_LEN} bytes, got {}",
+                    raw.len()
+                )));
+            }
+            let mut seed = Zeroizing::new([0u8; P2P_NODE_SEED_LEN]);
+            seed.copy_from_slice(&raw);
+            if seed.iter().all(|&b| b == 0) {
+                return Err(CoreError::Store(format!(
+                    "corrupt {P2P_NODE_SEED_FILE}: seed must not be all zeros"
+                )));
+            }
+            Ok(seed)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let mut seed = Zeroizing::new([0u8; P2P_NODE_SEED_LEN]);
+            rand::rng().fill(&mut *seed);
+            if seed.iter().all(|&b| b == 0) {
+                return Err(CoreError::Store(
+                    "CSPRNG produced an all-zero P2P node seed".into(),
+                ));
+            }
+            write_file_atomic_with_mode(&path, seed.as_slice(), Some(0o600))?;
+            Ok(seed)
+        }
+        Err(err) => Err(CoreError::Io(err)),
+    }
 }
 
 pub(crate) fn verify_epoch_chain(
@@ -182,6 +365,16 @@ pub(crate) fn verify_epoch_chain(
 
 /// Atomically write `bytes` to `path` via a same-directory temp file, fsync, and rename.
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    write_file_atomic_with_mode(path, bytes, None)
+}
+
+/// Atomically write `bytes` to `path`, applying `mode` on Unix before rename so umask cannot
+/// weaken secret file permissions.
+pub(crate) fn write_file_atomic_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    #[cfg_attr(not(unix), allow(unused_variables))] mode: Option<u32>,
+) -> Result<(), CoreError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -195,10 +388,19 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreErr
     let tmp_path = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
 
     let write_res = (|| -> Result<(), CoreError> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(m);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(m))?;
+        }
         file.write_all(bytes)?;
         file.flush()?;
         file.sync_all()?;

@@ -40,8 +40,8 @@ pub use backup::{
 };
 use store::verify_epoch_chain;
 pub use store::{
-    load_repo_state, repo_state_path, save_repo_state, LocalRepoState, LocalStore,
-    RepoRegistryEntry,
+    load_or_create_p2p_node_seed, load_repo_state, repo_state_path, save_repo_state,
+    LocalRepoState, LocalStore, RepoRegistryEntry, RepoSyncMode,
 };
 pub use vault::{MemoryVault, OsKeyringVault, SecretVault};
 
@@ -201,6 +201,47 @@ pub struct DecryptedFeedItem {
     pub payload: SocialEventPayload,
 }
 
+/// Generate a fresh root + device identity and persist keys locally in `vault` and `state_dir`
+/// without requiring any network server (for offline/P2P workflows).
+pub fn init_identity_local(
+    vault: &Arc<dyn SecretVault>,
+    state_dir: &Path,
+) -> Result<(IdentityBundle, UserRootIdentity), CoreError> {
+    let root = UserRootIdentity::generate();
+    let device = DeviceIdentity::generate();
+    let store = LocalStore::new(state_dir);
+    let bundle = persist_identity_locally(vault.as_ref(), &store, &root, &device)?;
+    Ok((bundle, root))
+}
+
+fn persist_identity_locally(
+    vault: &dyn SecretVault,
+    store: &LocalStore,
+    root: &UserRootIdentity,
+    device: &DeviceIdentity,
+) -> Result<IdentityBundle, CoreError> {
+    let pubkey_hash = root.pubkey_hash();
+    let user_public = root.public_bundle();
+    let device_public = device.public_bundle();
+
+    vault.store_device_identity(device)?;
+    vault.store_root_public(&user_public)?;
+    match vault.store_root_identity(root) {
+        Ok(()) | Err(CoreError::VaultUnsupported(_)) => {}
+        Err(err) => return Err(err),
+    }
+    store.save_identity_public(&MemberInviteBundle {
+        user_public: user_public.clone(),
+        device_public: device_public.clone(),
+    })?;
+
+    Ok(IdentityBundle {
+        user_public,
+        device_public,
+        pubkey_hash,
+    })
+}
+
 /// High-level Netground client orchestrating `ng-crypto`, `ng-vcs`, `ng-social`, and `ng-sync`.
 pub struct NetgroundClient<T: SyncTransport> {
     transport: T,
@@ -249,28 +290,8 @@ impl<T: SyncTransport> NetgroundClient<T> {
             .authenticate(pubkey_hash, &device.signing)
             .await?;
 
-        let user_public = root.public_bundle();
-        let device_public = device.public_bundle();
-
-        self.vault.store_device_identity(&device)?;
-        self.vault.store_root_public(&user_public)?;
-        match self.vault.store_root_identity(&root) {
-            Ok(()) | Err(CoreError::VaultUnsupported(_)) => {}
-            Err(err) => return Err(err),
-        }
-        self.store.save_identity_public(&MemberInviteBundle {
-            user_public: user_public.clone(),
-            device_public: device_public.clone(),
-        })?;
-
-        Ok((
-            IdentityBundle {
-                user_public,
-                device_public,
-                pubkey_hash,
-            },
-            root,
-        ))
+        let bundle = persist_identity_locally(self.vault.as_ref(), &self.store, &root, &device)?;
+        Ok((bundle, root))
     }
 
     /// Authenticate this device against the configured `SyncTransport` using its stored keys.
@@ -364,6 +385,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
             repo_id,
             repo_name: repo_name.to_owned(),
             local_path: path.to_path_buf(),
+            sync_mode: RepoSyncMode::Server,
         })?;
 
         repo_info_from_state(path, &state)
@@ -622,6 +644,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
             repo_id,
             repo_name: state.repo_name.clone(),
             local_path: dest_path.to_path_buf(),
+            sync_mode: RepoSyncMode::Server,
         })?;
         Ok(summary)
     }

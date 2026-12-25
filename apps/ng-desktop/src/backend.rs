@@ -1084,6 +1084,7 @@ impl DesktopBackend {
             repo_id: restored.repo_id,
             repo_name: restored.repo_name.clone(),
             local_path: dest_dir.to_path_buf(),
+            sync_mode: ng_core::RepoSyncMode::Server,
         })?;
         Ok(RestoredRepoView {
             repo_id: restored.repo_id,

@@ -11,6 +11,7 @@ ng-vcs = { workspace = true }
 ng-social = { workspace = true }
 ng-sync = { workspace = true }
 blake3 = { workspace = true }
+rand = { workspace = true }
 zeroize = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }

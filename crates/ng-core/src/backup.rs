@@ -17,7 +17,7 @@ use ng_vcs::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::store::{save_repo_state, write_file_atomic, LocalRepoState};
+use crate::store::{save_repo_state, write_file_atomic, LocalRepoState, RepoSyncMode};
 use crate::{CoreError, DecryptedFeedItem};
 
 /// Fixed 8-byte header identifying Netground `.ngbak` cold backup archives.
@@ -431,6 +431,7 @@ pub(crate) fn restore_verified_archive(
         known_oids,
         latest_manifest: archive.latest_manifest,
         social_events: archive.social_events,
+        sync_mode: RepoSyncMode::Server,
     };
     save_repo_state(staging.path(), &state)?;
 
