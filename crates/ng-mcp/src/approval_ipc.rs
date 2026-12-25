@@ -21,7 +21,7 @@ use reqwest::redirect::Policy as RedirectPolicy;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt as _;
 use tokio::runtime::Handle;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, Notify};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -83,10 +83,17 @@ struct PendingEntry {
     responder: oneshot::Sender<bool>,
 }
 
+#[derive(Default)]
+struct PendingState {
+    closed: bool,
+    entries: HashMap<Uuid, PendingEntry>,
+}
+
 struct BridgeInner {
     expected_token_hash: blake3::Hash,
-    pending: Mutex<HashMap<Uuid, PendingEntry>>,
+    pending: Mutex<PendingState>,
     broadcaster: broadcast::Sender<PendingApprovalRequest>,
+    shutdown: Arc<Notify>,
     approval_timeout: Duration,
 }
 
@@ -98,7 +105,7 @@ struct PendingGuard {
 impl Drop for PendingGuard {
     fn drop(&mut self) {
         if let Ok(mut pending) = self.inner.pending.lock() {
-            pending.remove(&self.request_id);
+            pending.entries.remove(&self.request_id);
         }
     }
 }
@@ -166,10 +173,12 @@ impl DesktopApprovalBridge {
         let expected_token_hash = blake3::hash(bearer_token.as_bytes());
 
         let (broadcaster, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let shutdown = Arc::new(Notify::new());
         let inner = Arc::new(BridgeInner {
             expected_token_hash,
-            pending: Mutex::new(HashMap::new()),
+            pending: Mutex::new(PendingState::default()),
             broadcaster,
+            shutdown: Arc::clone(&shutdown),
             approval_timeout,
         });
 
@@ -197,7 +206,11 @@ impl DesktopApprovalBridge {
         write_file_atomic(&discovery_path, &encoded)?;
 
         let task = handle.spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    shutdown.notified().await;
+                })
+                .await;
         });
 
         Ok(Self {
@@ -226,6 +239,7 @@ impl DesktopApprovalBridge {
             return Vec::new();
         };
         let mut items: Vec<PendingApprovalRequest> = pending
+            .entries
             .values()
             .map(|entry| entry.request.clone())
             .collect();
@@ -241,7 +255,7 @@ impl DesktopApprovalBridge {
                 .pending
                 .lock()
                 .map_err(|_| McpError::Protocol("approval bridge lock poisoned".to_owned()))?;
-            pending.remove(&request_id).ok_or_else(|| {
+            pending.entries.remove(&request_id).ok_or_else(|| {
                 McpError::Protocol(format!(
                     "unknown or already-resolved approval request {request_id}"
                 ))
@@ -265,14 +279,17 @@ impl DesktopApprovalBridge {
         }
         self.cleaned_up = true;
 
-        if let Some(handle) = self.task.take() {
-            handle.abort();
+        let drained: Vec<PendingEntry> = if let Ok(mut pending) = self.inner.pending.lock() {
+            pending.closed = true;
+            pending.entries.drain().map(|(_, entry)| entry).collect()
+        } else {
+            Vec::new()
+        };
+        for entry in drained {
+            let _ = entry.responder.send(false);
         }
-        if let Ok(mut pending) = self.inner.pending.lock() {
-            for (_, entry) in pending.drain() {
-                let _ = entry.responder.send(false);
-            }
-        }
+        self.inner.shutdown.notify_one();
+        let _ = self.task.take();
         remove_discovery_if_owned(&self.discovery_path, self.addr, self.pid);
     }
 }
@@ -327,14 +344,21 @@ async fn handle_approval_request(
             )
                 .into_response();
         };
-        if pending.len() >= MAX_PENDING_APPROVALS {
+        if pending.closed {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ApprovalIpcResponse { approved: false }),
+            )
+                .into_response();
+        }
+        if pending.entries.len() >= MAX_PENDING_APPROVALS {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(ApprovalIpcResponse { approved: false }),
             )
                 .into_response();
         }
-        pending.insert(
+        pending.entries.insert(
             request_id,
             PendingEntry {
                 request: request.clone(),
@@ -497,5 +521,48 @@ impl DesktopIpcApprovalGate {
 impl HumanApprovalGate for DesktopIpcApprovalGate {
     async fn request_approval(&self, action: &ApprovalAction) -> Result<bool, CoreError> {
         Ok(self.try_request_approval(action).await.unwrap_or(false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn closed_bridge_inner_immediately_returns_503_without_waiting() {
+        let (broadcaster, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let inner = Arc::new(BridgeInner {
+            expected_token_hash: blake3::hash(b"unused"),
+            pending: Mutex::new(PendingState {
+                closed: true,
+                entries: HashMap::new(),
+            }),
+            broadcaster,
+            shutdown: Arc::new(Notify::new()),
+            approval_timeout: Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS),
+        });
+
+        let payload = ApprovalIpcRequest {
+            agent_id: "claude-code".to_owned(),
+            action: ApprovalAction::Push {
+                repo_name: "netground-core".to_owned(),
+                message: None,
+            },
+        };
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_approval_request(State(Arc::clone(&inner)), Json(payload)),
+        )
+        .await
+        .expect("closed bridge must not wait on approval_timeout");
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), MAX_RESPONSE_BODY_BYTES)
+            .await
+            .unwrap();
+        let parsed: ApprovalIpcResponse = serde_json::from_slice(&body).unwrap();
+        assert!(!parsed.approved);
+        assert!(inner.pending.lock().unwrap().entries.is_empty());
     }
 }
