@@ -6,18 +6,18 @@
 
 ---
 
-## 1. Ürün Konumlandırması, Kapsam ve Free / Pro Sınırı
+## 1. Platform Vizyonu, Kapsam ve Free / Pro Sınırı
 
-Netground, küçük ve gizlilik odaklı yazılım ekipleri için **uçtan uca kuantum ötesi şifreli, merkeziyetsiz/self-host ve AI-ajanı (MCP) uyumlu özel ortak geliştirme alanıdır**.
+Netground, **kuantum sonrası uçtan uca şifrelemeli (PQ-E2EE) tam teşekküllü bir yazılım geliştirme platformudur**: kaynak kod, dal/commit geçmişi, kod inceleme ve değişiklik istekleri, şifreli ekip kanalları, doğrulanabilir soğuk yedekler, yerel MCP ajan köprüsü ve merkeziyetsiz P2P / self-host eşitleme tek çatı altında sıfır-bilgi (Zero-Knowledge) kuralıyla çalışır.
 
-- **Ücretsiz (Community / Self-Host — Faz 1–4C'nin tamamı):** Tam Hibrit PQC güvenliği, sınırsız yerel repo, iki/üç bilgisayar arası doğrudan **P2P** eşitleme, self-host `ng-server` ve `ng-seed`, `ng-cli`, `ng-desktop`, yerel MCP (`Claude` / `Codex` / `Antigravity`) + canlı insan onayı, çevrimdışı `.ngbak` ve Kurtarma Kiti.
-- **Pro / Team (Faz 5 — Kapalı Beta Sonrası):** Yönetilen 7/24 Kör Bulut Seed & yedekleme, çoklu ekip/cihaz yönetimi, imzalı dışa aktarılabilir MCP/erişim denetim raporları, büyük projeler için akışlı pack / Git LFS kotası ve self-host Pro kurumlar için sıfır-telemetri PQC imzalı `license.nglic`.
+- **Ücretsiz (Community / Self-Host — Faz 1–4C'nin tamamı):** Tam Hibrit PQC güvenliği, sınırsız yerel depo, dal/commit/inceleme ve şifreli ekip kanalları, doğrudan **P2P** eşitleme, self-host `ng-server` ve `ng-seed`, `ng-cli`, `ng-desktop`, yerel MCP (`Claude` / `Codex` / `Antigravity` + canlı insan onayı), çevrimdışı `.ngbak` ve Kurtarma Kiti.
+- **Pro / Team (Faz 5 — Kapalı Beta Sonrası):** Yönetilen 7/24 Kör Bulut Seed & şifreli yedekleme, çoklu organizasyon/ekip/cihaz yönetimi, imzalı dışa aktarılabilir erişim/MCP denetim raporları, büyük projeler için akışlı pack / şifreli Git LFS kotası ve self-host Pro kurumlar için sıfır-telemetri PQC imzalı `license.nglic`.
 - **YAGNI Kuralı:** Faz 4A–4C içinde **hiçbir token, staking, ödeme, DRM veya kullanılmayan `StorageReceipt` kodu yer almaz**. Yalnızca `ng-seed`'in gerçek ihtiyacı olan `PinningPolicy` (izin listesi + repo/toplam bayt kotası) uygulanır.
 
-### Alt Fazlara Bölünmüş Teslimat
-- **Faz 4A — İki Bilgisayar Arasında Yalın P2P (`crates/ng-p2p`):** `iroh 1.7.0` (ML-KEM QUIC) + `iroh-gossip 0.103.0`, çoklu-cihaz `(author_pubkey_hash, device_id)` akışları, akışlı/sayfalı şifreli blob aktarımı, `ciphertext_hash` adresleme, `epoch0_hash` klon güven çapası, çevrimdışı üye iptali (`StaleEpoch`) ve karantina/çözüm akışı.
-- **Faz 4B — Çevrimdışı `ng-seed` VPS + Çok-Yazarlı `.ngbak` v2 (`crates/ng-seed`, `crates/ng-cli`, `crates/ng-core`):** Tek-binary kör VPS tohum düğümü (`Allowlist` varsayılan + kota) ve çok-yazarlı P2P geçmişini koruyan sürümlü `.ngbak` v2 soğuk yedek + `v1` okuma uyumu.
-- **Faz 4C — `ng-desktop` P2P Deneyimi & Kapalı Beta (`apps/ng-desktop`):** Sunucusuz P2P kurulumu, P2P Ağ & Seed Merkezi, çakışma & karantina ekranları → gerçek ekiplerle kapalı beta.
+### Alt Fazlara Bölünmüş Platform Teslimatı
+- **Faz 4A — Merkeziyetsiz PQC P2P Çekirdeği (`crates/ng-p2p`):** `iroh 1.7.0` (ML-KEM QUIC) + `iroh-gossip 0.103.0`, çoklu-cihaz `(author_pubkey_hash, device_id)` akışları, akışlı/sayfalı şifreli blob aktarımı, `ciphertext_hash` adresleme, `epoch0_hash` klon güven çapası, çevrimdışı üye iptali (`StaleEpoch`) ve karantina/çözüm akışı.
+- **Faz 4B — Çevrimdışı Kör VPS Tohumu (`ng-seed`) + Çok-Yazarlı `.ngbak` v2 (`crates/ng-seed`, `crates/ng-cli`, `crates/ng-core`):** Tek-binary kör VPS tohum düğümü (`Allowlist` varsayılan + kota) ve çok-yazarlı P2P geçmişini koruyan sürümlü `.ngbak` v2 soğuk yedek + `v1` okuma uyumu.
+- **Faz 4C — `ng-desktop` P2P Platform Deneyimi & Kapalı Beta (`apps/ng-desktop`):** Sunucusuz P2P kurulumu, P2P Ağ & Seed Merkezi, çok-yazarlı dal/diff karşılaştırma ve çakışma/karantina ekranları → gerçek geliştirici ekipleriyle kapalı beta.
 
 ---
 

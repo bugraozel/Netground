@@ -235,19 +235,19 @@ Her bağlı ajan (veya MCP istemcisi) için repo bazında izin seviyesi atanır:
 
 ## 9. Ürün Konumlandırması (Free / Pro) ve Aşamalı Uygulama Yol Haritası
 
-### 9.1 Ürün Konumlandırması: Küçük Yazılım Ekipleri İçin Özel, Kuantum Ötesi ve AI-Destekli Çalışma Alanı
-Netground, GitHub'ı birebir kopyalamak yerine **küçük ve gizlilik odaklı yazılım ekipleri** için uçtan uca kuantum sonrası şifreli, doğrudan P2P / self-host çalışabilen ve Claude/Codex/Antigravity MCP ajanlarıyla güvenli ortak geliştirme sunan özel bir çalışma alanıdır.
+### 9.1 Ürün Konumlandırması: Kuantum Sonrası Uçtan Uca Şifrelemeli Yazılım Geliştirme Platformu
+Netground, kaynak kodu, commit geçmişini, kod inceleme / değişiklik isteklerini (Change Request / PR akışı), ekip sohbetlerini ve yedekleri **baştan sona kuantum sonrası uçtan uca şifrelemeyle (PQ-E2EE)** koruyan tam teşekküllü, yeni nesil bir **yazılım geliştirme platformudur**. Geliştiriciler merkezi buluta düz metin emanet etmeden yerel masaüstü uygulaması (`ng-desktop`) ve CLI (`ng`) üzerinden doğrudan P2P, kendi sunucularında (self-host) veya yönetilen kör bulut tohum düğümleriyle çalışır; isteyen geliştiriciler yerel MCP köprüsüyle Claude/Codex/Antigravity ajanlarını da güvenli onay kapılarıyla bağlayabilir.
 
-**Altın Kural:** Çekirdek kriptografi, PQC güvenliği, yerel MCP güvenliği, doğrudan P2P eşitleme ve self-host kullanım **her zaman ücretsizdir**. Ücretli katman yalnızca operasyon yükünü kaldıran yönetilen 7/24 bulut altyapısı ve kurumsal ekip/denetim özellikleri içindir:
+**Altın Kural (Open-Core / Zero-Trust Güven Modeli):** Platformun çekirdek güvenliği, hibrit PQC kriptografisi (`ML-KEM-768 + ML-DSA-65 + CMT-4`), doğrudan P2P eşitleme, self-host çalışma ve yerel MCP güvenliği **her zaman ücretsizdir**. Pro / Team katmanı yalnızca yönetilen 7/24 kör bulut altyapısı, büyük proje/LFS depolama kotası ve kurumsal ekip/denetim özellikleri içindir:
 
 | Katman | Kapsam |
 | :--- | :--- |
-| **Ücretsiz (Community / Self-Host)** | Tam Hibrit PQC (`ML-KEM-768 + ML-DSA-65 + CMT-4`), sınırsız yerel repo, iki/üç bilgisayar arasında doğrudan **P2P** eşitleme, kendi VPS'inde self-host `ng-server` / `ng-seed`, `ng-cli`, `ng-desktop`, Claude/Codex/Antigravity **MCP + canlı insan onayı**, çevrimdışı `.ngbak` ve Kurtarma Kiti. |
-| **Pro / Team (Faz 5 — Kapalı Beta Sonrası)** | **Yönetilen 7/24 Kör Bulut Seed & Yedekleme** (VPS kurmadan tek tıkla 7/24 ayakta şifreli eşitleme + yüksek depolama/LFS kotası), çoklu ekip ve gelişmiş üye/cihaz politikaları, dışa aktarılabilir imzalı **MCP & erişim denetim raporları**, büyük proje akışlı yedekleme & öncelikli destek. Self-host Pro kurumlar için sıfır-telemetri, PQC imzalı çevrimdışı `license.nglic` desteği. |
+| **Ücretsiz (Community / Self-Host)** | Tam Hibrit PQC (`ML-KEM-768 + ML-DSA-65 + CMT-4`), sınırsız yerel depo, dal/commit/kod inceleme ve şifreli ekip kanalları, doğrudan **P2P** eşitleme, kendi VPS'inde self-host `ng-server` / `ng-seed`, `ng-cli`, `ng-desktop`, yerel MCP (`Claude` / `Codex` / `Antigravity` + canlı insan onayı), çevrimdışı `.ngbak` ve Kurtarma Kiti. |
+| **Pro / Team (Faz 5 — Kapalı Beta Sonrası)** | **Yönetilen 7/24 Kör Bulut Seed & Şifreli Yedekleme** (VPS kurmadan tek tıkla 7/24 ayakta şifreli barındırma, yüksek depolama ve büyük proje / Git LFS akışlı aktarım), **çoklu organizasyon / ekip ve cihaz politikaları**, dışa aktarılabilir PQC-imzalı **erişim & MCP denetim raporları** ve öncelikli destek. Self-host Pro kurumlar için sıfır-telemetri, PQC imzalı çevrimdışı `license.nglic` desteği. |
 
-*(Not: Kapalı beta ve Faz 3.1–4C tamamlanana kadar koda hiçbir lisans kilidi, ödeme duvarı veya token/staking katmanı eklenmez.)*
+*(Not: Faz 3.1–4C tamamlanıp kapalı beta olgunlaşana kadar koda hiçbir lisans kilidi, ödeme duvarı veya token/staking katmanı eklenmez.)*
 
-### 9.2 Aşamalı Yol Haritası
+### 9.2 Aşamalı Platform Yol Haritası
 
 - **Faz 1 — Çekirdek, PQC Kriptografi, Kör Sunucu ve CLI MVP *(TAMAMLANDI)*:**
   - `ng-crypto` (Hibrit `ML-KEM-768 + X25519` X-Wing, `ML-DSA-65 + Ed25519`, CMT-4 `XChaCha20-Poly1305`, BLAKE3, Argon2id Recovery Kit), `ng-vcs`, `ng-social`, `ng-sync`, `ng-core`, `ng-server` ve `ng-cli`.
@@ -265,20 +265,21 @@ Netground, GitHub'ı birebir kopyalamak yerine **küçük ve gizlilik odaklı ya
   - **Uzak Bağlantıda Zorunlu HTTPS:** Loopback (`127.0.0.1` / `localhost` / `[::1]`) dışındaki uzak sunucularda `https://` varsayılan zorunlu (`--allow-insecure-http` yalnızca açık geliştirici opt-in bayrağıyla).
   - *Plan:* [2026-12-25-phase3-1-safety-and-privacy.md](../plans/2026-12-25-phase3-1-safety-and-privacy.md)
 
-- **Faz 4A — İki Bilgisayar Arasında Yalın P2P Çekirdeği (`ng-p2p`, `iroh 1.7`):**
-  - ML-KEM QUIC (`iroh 1.7`) + `iroh-gossip`, akışlı/sayfalı şifreli blob aktarımı (1 MiB üstü zarf/imza sorunsuz), `ciphertext_hash` içerik adresleme (rastgele nonce çakışmasız), `(author_pubkey_hash, device_id)` çoklu-cihaz sıralaması, `epoch0_hash` klon güven çapası, çevrimdışı üye iptali (`StaleEpoch`) ve karantina çözümü.
+- **Faz 4A — Merkeziyetsiz PQC P2P Çekirdeği (`ng-p2p`, `iroh 1.7`):**
+  - ML-KEM QUIC (`iroh 1.7`) + `iroh-gossip`, akışlı/sayfalı şifreli blob aktarımı (1 MiB üstü zarf/imza sorunsuz), `ciphertext_hash` içerik adresleme (rastgele nonce çakışmasız), `(author_pubkey_hash, device_id)` çoklu-cihaz sıralaması, `epoch0_hash` klon güven çapası, çevrimdışı üye iptali (`StaleEpoch`) ve karantina/çözüm akışı.
 
-- **Faz 4B — Çevrimdışı `ng-seed` VPS Düğümü ve Çok-Yazarlı `.ngbak` v2:**
-  - Tek-binary kör VPS tohum düğümü (`Allowlist` varsayılan + kota) ve çok-yazarlı P2P geçmişini koruyan sürümlü `.ngbak` v2 soğuk yedek + v1 okuma uyumu.
+- **Faz 4B — Çevrimdışı Kör VPS Tohum Düğümü (`ng-seed`) ve Çok-Yazarlı `.ngbak` v2:**
+  - Tek-binary kör VPS tohum düğümü (`Allowlist` varsayılan + kota) ve çok-yazarlı P2P geçmişini koruyan sürümlü `.ngbak` v2 soğuk yedek + `v1` okuma uyumu.
 
-- **Faz 4C — `ng-desktop` P2P Deneyimi & Kapalı Beta:**
-  - Sunucusuz P2P kurulumu, P2P Ağ & Seed Merkezi, çakışma/karantina ekranları → gerçek küçük ekiplerle kapalı beta.
+- **Faz 4C — `ng-desktop` P2P Platform Deneyimi, İmzalı Değişiklik İstekleri & Kapalı Beta:**
+  - Sunucusuz P2P kurulumu, P2P Ağ & Seed Merkezi, çok-yazarlı dal/diff karşılaştırma ve çakışma/karantina ekranları → geliştiricilerle kapalı beta.
   - *Tasarım & Plan:* [2026-12-25-netground-p2p-phase4-design.md](./2026-12-25-netground-p2p-phase4-design.md), [2026-12-25-phase4-p2p-network.md](../plans/2026-12-25-phase4-p2p-network.md)
 
-- **Faz 5 — Pro / Team Katmanı, Managed 7/24 Kör Bulut Seed ve Büyük Proje Ölçeği *(Kapalı Beta Sonrası)*:**
-  - Çok-kiracılı (multi-tenant) Managed 7/24 Kör Bulut Seed & yedekleme servisi + kota/faturalama.
-  - Self-host Pro ekipler için sıfır-telemetri, PQC imzalı çevrimdışı `license.nglic` + imzalı MCP/erişim denetim raporu dışa aktarımı.
-  - Büyük projeler (Unreal vb. `> 256 MiB`) için akışlı pack aktarımı, kaldığı yerden devam (resumable sync), Git LFS desteği ve disk/RAM profilleme.
+- **Faz 5 — Pro / Team Katmanı, Managed 7/24 Kör Bulut Seed, Büyük Proje Ölçeği & Bağımsız Kripto Denetimi *(Kapalı Beta Sonrası)*:**
+  - Çok-kiracılı (multi-tenant) **Managed 7/24 Kör Bulut Seed** & otomatik şifreli yedekleme servisi + kota/faturalama.
+  - Self-host Pro kurumlar için sıfır-telemetri, PQC imzalı çevrimdışı `license.nglic`, çoklu organizasyon/ekip yönetimi ve dışa aktarılabilir imzalı erişim/MCP denetim raporları.
+  - Büyük projeler (`> 256 MiB` — oyun motorları, monorepo, medya varlıkları) için akışlı pack aktarımı, kaldığı yerden devam (resumable sync), **şifreli Git LFS** desteği ve disk/RAM profilleme.
+  - Hibrit PQC protokol katmanı için bağımsız üçüncü parti kriptografi denetimi.
   - *(İsteğe bağlı gelecek: gerçek kullanıcı talebi oluşursa harici seed düğümleri için hafif PQC teşvik/ödeme katmanı.)*
 
 ---

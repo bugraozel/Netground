@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Eliminate the 4 critical pre-Phase-4 safety, privacy, migration, and transport-security gaps before building P2P: safe non-destructive `pull`/`checkout` with dirty-worktree protection & rollback, true history-free orphan `FreshBaseline`, versioned `.netground/repo.bin` (`v1` legacy fallback + `v2` magic header), and default HTTPS enforcement for non-loopback servers.
+**Goal:** Harden Netground's post-quantum end-to-end encrypted software development platform before Phase 4 P2P by eliminating 4 critical safety, privacy, migration, and transport gaps: safe non-destructive `pull`/`checkout` with dirty-worktree protection & rollback, true history-free orphan `FreshBaseline`, versioned `.netground/repo.bin` (`v1` legacy fallback + `v2` magic header), and default HTTPS enforcement for non-loopback servers.
 
 **Architecture:** Hardens `ng-vcs` (safe fast-forward/rollback checkout + orphan baseline snapshot builder), `ng-core` (versioned `repo.bin` codec with `RepoSyncMode`, safe `pull` refusing destructive overwrites, orphan `FreshBaseline` pack export), `ng-sync`/`ng-cli`/`ng-desktop` (remote HTTPS enforcement with explicit local/dev opt-in, plus clear conflict/dirty-worktree UX in CLI and desktop).
 
