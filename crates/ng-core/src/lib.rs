@@ -16,9 +16,10 @@ use ng_social::{
 };
 use ng_sync::{SnapshotRecord, SyncError, SyncTransport};
 use ng_vcs::{
-    checkout_ref_safely, create_signed_manifest, decrypt_and_join_pack, export_git_objects_bundle,
-    import_git_objects_bundle, split_and_encrypt_pack, EncryptedBlobChunk, ManifestPayload,
-    PackRecord, SafeCheckoutOptions, VcsError,
+    checkout_ref_safely, commit_is_ancestor, create_signed_manifest, decrypt_and_join_pack,
+    export_fresh_baseline_bundle, export_git_objects_bundle, import_git_objects_bundle,
+    split_and_encrypt_pack, EncryptedBlobChunk, ManifestPayload, PackRecord, SafeCheckoutOptions,
+    VcsError,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -52,6 +53,7 @@ const MAX_UPLOAD_BATCH_BYTES: usize = 28 * 1024 * 1024;
 const MAX_UPLOAD_BATCH_COUNT: usize = 1000;
 /// Worst-case `24 * (1 MiB + 1 KiB) ~= 24.02 MiB`, strictly below `ng-server`'s 32 MiB download cap.
 const MAX_DOWNLOAD_BATCH_COUNT: usize = 24;
+const FRESH_BASELINE_COMMIT_MSG: &str = "Fresh baseline snapshot";
 
 /// Errors returned by `ng-core` orchestration, vault, approval, store, and cold backup operations.
 #[derive(Debug, Error)]
@@ -771,14 +773,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
                     &vcs_keys,
                     prev_epoch_bundle,
                 ) {
-                    Ok(payload) => {
-                        let packs = if fresh_baseline_rollover {
-                            Vec::new()
-                        } else {
-                            payload.pack_manifest
-                        };
-                        (Some(payload.refs), packs)
-                    }
+                    Ok(payload) => (Some(payload.refs), payload.pack_manifest),
                     Err(CoreError::Vcs(VcsError::MissingEpochKey(_))) => (None, Vec::new()),
                     Err(err) => return Err(err),
                 }
@@ -786,12 +781,26 @@ impl<T: SyncTransport> NetgroundClient<T> {
             None => (None, Vec::new()),
         };
 
-        let export_known = if fresh_baseline_rollover {
-            HashSet::new()
+        let use_fresh_baseline_export = if fresh_baseline_rollover {
+            true
+        } else if synced_policy.code_history == CodeHistoryPolicy::FreshBaseline {
+            match prev_refs.as_ref() {
+                Some(refs) => !all_remote_heads_in_local_ancestry(path, refs)?,
+                None => false,
+            }
         } else {
-            state.known_oids.clone()
+            false
         };
-        let (bundle, refs_map, exported_oids) = export_git_objects_bundle(path, &export_known)?;
+        if use_fresh_baseline_export {
+            cumulative_packs.clear();
+        }
+
+        let (bundle, refs_map, exported_oids) = if use_fresh_baseline_export {
+            let branch_ref = baseline_branch_ref(path)?;
+            export_fresh_baseline_bundle(path, &branch_ref, FRESH_BASELINE_COMMIT_MSG)?
+        } else {
+            export_git_objects_bundle(path, &state.known_oids)?
+        };
         if refs_map.is_empty() && prev_refs.as_ref().is_some_and(|r| !r.is_empty()) {
             return Err(CoreError::InvalidArgument(
                 "refusing to overwrite non-empty remote refs with empty local refs".into(),
@@ -800,7 +809,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
 
         let mut uploaded_chunks = 0usize;
         let need_manifest_push = fresh_baseline_rollover
-            || !bundle.is_empty()
+            || (!use_fresh_baseline_export && !bundle.is_empty())
             || prev_refs.as_ref() != Some(&refs_map)
             || state.latest_manifest.is_none();
 
@@ -848,7 +857,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
             state.pin.verify_and_advance_manifest(&manifest)?;
             let fp = manifest.state_root_fingerprint();
             state.latest_manifest = Some(manifest);
-            if fresh_baseline_rollover {
+            if use_fresh_baseline_export {
                 state.known_oids = exported_oids;
             } else {
                 state.known_oids.extend(exported_oids);
@@ -1357,7 +1366,9 @@ impl<T: SyncTransport> NetgroundClient<T> {
         device: &DeviceIdentity,
         root_public: &UserPublicBundle,
     ) -> Result<(), CoreError> {
-        let (bundle, refs_map, exported_oids) = export_git_objects_bundle(path, &HashSet::new())?;
+        let branch_ref = baseline_branch_ref(path)?;
+        let (bundle, refs_map, exported_oids) =
+            export_fresh_baseline_bundle(path, &branch_ref, FRESH_BASELINE_COMMIT_MSG)?;
         let prior_manifest_older_epoch = state
             .latest_manifest
             .as_ref()
@@ -1607,6 +1618,31 @@ impl<T: SyncTransport> NetgroundClient<T> {
             refs,
         ))
     }
+}
+
+fn baseline_branch_ref(path: &Path) -> Result<String, CoreError> {
+    let status = ng_vcs::inspect_repo_status(path)?;
+    if status.head_oid.is_some() {
+        if let Some(branch) = status.head_branch {
+            return Ok(format!("refs/heads/{branch}"));
+        }
+    }
+    Ok("refs/heads/main".to_owned())
+}
+
+fn all_remote_heads_in_local_ancestry(
+    path: &Path,
+    prev_refs: &BTreeMap<String, String>,
+) -> Result<bool, CoreError> {
+    for (ref_name, oid_hex) in prev_refs {
+        if !ref_name.starts_with("refs/heads/") {
+            continue;
+        }
+        if !commit_is_ancestor(path, oid_hex, ref_name)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn find_epoch(epochs: &[EpochBundle], epoch: u64) -> Result<&EpochBundle, CoreError> {

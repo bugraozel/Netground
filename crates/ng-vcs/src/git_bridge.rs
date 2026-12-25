@@ -45,6 +45,9 @@ pub struct SafeCheckoutOutcome {
 
 const BUNDLE_MAGIC: &[u8; 8] = b"NGOBJ01\0";
 const MIN_OBJECT_RECORD_BYTES: usize = 1 + 20 + 1 + 8;
+const BASELINE_AUTHOR_NAME: &str = "Netground Baseline";
+const BASELINE_AUTHOR_EMAIL: &str = "baseline@netground.local";
+const DEFAULT_BASELINE_COMMIT_MSG: &str = "Fresh baseline snapshot";
 pub(crate) const MAX_TREE_DEPTH: usize = 256;
 pub(crate) const MAX_TREE_ENTRIES: usize = 100_000;
 
@@ -152,8 +155,162 @@ pub fn export_git_objects_bundle(
         objects.insert(oid_hex, (oid, kind, data));
     }
 
+    let (bundle, exported_oids) = encode_objects_bundle(objects)?;
+    Ok((bundle, refs_map, exported_oids))
+}
+
+/// Build a deterministic, history-free baseline bundle containing a single parentless orphan
+/// commit pointing to the active `HEAD` commit's tree (or `branch_ref`/default local branch when
+/// `HEAD` is unborn), along with only its reachable tree and blob objects.
+///
+/// The source repository is never mutated: the orphan commit is serialized in memory with neutral
+/// baseline author/committer metadata and zero parent pointers, tags, or unrelated branches.
+/// Returns `(Vec::new(), BTreeMap::new(), HashSet::new())` for an unborn repository with no commits.
+#[allow(clippy::type_complexity)]
+pub fn export_fresh_baseline_bundle(
+    repo_path: &Path,
+    branch_ref: &str,
+    commit_message: &str,
+) -> Result<(Vec<u8>, BTreeMap<String, String>, HashSet<String>), VcsError> {
+    validate_baseline_branch_ref(branch_ref)?;
+    let repo = gix::open(repo_path).map_err(|e| VcsError::Git(e.to_string()))?;
+    let Some(source_commit_oid) = resolve_fresh_baseline_source_commit(&repo, branch_ref)? else {
+        return Ok((Vec::new(), BTreeMap::new(), HashSet::new()));
+    };
+
+    let tree_id = repo
+        .find_commit(source_commit_oid)
+        .map_err(|e| VcsError::Git(e.to_string()))?
+        .tree_id()
+        .map_err(|e| VcsError::Git(e.to_string()))?
+        .detach();
+
+    let sig = gix::actor::Signature {
+        name: BASELINE_AUTHOR_NAME.into(),
+        email: BASELINE_AUTHOR_EMAIL.into(),
+        time: gix::date::Time {
+            seconds: 0,
+            offset: 0,
+        },
+    };
+    let message = if commit_message.is_empty() {
+        DEFAULT_BASELINE_COMMIT_MSG
+    } else {
+        commit_message
+    };
+    let orphan_commit = gix::objs::Commit {
+        tree: tree_id,
+        parents: Default::default(),
+        author: sig.clone(),
+        committer: sig,
+        encoding: None,
+        message: message.into(),
+        extra_headers: Vec::new(),
+    };
+    let mut commit_data = Vec::new();
+    gix::objs::WriteTo::write_to(&orphan_commit, &mut commit_data)?;
+    let orphan_oid = gix::objs::compute_hash(repo.object_hash(), Kind::Commit, &commit_data)
+        .map_err(|e| VcsError::Git(e.to_string()))?;
+    let orphan_oid_hex = orphan_oid.to_hex().to_string();
+
+    let mut objects: BTreeMap<String, (ObjectId, Kind, Vec<u8>)> = BTreeMap::new();
+    objects.insert(
+        orphan_oid_hex.clone(),
+        (orphan_oid, Kind::Commit, commit_data),
+    );
+
+    let mut visited = HashSet::new();
+    let mut worklist = Vec::new();
+    if !tree_id.is_empty_tree() {
+        worklist.push(tree_id);
+    }
+
+    while let Some(oid) = worklist.pop() {
+        if oid.is_empty_tree() || !visited.insert(oid) {
+            continue;
+        }
+        let oid_hex = oid.to_hex().to_string();
+        let obj = repo
+            .find_object(oid)
+            .map_err(|e| VcsError::Git(e.to_string()))?;
+        let kind = obj.kind;
+        let data = obj.data.clone();
+
+        match kind {
+            Kind::Tree => {
+                let tree_obj = obj
+                    .try_into_tree()
+                    .map_err(|e| VcsError::Git(e.to_string()))?;
+                let decoded = tree_obj
+                    .decode()
+                    .map_err(|e| VcsError::Git(e.to_string()))?;
+                for entry in decoded.entries {
+                    if entry.mode.kind() == EntryKind::Commit {
+                        continue;
+                    }
+                    let entry_oid = entry.oid.to_owned();
+                    if !entry_oid.is_empty_tree() {
+                        worklist.push(entry_oid);
+                    }
+                }
+            }
+            Kind::Blob => {}
+            Kind::Commit | Kind::Tag => {
+                return Err(VcsError::Git(format!(
+                    "unexpected {kind:?} object {oid_hex} reachable from baseline tree"
+                )));
+            }
+        }
+
+        objects.insert(oid_hex, (oid, kind, data));
+    }
+
+    let (bundle, exported_oids) = encode_objects_bundle(objects)?;
+    let mut refs_map = BTreeMap::new();
+    refs_map.insert(branch_ref.to_owned(), orphan_oid_hex);
+    Ok((bundle, refs_map, exported_oids))
+}
+
+/// Return `true` if `ancestor_oid_hex` is a commit reachable as an ancestor of (or equal to)
+/// `descendant_ref` in `repo_path`. Returns `Ok(false)` if the OID or ref is missing or unrelated.
+pub fn commit_is_ancestor(
+    repo_path: &Path,
+    ancestor_oid_hex: &str,
+    descendant_ref: &str,
+) -> Result<bool, VcsError> {
+    let Ok(ancestor_oid) = ObjectId::from_hex(ancestor_oid_hex.as_bytes()) else {
+        return Ok(false);
+    };
+    let repo = gix::open(repo_path).map_err(|e| VcsError::Git(e.to_string()))?;
+    if ancestor_oid.kind() != repo.object_hash() {
+        return Ok(false);
+    }
+    let Some(mut reference) = repo
+        .try_find_reference(descendant_ref)
+        .map_err(|e| VcsError::Git(e.to_string()))?
+    else {
+        return Ok(false);
+    };
+    let Ok(descendant_commit) = reference.peel_to_commit() else {
+        return Ok(false);
+    };
+    let Some(obj) = repo
+        .try_find_object(ancestor_oid)
+        .map_err(|e| VcsError::Git(e.to_string()))?
+    else {
+        return Ok(false);
+    };
+    if obj.kind != Kind::Commit {
+        return Ok(false);
+    }
+    is_ancestor(&repo, ancestor_oid, descendant_commit.id)
+}
+
+fn encode_objects_bundle(
+    objects: BTreeMap<String, (ObjectId, Kind, Vec<u8>)>,
+) -> Result<(Vec<u8>, HashSet<String>), VcsError> {
     if objects.is_empty() {
-        return Ok((Vec::new(), refs_map, HashSet::new()));
+        return Ok((Vec::new(), HashSet::new()));
     }
 
     let mut bundle = Vec::new();
@@ -175,7 +332,63 @@ pub fn export_git_objects_bundle(
         exported_oids.insert(oid_hex);
     }
 
-    Ok((bundle, refs_map, exported_oids))
+    Ok((bundle, exported_oids))
+}
+
+fn validate_baseline_branch_ref(branch_ref: &str) -> Result<(), VcsError> {
+    if !branch_ref.starts_with("refs/heads/")
+        || branch_ref == "refs/heads/"
+        || branch_ref.contains('\0')
+        || branch_ref.contains('\\')
+        || branch_ref
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(VcsError::InvalidRefName(branch_ref.to_owned()));
+    }
+    FullName::try_from(branch_ref).map_err(|_| VcsError::InvalidRefName(branch_ref.to_owned()))?;
+    Ok(())
+}
+
+fn resolve_fresh_baseline_source_commit(
+    repo: &gix::Repository,
+    branch_ref: &str,
+) -> Result<Option<ObjectId>, VcsError> {
+    if let Some(oid) = read_head_state(repo)?.commit_oid {
+        return Ok(Some(oid));
+    }
+    if let Some(mut reference) = repo
+        .try_find_reference(branch_ref)
+        .map_err(|e| VcsError::Git(e.to_string()))?
+    {
+        return Ok(Some(
+            reference
+                .peel_to_commit()
+                .map_err(|e| VcsError::Git(e.to_string()))?
+                .id,
+        ));
+    }
+    let references = repo
+        .references()
+        .map_err(|e| VcsError::Git(e.to_string()))?;
+    let mut local_branches = BTreeMap::new();
+    for item in references
+        .local_branches()
+        .map_err(|e| VcsError::Git(e.to_string()))?
+    {
+        let mut r = item.map_err(|e| VcsError::Git(e.to_string()))?;
+        let name = ref_name_utf8(r.name().as_bstr().as_ref())?;
+        if let Ok(commit) = r.peel_to_commit() {
+            local_branches.insert(name, commit.id);
+        }
+    }
+    if let Some(oid) = local_branches.get("refs/heads/main") {
+        return Ok(Some(*oid));
+    }
+    if let Some(oid) = local_branches.get("refs/heads/master") {
+        return Ok(Some(*oid));
+    }
+    Ok(local_branches.into_values().next())
 }
 
 /// Validate and import a bundle created by [`export_git_objects_bundle`] into `repo_path`
