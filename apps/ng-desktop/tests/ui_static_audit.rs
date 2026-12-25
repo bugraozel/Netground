@@ -58,66 +58,115 @@ fn parse_csp_directives(csp: &str) -> BTreeMap<String, Vec<String>> {
 
 fn has_inline_event_handler_attr(lower_html: &str) -> Option<String> {
     let bytes = lower_html.as_bytes();
-    let mut in_tag = false;
-    let mut quote: Option<u8> = None;
     let mut i = 0usize;
 
     while i < bytes.len() {
-        let b = bytes[i];
-        if !in_tag {
-            if b == b'<' {
-                in_tag = true;
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+
+        // Skip HTML comments cleanly.
+        if lower_html[i..].starts_with("<!--") {
+            if let Some(end) = lower_html[i + 4..].find("-->") {
+                i = i + 4 + end + 3;
+                continue;
             }
-            i += 1;
-            continue;
+            return None;
         }
 
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
+        i += 1;
+        // Skip closing tag marker if present.
+        if i < bytes.len() && bytes[i] == b'/' {
             i += 1;
-            continue;
         }
 
-        if b == b'"' || b == b'\'' {
-            quote = Some(b);
+        // Advance past the tag name.
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
             i += 1;
-            continue;
-        }
-        if b == b'>' {
-            in_tag = false;
-            i += 1;
-            continue;
         }
 
-        if b.is_ascii_whitespace() {
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        // Parse every attribute in this opening tag, handling boolean attrs and `/` separators.
+        while i < bytes.len() {
+            while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
                 i += 1;
             }
+            if i >= bytes.len() {
+                return None;
+            }
+            if bytes[i] == b'>' {
+                i += 1;
+                break;
+            }
+
             let name_start = i;
             while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'='
+                && bytes[i] != b'/'
+                && bytes[i] != b'>'
             {
                 i += 1;
             }
             let name_end = i;
+            if name_end == name_start {
+                i += 1;
+                continue;
+            }
+
             while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            if name_end > name_start && i < bytes.len() && bytes[i] == b'=' {
+            if i < bytes.len() && bytes[i] == b'=' {
                 let attr = &lower_html[name_start..name_end];
                 if attr == "style" || (attr.starts_with("on") && attr.len() > 2) {
                     return Some(attr.to_owned());
                 }
-            }
-            continue;
-        }
 
-        i += 1;
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                    let quote = bytes[i];
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != quote {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                } else {
+                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                }
+            }
+        }
     }
 
     None
+}
+
+fn contains_js_function_ctor(source: &str) -> bool {
+    let needle = "Function(";
+    let mut offset = 0usize;
+    while let Some(rel) = source[offset..].find(needle) {
+        let start = offset + rel;
+        let preceded_by_ident = start > 0 && {
+            let prev = source.as_bytes()[start - 1];
+            prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$'
+        };
+        if !preceded_by_ident {
+            return true;
+        }
+        offset = start + needle.len();
+    }
+    false
 }
 
 fn check_script_tags_external_only(html: &str, rel: &str) {
@@ -185,21 +234,30 @@ fn tauri_conf_enforces_strict_offline_csp() {
     );
 
     let directives = parse_csp_directives(csp);
-    for (dir, required) in [
-        ("default-src", "'self'"),
-        ("script-src", "'self'"),
-        ("style-src", "'self'"),
-        ("connect-src", "'none'"),
-        ("object-src", "'none'"),
-        ("base-uri", "'none'"),
-        ("frame-ancestors", "'none'"),
-    ] {
+    let expected_directives: [(&str, &[&str]); 9] = [
+        ("default-src", &["'self'"]),
+        ("script-src", &["'self'"]),
+        ("style-src", &["'self'"]),
+        ("img-src", &["'self'", "data:"]),
+        ("font-src", &["'self'", "data:"]),
+        ("connect-src", &["'none'"]),
+        ("object-src", &["'none'"]),
+        ("base-uri", &["'none'"]),
+        ("frame-ancestors", &["'none'"]),
+    ];
+    assert_eq!(
+        directives.len(),
+        expected_directives.len(),
+        "CSP contains unexpected extra directives: {directives:?}"
+    );
+    for (dir, expected) in expected_directives {
         let vals = directives
             .get(dir)
             .unwrap_or_else(|| panic!("CSP missing required directive {dir}: {csp}"));
-        assert!(
-            vals.iter().any(|v| v == required),
-            "CSP directive {dir} must contain {required}, got {vals:?}"
+        let expected_vec: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(
+            vals, &expected_vec,
+            "CSP directive {dir} must equal {expected_vec:?}, got {vals:?}"
         );
     }
 
@@ -245,6 +303,7 @@ fn ui_assets_have_zero_xss_sinks_or_external_urls() {
         "innerhtml",
         "outerhtml",
         "insertadjacenthtml",
+        "createcontextualfragment",
         "document.write",
         "document.writeln",
         "eval(",
@@ -253,6 +312,7 @@ fn ui_assets_have_zero_xss_sinks_or_external_urls() {
         "srcdoc",
         "dangerouslysetinnerhtml",
         "javascript:",
+        "vbscript:",
     ];
 
     for path in &files {
@@ -271,6 +331,10 @@ fn ui_assets_have_zero_xss_sinks_or_external_urls() {
                 "{rel}: forbidden XSS/dynamic-exec sink '{sink}' detected"
             );
         }
+        assert!(
+            !contains_js_function_ctor(&content),
+            "{rel}: forbidden bare 'Function(' constructor call detected"
+        );
 
         let sanitized_urls = lower.replace(SVG_NS_LITERAL, "");
         for scheme in ["http://", "https://", "ws://", "wss://"] {
@@ -439,4 +503,52 @@ fn ui_shell_has_required_landmarks_tokens_and_core_modules() {
             "bridge.js missing canonical IPC symbol/event: {command}"
         );
     }
+}
+
+#[test]
+fn inline_attr_parser_catches_boolean_and_slash_bypass_patterns() {
+    for bad in [
+        "<div hidden onclick=alert(1)>",
+        "<img/onerror=alert(1)>",
+        "<div hidden/style=color:red>",
+        r#"<a href="x" onclick = "alert(1)">"#,
+        "<a href=foo/bar onmouseover=x>",
+        r#"<div data-a="1" hidden autofocus style="display:block">"#,
+    ] {
+        let lower = bad.to_ascii_lowercase();
+        assert!(
+            has_inline_event_handler_attr(&lower).is_some(),
+            "expected inline handler/style detection for: {bad}"
+        );
+    }
+
+    for clean in [
+        "<!doctype html>",
+        r#"<div id="app" hidden></div>"#,
+        r#"<input type="text" disabled autofocus data-style="ok" />"#,
+        r#"<div title="onclick=alert(1)" aria-label="on"></div>"#,
+        "<!-- <img/onerror=alert(1)> --><section hidden></section>",
+        r#"<link rel="stylesheet" href="./styles/tokens.css" />"#,
+    ] {
+        let lower = clean.to_ascii_lowercase();
+        assert_eq!(
+            has_inline_event_handler_attr(&lower),
+            None,
+            "unexpected false positive for clean HTML: {clean}"
+        );
+    }
+}
+
+#[test]
+fn function_ctor_check_flags_bare_calls_without_false_positives() {
+    assert!(contains_js_function_ctor(r#"Function("return 1")()"#));
+    assert!(contains_js_function_ctor(r#"globalThis.Function("x")"#));
+    assert!(contains_js_function_ctor(
+        r#"new Function("a", "return a")"#
+    ));
+    assert!(!contains_js_function_ctor(
+        "function helper() { return 1; }"
+    ));
+    assert!(!contains_js_function_ctor("myFunction(123)"));
+    assert!(!contains_js_function_ctor("const fn = () => {};"));
 }

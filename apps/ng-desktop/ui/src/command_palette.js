@@ -262,6 +262,17 @@ export function initCommandPalette({
       return;
     }
 
+    if (remoteError) {
+      const banner = document.createElement("div");
+      banner.className = "palette-error-banner";
+      banner.setAttribute("role", "alert");
+      banner.appendChild(createIcon("alert-triangle", { size: 14 }));
+      const msg = document.createElement("span");
+      msg.textContent = `Uzak arama kullanılamadı: ${remoteError}`;
+      banner.appendChild(msg);
+      resultsEl.appendChild(banner);
+    }
+
     const grouped = new Map();
     for (const item of items) {
       const kind = GROUP_ORDER.includes(item.kind) ? item.kind : "action";

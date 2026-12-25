@@ -216,12 +216,17 @@ export function openSecurityPopover(proof, triggerEl = null, options = {}) {
     closeSecurityPopover();
   }
 
+  let disposed = false;
   document.addEventListener("keydown", onKeydown, true);
-  globalThis.setTimeout(() => {
-    document.addEventListener("click", onDocumentClick);
+  const clickTimer = globalThis.setTimeout(() => {
+    if (!disposed) {
+      document.addEventListener("click", onDocumentClick);
+    }
   }, 0);
 
   activePopoverCleanup = () => {
+    disposed = true;
+    globalThis.clearTimeout(clickTimer);
     document.removeEventListener("keydown", onKeydown, true);
     document.removeEventListener("click", onDocumentClick);
   };
