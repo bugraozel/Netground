@@ -552,3 +552,131 @@ fn function_ctor_check_flags_bare_calls_without_false_positives() {
     assert!(!contains_js_function_ctor("myFunction(123)"));
     assert!(!contains_js_function_ctor("const fn = () => {};"));
 }
+
+#[test]
+fn ui_views_and_entrypoint_exist_and_are_wired() {
+    let root = ui_root();
+
+    let required_task6_files = [
+        "src/views/sidebar.js",
+        "src/views/code_view.js",
+        "src/views/chat_view.js",
+        "src/views/inspector.js",
+        "src/views/vault_security_view.js",
+        "src/views/mcp_ai_view.js",
+        "src/approval_modal.js",
+        "src/main.js",
+    ];
+    for rel in required_task6_files {
+        let path = root.join(rel);
+        assert!(path.is_file(), "missing required Task 6 UI file: {rel}");
+    }
+
+    let main_js = fs::read_to_string(root.join("src/main.js")).unwrap();
+    for import_ref in [
+        "./views/sidebar.js",
+        "./views/code_view.js",
+        "./views/chat_view.js",
+        "./views/inspector.js",
+        "./views/vault_security_view.js",
+        "./views/mcp_ai_view.js",
+        "./approval_modal.js",
+        "./command_palette.js",
+        "./security_popover.js",
+        "./bridge.js",
+        "./state.js",
+        "./icons.js",
+    ] {
+        assert!(
+            main_js.contains(import_ref),
+            "main.js must import {import_ref}"
+        );
+    }
+
+    for event_ref in ["APPROVAL_REQUESTED", "REPO_SIGNAL", "listPendingApprovals"] {
+        assert!(
+            main_js.contains(event_ref),
+            "main.js must wire live event/approval hook: {event_ref}"
+        );
+    }
+
+    let approval_js = fs::read_to_string(root.join("src/approval_modal.js")).unwrap();
+    assert!(
+        approval_js.contains("resolveApproval"),
+        "approval_modal.js must call resolveApproval"
+    );
+
+    let mcp_ai_js = fs::read_to_string(root.join("src/views/mcp_ai_view.js")).unwrap();
+    assert!(
+        mcp_ai_js.contains("aiBuildContextPreview") && mcp_ai_js.contains("aiRunAssistant"),
+        "mcp_ai_view.js must enforce pre-send context preview before running AI assistant"
+    );
+
+    // Ensure no JS file applies inline styles dynamically either.
+    let mut js_files = Vec::new();
+    collect_ui_files(&root.join("src"), &mut js_files);
+    for path in js_files {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(
+            !content.contains(".style.") && !content.contains("setAttribute(\"style\""),
+            "{rel}: inline style mutation is forbidden under strict CSP; use CSS classes"
+        );
+        let code_only = strip_js_comments(&content);
+        assert!(
+            !code_only.contains("verified: true"),
+            "{rel}: must never hardcode 'verified: true'; derive strictly from Rust CryptoProofView"
+        );
+    }
+}
+
+fn strip_js_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        if b == b'/' && next == Some(b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && next == Some(b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if matches!(b, b'"' | b'\'' | b'`') {
+            let quote = b;
+            out.push(b as char);
+            i += 1;
+            while i < bytes.len() {
+                let ch_start = i;
+                let ch = src[ch_start..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '\\' && i < bytes.len() {
+                    let esc = src[i..].chars().next().unwrap();
+                    out.push(esc);
+                    i += esc.len_utf8();
+                } else if ch as u32 == quote as u32 {
+                    break;
+                }
+            }
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
