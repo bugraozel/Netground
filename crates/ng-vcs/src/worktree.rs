@@ -331,18 +331,18 @@ pub fn create_worktree_commit(
     Ok((commit_id.to_hex().to_string(), changed_count))
 }
 
-struct HeadState {
-    branch: Option<String>,
-    commit_oid: Option<ObjectId>,
+pub(crate) struct HeadState {
+    pub(crate) branch: Option<String>,
+    pub(crate) commit_oid: Option<ObjectId>,
     target_ref: String,
 }
 
-fn require_workdir(repo: &gix::Repository) -> Result<&Path, VcsError> {
+pub(crate) fn require_workdir(repo: &gix::Repository) -> Result<&Path, VcsError> {
     repo.workdir()
         .ok_or_else(|| VcsError::Git("cannot operate on a bare repository".into()))
 }
 
-fn read_head_state(repo: &gix::Repository) -> Result<HeadState, VcsError> {
+pub(crate) fn read_head_state(repo: &gix::Repository) -> Result<HeadState, VcsError> {
     let head = repo.head().map_err(|e| VcsError::Git(e.to_string()))?;
     match head.detach_repo() {
         gix::HeadOwned::Unborn(full_name) => {
@@ -387,9 +387,9 @@ fn read_head_state(repo: &gix::Repository) -> Result<HeadState, VcsError> {
 }
 
 #[derive(Default)]
-struct TreeSnapshot {
-    files: BTreeMap<String, (EntryKind, ObjectId)>,
-    gitlinks: BTreeMap<String, ObjectId>,
+pub(crate) struct TreeSnapshot {
+    pub(crate) files: BTreeMap<String, (EntryKind, ObjectId)>,
+    pub(crate) gitlinks: BTreeMap<String, ObjectId>,
 }
 
 fn is_under_gitlink(rel: &str, gitlinks: &BTreeMap<String, ObjectId>) -> bool {
@@ -403,7 +403,7 @@ fn is_under_gitlink(rel: &str, gitlinks: &BTreeMap<String, ObjectId>) -> bool {
     })
 }
 
-fn resolve_rev_to_tree_snapshot(
+pub(crate) fn resolve_rev_to_tree_snapshot(
     repo: &gix::Repository,
     rev: &str,
 ) -> Result<TreeSnapshot, VcsError> {
@@ -420,7 +420,7 @@ fn resolve_rev_to_tree_snapshot(
     tree_to_snapshot(repo, tree)
 }
 
-fn load_commit_tree_snapshot(
+pub(crate) fn load_commit_tree_snapshot(
     repo: &gix::Repository,
     commit_oid: ObjectId,
 ) -> Result<TreeSnapshot, VcsError> {
@@ -457,7 +457,7 @@ fn tree_to_snapshot(
     Ok(snapshot)
 }
 
-fn scan_worktree_files(
+pub(crate) fn scan_worktree_files(
     workdir: &Path,
     skip_gitlinks: &BTreeMap<String, ObjectId>,
     reject_unsafe: bool,
@@ -546,7 +546,7 @@ fn scan_worktree_files(
     Ok(out)
 }
 
-fn validate_and_normalize_rel_path(raw: &str) -> Result<String, VcsError> {
+pub(crate) fn validate_and_normalize_rel_path(raw: &str) -> Result<String, VcsError> {
     if raw.is_empty() {
         return Err(VcsError::InvalidPath("empty path".into()));
     }
@@ -563,7 +563,7 @@ fn validate_and_normalize_rel_path(raw: &str) -> Result<String, VcsError> {
     Ok(parts.join("/"))
 }
 
-fn rel_string_to_path(rel: &str) -> PathBuf {
+pub(crate) fn rel_string_to_path(rel: &str) -> PathBuf {
     let mut buf = PathBuf::new();
     for seg in rel.split('/') {
         buf.push(seg);

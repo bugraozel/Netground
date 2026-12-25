@@ -3,10 +3,16 @@
 use ng_crypto::CryptoError;
 use thiserror::Error;
 
+pub mod browse;
 pub mod chunks;
 pub mod git_bridge;
 pub mod manifest;
 pub mod worktree;
+
+pub use browse::{
+    list_commit_history, list_tree_files, read_file_content, resolve_short_commit_hash,
+    CommitSummary, FileContentView, ShortHashResolution, TreeFileEntry, MAX_PREVIEW_FILE_BYTES,
+};
 
 pub use chunks::{
     decrypt_and_join_pack, split_and_encrypt_pack, EncryptedBlobChunk, MAX_CHUNK_BYTES,
