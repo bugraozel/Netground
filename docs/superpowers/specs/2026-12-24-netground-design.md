@@ -233,30 +233,53 @@ Her bağlı ajan (veya MCP istemcisi) için repo bazında izin seviyesi atanır:
 
 ---
 
-## 9. Aşamalı Uygulama Yol Haritası (Phased Roadmap)
+## 9. Ürün Konumlandırması (Free / Pro) ve Aşamalı Uygulama Yol Haritası
 
-Proje dört temiz, kendi başına test edilebilir ve çalışan fazda inşa edilir:
+### 9.1 Ürün Konumlandırması: Küçük Yazılım Ekipleri İçin Özel, Kuantum Ötesi ve AI-Destekli Çalışma Alanı
+Netground, GitHub'ı birebir kopyalamak yerine **küçük ve gizlilik odaklı yazılım ekipleri** için uçtan uca kuantum sonrası şifreli, doğrudan P2P / self-host çalışabilen ve Claude/Codex/Antigravity MCP ajanlarıyla güvenli ortak geliştirme sunan özel bir çalışma alanıdır.
 
-- **Faz 1 — Çekirdek, PQC Kriptografi, Kör Sunucu ve CLI MVP:**
-  - `ng-crypto` (Hibrit ML-KEM-768+X25519, ML-DSA-65+Ed25519, XChaCha20-Poly1305, BLAKE3, Recovery Kit) + kapsamlı kriptografi test vektörleri ve anti-rollback testleri.
-  - `ng-vcs` + `ng-social` + `ng-sync` + `ng-core`.
-  - `ng-server` (tek binary kör sunucu, PQC challenge-response kimlik doğrulama, CAS manifest, şifreli blob store, WebSocket olay sinyali).
-  - `ng-cli` (`init`, `invite`, `verify`, `clone`, `push -m "knk güncelledim"`, `fetch`, `pull`, `feed`, `backup export/restore`).
-  - *Çıkış kriteri:* İki farklı geliştirici cihazı, kör bir sunucu üzerinden uçtan uca PQC şifreli repo oluşturup kod + `"knk güncelledim"` pingi paylaşabilir, sunucu veritabanında tek bayt düz metin sızıntısı olmadığı doğrulanır ve soğuk yedekten sunucusuz kurtarma yapılabilir.
+**Altın Kural:** Çekirdek kriptografi, PQC güvenliği, yerel MCP güvenliği, doğrudan P2P eşitleme ve self-host kullanım **her zaman ücretsizdir**. Ücretli katman yalnızca operasyon yükünü kaldıran yönetilen 7/24 bulut altyapısı ve kurumsal ekip/denetim özellikleri içindir:
 
-- **Faz 2 — Yerel MCP Sunucusu ve AI Ajan Entegrasyonları:**
-  - `ng-mcp` (`stdio` + localhost token'lı HTTP/SSE), politika motoru, CLI onay akışı, yerel denetim günlüğü.
-  - `ng mcp config` ile Claude, Codex ve Antigravity için hazır entegrasyon çıktıları.
-  - *Çıkış kriteri:* Gerçek bir MCP istemcisi `ng-mcp` üzerinden şifreli repo farkını okuyabilir, ekip akışını görebilir ve onaylı akışla imzalı/şifreli push + ping atabilir; yetkisiz/onaysız yazma denemeleri reddedilir.
+| Katman | Kapsam |
+| :--- | :--- |
+| **Ücretsiz (Community / Self-Host)** | Tam Hibrit PQC (`ML-KEM-768 + ML-DSA-65 + CMT-4`), sınırsız yerel repo, iki/üç bilgisayar arasında doğrudan **P2P** eşitleme, kendi VPS'inde self-host `ng-server` / `ng-seed`, `ng-cli`, `ng-desktop`, Claude/Codex/Antigravity **MCP + canlı insan onayı**, çevrimdışı `.ngbak` ve Kurtarma Kiti. |
+| **Pro / Team (Faz 5 — Kapalı Beta Sonrası)** | **Yönetilen 7/24 Kör Bulut Seed & Yedekleme** (VPS kurmadan tek tıkla 7/24 ayakta şifreli eşitleme + yüksek depolama/LFS kotası), çoklu ekip ve gelişmiş üye/cihaz politikaları, dışa aktarılabilir imzalı **MCP & erişim denetim raporları**, büyük proje akışlı yedekleme & öncelikli destek. Self-host Pro kurumlar için sıfır-telemetri, PQC imzalı çevrimdışı `license.nglic` desteği. |
 
-- **Faz 3 — Özel Masaüstü Yazılım Arayüzü (`ng-desktop`):**
-  - Tauri 2 uygulaması (`ng-core` gömülü + yerel IPC ile `ng-mcp` canlı onay penceresi bağlantısı).
-  - 5 ana görünüm (Repo/Diff, Canlı Ekip Akışı, Yedekleme Kasası, Güvenlik/Üyeler, AI & MCP Merkezi) + isteğe bağlı yerel LLM/harici MCP paneli.
-  - *Çıkış kriteri:* Geliştirici terminale dokunmadan `ng-desktop` ile repo açabilir, arkadaşını Güvenlik Numarası ile doğrulayabilir, `"knk güncelledim"` bildirimi alıp tek tıkla fetchleyebilir ve Claude/Codex'in push isteğini masaüstü modalından onaylayabilir.
+*(Not: Kapalı beta ve Faz 3.1–4C tamamlanana kadar koda hiçbir lisans kilidi, ödeme duvarı veya token/staking katmanı eklenmez.)*
 
-- **Faz 4 — P2P Yedek Düğümü ve Sertleştirme (Hardening):**
-  - `SyncTransport` için `iroh`/QUIC tabanlı `ng-vault` ikincil P2P yedek düğümü.
-  - İsteğe bağlı boyut doldurma (bucket padding), çoklu cihaz anahtar senkronizasyonu, güvenlik ve performans sertleştirmesi.
+### 9.2 Aşamalı Yol Haritası
+
+- **Faz 1 — Çekirdek, PQC Kriptografi, Kör Sunucu ve CLI MVP *(TAMAMLANDI)*:**
+  - `ng-crypto` (Hibrit `ML-KEM-768 + X25519` X-Wing, `ML-DSA-65 + Ed25519`, CMT-4 `XChaCha20-Poly1305`, BLAKE3, Argon2id Recovery Kit), `ng-vcs`, `ng-social`, `ng-sync`, `ng-core`, `ng-server` ve `ng-cli`.
+
+- **Faz 2 — Yerel MCP Sunucusu ve AI Ajan Entegrasyonları *(TAMAMLANDI)*:**
+  - `ng-mcp` (`stdio` + loopback token'lı HTTP/SSE), 4 katmanlı politika motoru, canlı insan onayı ve şifreli denetim günlüğü; Claude, Codex ve Antigravity için `ng mcp config`. *(Güvenlik notu: MCP izinleri yazılım/politika katmanı savunmasıdır; terminale tam erişimli bir ajanı OS seviyesinde izole etmez — yüksek güvenlikli repolarda repo-seviyesi `strict_human_presence` zorunlu tutulur.)*
+
+- **Faz 3 — Özel Masaüstü Yazılım Arayüzü (`ng-desktop`) *(TAMAMLANDI)*:**
+  - Sıfır-Node Tauri 2 masaüstü uygulaması (`connect-src 'none'` CSP), 4 bölgeli Discord+GitHub karanlık Zero-Trust kabuğu, Kod↔Sohbet köprüsü, canlı MCP onay IPC'si ve salt-okunur/taslak AI paneli.
+
+- **Faz 3.1 — Güvenlik, Git Veri Bütünlüğü ve Geçmiş Gizliliği *(SIRADAKİ)*:**
+  - **Güvenli `pull` / `checkout`:** Kirli çalışma dizini (uncommitted changes) kontrolü, yalnızca temiz fast-forward checkout, silinen dosyaların güvenli temizliği, sapma/çakışma tespiti, hata durumunda atomik geri alma ve `ng-desktop` çakışma bildirimi.
+  - **Gerçek `FreshBaseline`:** Eski Git commit/ref/tag geçmişini yeniden paketlemeden yalnızca aktif çalışma ağacından ebeveynsiz temiz **orphan baseline commit** üretimi.
+  - **Sürümlü `.netground/repo.bin`:** `postcard` `v1` okuma geriye dönük uyumu + `NGRS` magic-header'lı `v2` yazma (kırılmadan `RepoSyncMode` taşıma) + eski `v1` göç testleri.
+  - **Uzak Bağlantıda Zorunlu HTTPS:** Loopback (`127.0.0.1` / `localhost` / `[::1]`) dışındaki uzak sunucularda `https://` varsayılan zorunlu (`--allow-insecure-http` yalnızca açık geliştirici opt-in bayrağıyla).
+  - *Plan:* [2026-12-25-phase3-1-safety-and-privacy.md](../plans/2026-12-25-phase3-1-safety-and-privacy.md)
+
+- **Faz 4A — İki Bilgisayar Arasında Yalın P2P Çekirdeği (`ng-p2p`, `iroh 1.7`):**
+  - ML-KEM QUIC (`iroh 1.7`) + `iroh-gossip`, akışlı/sayfalı şifreli blob aktarımı (1 MiB üstü zarf/imza sorunsuz), `ciphertext_hash` içerik adresleme (rastgele nonce çakışmasız), `(author_pubkey_hash, device_id)` çoklu-cihaz sıralaması, `epoch0_hash` klon güven çapası, çevrimdışı üye iptali (`StaleEpoch`) ve karantina çözümü.
+
+- **Faz 4B — Çevrimdışı `ng-seed` VPS Düğümü ve Çok-Yazarlı `.ngbak` v2:**
+  - Tek-binary kör VPS tohum düğümü (`Allowlist` varsayılan + kota) ve çok-yazarlı P2P geçmişini koruyan sürümlü `.ngbak` v2 soğuk yedek + v1 okuma uyumu.
+
+- **Faz 4C — `ng-desktop` P2P Deneyimi & Kapalı Beta:**
+  - Sunucusuz P2P kurulumu, P2P Ağ & Seed Merkezi, çakışma/karantina ekranları → gerçek küçük ekiplerle kapalı beta.
+  - *Tasarım & Plan:* [2026-12-25-netground-p2p-phase4-design.md](./2026-12-25-netground-p2p-phase4-design.md), [2026-12-25-phase4-p2p-network.md](../plans/2026-12-25-phase4-p2p-network.md)
+
+- **Faz 5 — Pro / Team Katmanı, Managed 7/24 Kör Bulut Seed ve Büyük Proje Ölçeği *(Kapalı Beta Sonrası)*:**
+  - Çok-kiracılı (multi-tenant) Managed 7/24 Kör Bulut Seed & yedekleme servisi + kota/faturalama.
+  - Self-host Pro ekipler için sıfır-telemetri, PQC imzalı çevrimdışı `license.nglic` + imzalı MCP/erişim denetim raporu dışa aktarımı.
+  - Büyük projeler (Unreal vb. `> 256 MiB`) için akışlı pack aktarımı, kaldığı yerden devam (resumable sync), Git LFS desteği ve disk/RAM profilleme.
+  - *(İsteğe bağlı gelecek: gerçek kullanıcı talebi oluşursa harici seed düğümleri için hafif PQC teşvik/ödeme katmanı.)*
 
 ---
 
