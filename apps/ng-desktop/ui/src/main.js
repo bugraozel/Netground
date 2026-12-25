@@ -312,12 +312,40 @@ function openActionModal({ title, icon = "folder", wide = false, buildBody }) {
   }
 }
 
+const DEFAULT_SERVER_HOST = "127.0.0.1:8443";
+
 function openRepoCreateOrCloneModal() {
   openActionModal({
     title: "Yeni Şifreli Depo veya Klonla",
     icon: "folder",
     wide: true,
     buildBody(body, close) {
+      if (!store.getState().identity) {
+        const warn = document.createElement("div");
+        warn.className = "status-banner status-banner--warning";
+        warn.setAttribute("role", "alert");
+        warn.appendChild(createIcon("alert-triangle", { size: 16 }));
+        const msg = document.createElement("span");
+        msg.textContent =
+          "Depo oluşturmak veya klonlamak için önce Kök Kimlik oluşturmalısınız (127.0.0.1:8443 sunucusunun açık olduğundan emin olun).";
+        warn.appendChild(msg);
+
+        const goBtn = document.createElement("button");
+        goBtn.type = "button";
+        goBtn.className = "btn btn-primary";
+        goBtn.textContent = "Kurulum Ekranına Git";
+        goBtn.addEventListener("click", () => {
+          close();
+          store.setState({ activeMode: "code" });
+        });
+
+        const wrap = document.createElement("div");
+        wrap.className = "stack";
+        wrap.append(warn, goBtn);
+        body.appendChild(wrap);
+        return;
+      }
+
       const tabs = document.createElement("div");
       tabs.className = "mode-switch";
 
@@ -406,14 +434,21 @@ function openRepoCreateOrCloneModal() {
         strictLbl.textContent = "Katı İmzalama Modu (Strict Human Presence)";
         strictRow.append(strictCb, strictLbl);
 
+        const initErr = document.createElement("div");
+        initErr.className = "status-banner status-banner--error";
+        initErr.setAttribute("role", "alert");
+        initErr.hidden = true;
+
         const submitBtn = document.createElement("button");
         submitBtn.type = "submit";
         submitBtn.className = "btn btn-primary";
         submitBtn.textContent = "Şifreli Depoyu Oluştur";
 
-        form.append(nameField, pathField, polGrid, strictRow, submitBtn);
+        form.append(nameField, pathField, polGrid, strictRow, initErr, submitBtn);
         form.addEventListener("submit", async (event) => {
           event.preventDefault();
+          initErr.hidden = true;
+          initErr.textContent = "";
           submitBtn.disabled = true;
           try {
             const ws = await initRepo(pathInput.value.trim(), nameInput.value.trim(), {
@@ -425,7 +460,10 @@ function openRepoCreateOrCloneModal() {
             close();
             await refreshOverview(ws.repo_id);
           } catch (err) {
-            store.pushToast({ kind: "error", message: errMessage(err) });
+            const msg = errMessage(err);
+            initErr.textContent = `Depo oluşturulamadı: ${msg}`;
+            initErr.hidden = false;
+            store.pushToast({ kind: "error", message: msg });
           } finally {
             submitBtn.disabled = false;
           }
@@ -468,14 +506,21 @@ function openRepoCreateOrCloneModal() {
         destInput.required = true;
         destField.append(dLbl, destInput);
 
+        const cloneErr = document.createElement("div");
+        cloneErr.className = "status-banner status-banner--error";
+        cloneErr.setAttribute("role", "alert");
+        cloneErr.hidden = true;
+
         const submitBtn = document.createElement("button");
         submitBtn.type = "submit";
         submitBtn.className = "btn btn-success";
         submitBtn.textContent = "Depoyu Klonla";
 
-        form.append(idField, destField, submitBtn);
+        form.append(idField, destField, cloneErr, submitBtn);
         form.addEventListener("submit", async (event) => {
           event.preventDefault();
+          cloneErr.hidden = true;
+          cloneErr.textContent = "";
           submitBtn.disabled = true;
           try {
             const repoId = idInput.value.trim();
@@ -484,7 +529,10 @@ function openRepoCreateOrCloneModal() {
             close();
             await refreshOverview(repoId);
           } catch (err) {
-            store.pushToast({ kind: "error", message: errMessage(err) });
+            const msg = errMessage(err);
+            cloneErr.textContent = `Depo klonlanamadı: ${msg}`;
+            cloneErr.hidden = false;
+            store.pushToast({ kind: "error", message: msg });
           } finally {
             submitBtn.disabled = false;
           }
@@ -655,7 +703,7 @@ function renderOnboardingView(container, state) {
   step1.appendChild(s1Title);
 
   if (!state.identity) {
-    const parts = parseServerUrlParts(state.serverUrl || "127.0.0.1:8080");
+    const parts = parseServerUrlParts(state.serverUrl || DEFAULT_SERVER_HOST);
     const form = document.createElement("form");
     form.className = "stack";
 
@@ -682,8 +730,8 @@ function renderOnboardingView(container, state) {
     hostInput.id = "onboard-server-host";
     hostInput.type = "text";
     hostInput.className = "input mono";
-    hostInput.placeholder = "127.0.0.1:8080";
-    hostInput.value = parts.host || "127.0.0.1:8080";
+    hostInput.placeholder = DEFAULT_SERVER_HOST;
+    hostInput.value = parts.host || DEFAULT_SERVER_HOST;
     hostInput.required = true;
     urlGroup.append(schemeSel, hostInput);
     urlField.append(uLbl, urlGroup);
@@ -701,14 +749,21 @@ function renderOnboardingView(container, state) {
     invInput.placeholder = "Sunucu davet kodu gerektiriyorsa girin";
     invField.append(iLbl, invInput);
 
+    const onboardErr = document.createElement("div");
+    onboardErr.className = "status-banner status-banner--error";
+    onboardErr.setAttribute("role", "alert");
+    onboardErr.hidden = true;
+
     const submitBtn = document.createElement("button");
     submitBtn.type = "submit";
     submitBtn.className = "btn btn-primary";
     submitBtn.textContent = "Kök Kimliği Oluştur";
 
-    form.append(urlField, invField, submitBtn);
+    form.append(urlField, invField, onboardErr, submitBtn);
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
+      onboardErr.hidden = true;
+      onboardErr.textContent = "";
       const targetUrl = composeServerUrl(schemeSel.value, hostInput.value);
       if (!targetUrl) {
         return;
@@ -719,7 +774,10 @@ function renderOnboardingView(container, state) {
         store.pushToast({ kind: "success", message: "Hibrit PQC kök kimliği oluşturuldu." });
         await refreshOverview();
       } catch (err) {
-        store.pushToast({ kind: "error", message: errMessage(err) });
+        const msg = errMessage(err);
+        onboardErr.textContent = `Sunucuya bağlanılamadı veya kimlik oluşturulamadı (${targetUrl}): ${msg}. Sunucuyu 'cargo run -p ng-server' ile çalıştırdığınızdan emin olun.`;
+        onboardErr.hidden = false;
+        store.pushToast({ kind: "error", message: msg });
       } finally {
         submitBtn.disabled = false;
       }
@@ -774,7 +832,7 @@ function renderSettingsView(container, state) {
   const body = document.createElement("div");
   body.className = "card-body";
 
-  const parts = parseServerUrlParts(state.serverUrl || "127.0.0.1:8080");
+  const parts = parseServerUrlParts(state.serverUrl || DEFAULT_SERVER_HOST);
   const form = document.createElement("form");
   form.className = "stack";
 
@@ -802,7 +860,7 @@ function renderSettingsView(container, state) {
   hostInput.type = "text";
   hostInput.className = "input mono";
   hostInput.value = parts.host;
-  hostInput.placeholder = "127.0.0.1:8080";
+  hostInput.placeholder = DEFAULT_SERVER_HOST;
   hostInput.required = true;
   urlGroup.append(schemeSel, hostInput);
   urlField.append(uLbl, urlGroup);

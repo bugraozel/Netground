@@ -1146,3 +1146,29 @@ fn bridge_commands_match_tauri_commands_and_handler_registration() {
         );
     }
 }
+
+#[test]
+fn ui_default_server_host_matches_ng_server_default_bind() {
+    let root = app_root();
+    let workspace_root = root
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+    let server_main = fs::read_to_string(workspace_root.join("crates/ng-server/src/main.rs"))
+        .expect("crates/ng-server/src/main.rs must exist");
+    assert!(
+        server_main.contains("127.0.0.1:8443"),
+        "expected ng-server default bind to be 127.0.0.1:8443"
+    );
+
+    let ui_main =
+        fs::read_to_string(root.join("ui/src/main.js")).expect("ui/src/main.js must exist");
+    assert!(
+        ui_main.contains("127.0.0.1:8443"),
+        "ui/src/main.js must default to ng-server's bind address 127.0.0.1:8443"
+    );
+    assert!(
+        !ui_main.contains("127.0.0.1:8080"),
+        "ui/src/main.js must not reference wrong default port 127.0.0.1:8080"
+    );
+}
