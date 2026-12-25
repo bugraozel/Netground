@@ -143,25 +143,56 @@
 
 ---
 
-## Sub-Phase 4C — `ng-desktop` Serverless P2P Experience & Closed Beta Readiness
+## Sub-Phase 4C — `ng-desktop` Full Platform Experience (Beginner / AI-First ↔ Expert Mode) & Closed Beta Readiness
 
-### Task 6 (4C): `ng-desktop` Serverless P2P Mode, Embedded `P2pNode` & P2P/Seed/Quarantine Hub UI (`apps/ng-desktop`)
+### Task 6 (4C-1): `ng-desktop` Embedded `P2pNode`, Native Folder Picker, Project Templates, 1-Click MCP Auto-Setup & Undo/Time-Machine IPC (`apps/ng-desktop`)
 
 **Files:**
-- Modify: `apps/ng-desktop/{Cargo.toml,src/backend.rs,src/tauri_commands.rs,src/main.rs}`
-- Modify: `apps/ng-desktop/ui/{styles/components.css,src/bridge.js,src/state.js,src/icons.js,src/main.js,src/views/sidebar.js}`
-- Create: `apps/ng-desktop/ui/src/views/p2p_view.js`
-- Modify: `apps/ng-desktop/tests/{desktop_backend.rs,ui_static_audit.rs}`
+- Modify: `apps/ng-desktop/Cargo.toml` (add `ng-p2p` + native folder dialog support via pure-Rust `rfd` or Tauri `tauri-plugin-dialog` — zero Node.js!)
+- Modify: `apps/ng-desktop/src/{backend.rs,tauri_commands.rs,main.rs}`
+- Create: `apps/ng-desktop/src/mcp_installer.rs` (detect installed Claude / Codex / Antigravity config paths, create timestamped `.bak` backup, merge Netground MCP server entry atomically with zero data loss, and verify binary/IPC health!)
+- Create: `apps/ng-desktop/src/templates.rs` (built-in offline starter templates: `Empty`, `WebStatic`, `RustApi` — pure Rust, zero network fetch)
+- Modify: `apps/ng-desktop/tests/desktop_backend.rs`
 
 **Interfaces:**
+- Consumes: `ng-p2p` (`P2pNode`, `P2pClient`, `PeerRegistry`, `PeerTicketPayload`, `P2pEvent`, `EquivocationProof`), Phase 3.1 `restore_worktree_to_commit`, `ng-core` (`RepoSyncMode`, `init_identity_local`), `ng-mcp::generate_client_config`.
 - Produces:
   - Dual-mode `DesktopBackend` routing per-repo operations cleanly by `RepoSyncMode` (`Server` vs `P2p`), plus embedded `P2pNode` forwarding `P2pEvent` into `netground://repo-signal` and shutting down cleanly in `AppState::shutdown()`.
-  - 9 new canonical Tauri commands (1:1 parity across `bridge.js` ↔ `tauri_commands.rs` ↔ `main.rs`, heavy ops offloaded via `spawn_blocking`): `init_identity_p2p`, `init_repo_p2p`, `clone_repo_p2p`, `get_p2p_status`, `get_repo_p2p_ticket`, `add_p2p_peer`, `remove_p2p_peer`, `sync_p2p_repo`, `list_p2p_equivocations`.
-  - UI additions (strict offline CSP `connect-src 'none'`, zero `innerHTML`/external URLs/emojis): serverless P2P onboarding option, **P2P Ağ & Seed Merkezi** (`p2p_view.js`), `P2P`/`Sunucu` repo badges, pull conflict / dirty-worktree recovery hints, and Zero-Trust `Equivocation` quarantine banner with Admin revoke action.
+  - New canonical Tauri commands (all heavy/disk/network work offloaded via `spawn_blocking` / async):
+    - P2P Hub: `init_identity_p2p`, `init_repo_p2p`, `clone_repo_p2p`, `get_p2p_status`, `get_repo_p2p_ticket`, `add_p2p_peer`, `remove_p2p_peer`, `sync_p2p_repo`, `list_p2p_equivocations`
+    - Beginner / Full-Integration UX: `pick_folder_dialog`, `create_project_from_template`, `detect_and_install_mcp_client` (1-click auto-config with `.bak` backup + live health probe), `restore_time_machine_commit` (1-click safe Undo via Phase 3.1 `restore_worktree_to_commit`), `get_ai_change_summary` (human-friendly changed-files summary for non-coders).
 
-- [ ] **Step 1: Extend `tests/ui_static_audit.rs` (49-command 1:1 parity + `p2p_view.js` XSS/CSP checks) and `tests/desktop_backend.rs` (serverless P2P onboarding, loopback sync between two `DesktopBackend`s, `AppState::shutdown()` closing both `DesktopApprovalBridge` & `P2pNode`)**
-- [ ] **Step 2: Run `cargo test -p ng-desktop` (Expected: FAIL)**
-- [ ] **Step 3: Implement `DesktopBackend` P2P routing, `tauri_commands.rs`, `main.rs`, and `ui/` P2P views**
+- [ ] **Step 1: Add failing tests in `apps/ng-desktop/tests/desktop_backend.rs` (serverless P2P onboarding, loopback sync between two `DesktopBackend` instances, `AppState::shutdown()` closing both `DesktopApprovalBridge` & `P2pNode`, `mcp_installer` non-destructive JSON/TOML merge + `.bak` backup in `TempDir`, starter template creation, and 1-click Time Machine undo restoring broken AI edits safely)**
+- [ ] **Step 2: Run `cargo test -p ng-desktop --test desktop_backend` (Expected: FAIL)**
+- [ ] **Step 3: Implement `DesktopBackend` P2P routing, `mcp_installer.rs`, `templates.rs`, `tauri_commands.rs`, and `main.rs`**
+- [ ] **Step 4: Run `cargo test -p ng-desktop --test desktop_backend` (Expected: PASS)**
+- [ ] **Step 5: Commit (`feat(ng-desktop): add embedded P2pNode, 1-click MCP installer, templates and Time Machine IPC`)**
+
+---
+
+### Task 7 (4C-2): Dual-Mode UI (Basit Mod / Yeni Başlayan & AI-Öncelikli ↔ Uzman Modu), AI Safety Net, Visual Conflict Resolver & P2P Seed Hub (`apps/ng-desktop/ui`)
+
+**Files:**
+- Modify: `apps/ng-desktop/ui/styles/components.css`
+- Modify: `apps/ng-desktop/ui/src/{bridge.js,state.js,icons.js,main.js}`
+- Modify: `apps/ng-desktop/ui/src/views/{sidebar.js,code_view.js,mcp_ai_view.js}`
+- Create: `apps/ng-desktop/ui/src/views/p2p_view.js`
+- Create: `apps/ng-desktop/ui/src/views/time_machine_view.js`
+- Modify: `apps/ng-desktop/tests/ui_static_audit.rs`
+
+**Interfaces:**
+- Consumes: All canonical commands in `bridge.js` (including Task 6's P2P, folder-picker, template, 1-click MCP auto-setup, AI change summary, and Time Machine undo commands).
+- Produces (100% offline CSP `connect-src 'none'`, zero `innerHTML`/`eval`/external URLs/emojis, 1:1 JS↔Rust↔handler parity):
+  - **Basit Mod ↔ Uzman Modu Toggle** (persisted cleanly in UI state, accessible from header & Settings):
+    - **Basit Mod:** Human-language labels (*"Kaydet & Paylaş"*, *"Güncellemeleri Al"*, *"Zaman Makinesi (Geri Al)"*, *"Şifreli & Doğrulandı ✓"*, *"Arkadaşını Davet Et"*), native **"Klasör Seç..."** button in every path field, starter project template cards, and 1-click **"Claude / Codex / Antigravity'yi Otomatik Bağla"** wizard with live `"Bağlandı ✓"` indicator.
+    - **Uzman Modu:** Full Git branches, commit hashes, unified/split diff, epoch/policy/CMT-4 inspector, detailed MCP grants table, and `Ctrl+K` command palette.
+  - **AI Güvenlik Ağı & Zaman Makinesi (`time_machine_view.js`):** Plain-language summary cards of AI-modified files (*"3 dosya değişti, +42 / -8 satır"*) + **"Onayla & Paylaş"** / **"Beğenmedim — Önceki Çalışan Hâle Geri Al (1-Tık Undo)"**.
+  - **Görsel Çakışma Çözücü:** Structured UI panel on `DirtyWorktree` / `NonFastForward` pull errors with 3 clear choices (*"Önce Benimkileri Kaydet"*, *"Farkları Karşılaştır"*, *"Güvenli Geri Al"*).
+  - **P2P Ağ & Seed Merkezi (`p2p_view.js`):** Serverless P2P onboarding option, 1-click Copy Node Ticket & Repo Invite Ticket (`epoch0_hash`-pinned), Peer/VPS Seed manager, live sync status, and Zero-Trust `Equivocation` quarantine banner with Admin revoke action.
+
+- [ ] **Step 1: Extend `apps/ng-desktop/tests/ui_static_audit.rs` to audit `p2p_view.js` + `time_machine_view.js` (XSS/CSP/external-URL/emoji checks) and assert 1:1 command & argument parity across ALL 54 canonical commands (`bridge.js` ↔ `tauri_commands.rs` ↔ `main.rs`)**
+- [ ] **Step 2: Run `cargo test -p ng-desktop --test ui_static_audit` (Expected: FAIL)**
+- [ ] **Step 3: Implement Dual-Mode UI, 1-Click MCP Wizard, Native Folder Picker buttons, Time Machine / AI Safety Net, Visual Conflict Resolver, and P2P Seed Hub**
 - [ ] **Step 4: Run full workspace verification & build both native binaries**
 
 ```powershell
@@ -173,4 +204,4 @@ cargo build -p ng-seed
 ```
 Expected: ALL FIVE commands exit `0` with 0 warnings, and both `target/debug/ng-desktop.exe` and `target/debug/ng-seed.exe` build cleanly!
 
-- [ ] **Step 5: Commit (`feat(ng-desktop): add serverless P2P mode, embedded Iroh node and P2P/Seed Hub UI`)**
+- [ ] **Step 5: Commit (`feat(ng-desktop): add Beginner/Expert dual-mode UI, 1-click MCP wizard, Time Machine and P2P Hub`)**

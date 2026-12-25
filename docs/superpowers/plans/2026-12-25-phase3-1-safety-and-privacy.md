@@ -50,6 +50,7 @@
   - `pub struct SafeCheckoutOptions { pub require_fast_forward: bool, pub allow_unborn_head: bool }`
   - `pub struct SafeCheckoutOutcome { pub previous_head: Option<String>, pub new_head: String, pub updated_files: usize, pub removed_files: usize }`
   - `pub fn checkout_ref_safely(repo_path: &Path, ref_name: &str, opts: SafeCheckoutOptions) -> Result<SafeCheckoutOutcome, VcsError>`
+  - `pub fn restore_worktree_to_commit(repo_path: &Path, target_commit_oid: &str, create_safety_backup_commit: bool) -> Result<SafeCheckoutOutcome, VcsError>` *(pure-Rust 1-click Undo / Time Machine primitive: optionally snapshots dirty local edits onto a local recovery ref `refs/netground/undo/<timestamp>` before safely restoring the worktree to a verified previous commit so beginners & AI-assisted users can undo broken AI edits with zero data loss!)*
     - Step A: Inspect worktree status (`inspect_repo_status`); if `modified` or `deleted` is non-empty -> return `Err(VcsError::DirtyWorktree { paths })` BEFORE writing any file.
     - Step B: Load `HEAD` commit (if any) and target commit (`ref_name`). If `opts.require_fast_forward` and `HEAD` exists and `HEAD` is NOT an ancestor of `target` (and `HEAD != target`) -> return `Err(VcsError::NonFastForward { local_head, remote_head })` BEFORE touching worktree or `HEAD`.
     - Step C: Check every incoming target path for symlink components AND check whether any untracked file in the worktree collides with an incoming target path -> return `Err(VcsError::UntrackedCollision { paths })` BEFORE mutating anything.
@@ -67,6 +68,7 @@ Test:
 4. Untracked file colliding with incoming target path -> `VcsError::UntrackedCollision`, untracked file untouched.
 5. Divergent local commit (non-ancestor of target) -> `VcsError::NonFastForward`, local `HEAD` and files untouched.
 6. Mid-checkout failure (e.g., colliding directory or symlink encountered on second file) rolls back first file cleanly.
+7. `restore_worktree_to_commit` cleanly restores a prior verified commit, removes newly added files from the broken edit, and when `create_safety_backup_commit == true` saves dirty changes under `refs/netground/undo/<timestamp>` so nothing is lost.
 
 - [ ] **Step 2: Run test to verify failure**
 

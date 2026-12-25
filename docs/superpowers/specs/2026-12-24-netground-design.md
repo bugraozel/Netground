@@ -231,6 +231,16 @@ Her bağlı ajan (veya MCP istemcisi) için repo bazında izin seviyesi atanır:
 - **AI & MCP Merkezi + Canlı Onay Penceresi:** Claude / Codex / Antigravity config üretimi, repo bazlı ajan izinleri, şifreli denetim günlüğü, **`ng mcp serve --transport stdio` ile yerel IPC köprüsü üzerinden canlı onay modalı** ve şeffaf bağlam önizlemeli **İnceleme & Taslak AI Paneli** (Ollama / BYOK).
 - **Görsel Estetik:** Varsayılan karanlık tema (`#0E1014`, `#161920`), sans-serif arayüz (`Inter` / `Geist` / sistem UI) + monospace kod/hash/epoch tipografisi (`JetBrains Mono` / `Geist Mono`), temiz inline SVG ikonlar, gereksiz gölge/animasyonsuz keskin native masaüstü hissi.
 
+### 8.3 Herkes İçin Kapsamlı Arayüz: Basit Mod (Yeni Başlayan / AI-Öncelikli) ↔ Uzman Modu (Faz 4C)
+Netground yalnızca ileri düzey Git/kriptografi mühendisleri için değil; **hiç kodlama bilmeden Claude, Codex veya Antigravity gibi AI ajanlarıyla yazılım geliştiren yeni başlayanlar** için de sıfır terminal gerektiren, tam entegre ve hatasız bir deneyim sunar (güvenlik ve PQC garantisinden tek taviz vermeden):
+- **Basit Mod ↔ Uzman Modu Anahtarı:**
+  - **Basit Mod (Yeni Başlayan & AI ile Geliştirme):** `epoch`, `OID`, `fast-forward`, `tree`, `CMT-4` gibi teknik jargonu gizleyip sade insan dili kullanır (**"Kaydet & Ekiple Paylaş"**, **"Güncellemeleri Al"**, **"Zaman Makinesi / Eski Sürüme Dön"**, **"Şifreli & Doğrulandı ✓"**, **"Arkadaşını Davet Et"**). Kriptografik kanıtlar istenirse 1 tıkla popover'da açılır.
+  - **Uzman Modu (Mühendis):** Tam Git dalları, commit hash'leri, unified/split diff, epoch/policy/key_commitment detayları, ayrıntılı MCP izin matrisi ve `Ctrl+K` komut paleti.
+- **Sıfır Terminal Kurulumu & Proje Şablonları:** Elle dosya yolu yazmak yerine **native klasör seçici diyalog**, hazır proje başlangıç şablonları (*Boş Proje*, *Web Sitesi*, *API / Servis*) ve tek tıkla sunucusuz P2P başlangıç.
+- **Tek Tıkla Tam AI Entegrasyonu (1-Click MCP Auto-Setup):** Kullanıcıya ham JSON/TOML kopyalattırmak yerine, kurulu **Claude / Codex / Antigravity** istemcilerini otomatik algılayıp yedek alarak kullanıcı onayıyla tek tıkla bağlayan kurulum sihirbazı + canlı `"Bağlandı ✓"` sağlık testi.
+- **AI Güvenlik Ağı & Zaman Makinesi (1-Tık Undo):** AI ajanının yaptığı dosya değişikliklerini sade özet kartlarla (*"3 dosya değişti, +42 / -8 satır"*) gösterir; kullanıcı beğenmezse tek tıkla önceki çalışan şifreli sürüme (**Zaman Makinesi**) geri dönebilir.
+- **Görsel Çakışma Çözücü & Tek-Bilet Davet:** `pull` çakışmasında korkutucu Git hata metni yerine 3 net seçenek (*"Önce Benimkileri Kaydet"*, *"Değişiklikleri Yan Yana Gör"*, *"Güvenli Geri Al"*); arkadaş daveti için tek tıkla kopyalanabilir şifreli davet bileti ve adım adım Güvenlik Kodu onay kartı.
+
 ---
 
 ## 9. Ürün Konumlandırması (Free / Pro) ve Aşamalı Uygulama Yol Haritası
@@ -271,8 +281,10 @@ Netground, kaynak kodu, commit geçmişini, kod inceleme / değişiklik istekler
 - **Faz 4B — Çevrimdışı Kör VPS Tohum Düğümü (`ng-seed`) ve Çok-Yazarlı `.ngbak` v2:**
   - Tek-binary kör VPS tohum düğümü (`Allowlist` varsayılan + kota) ve çok-yazarlı P2P geçmişini koruyan sürümlü `.ngbak` v2 soğuk yedek + `v1` okuma uyumu.
 
-- **Faz 4C — `ng-desktop` P2P Platform Deneyimi, İmzalı Değişiklik İstekleri & Kapalı Beta:**
-  - Sunucusuz P2P kurulumu, P2P Ağ & Seed Merkezi, çok-yazarlı dal/diff karşılaştırma ve çakışma/karantina ekranları → geliştiricilerle kapalı beta.
+- **Faz 4C — `ng-desktop` Tam Kapsamlı Platform Deneyimi (Yeni Başlayan / AI-Öncelikli + Uzman Modu) & Kapalı Beta:**
+  - **Basit Mod ↔ Uzman Modu** geçişi, native klasör seçici + başlangıç şablonları (sıfır terminal).
+  - **Tek Tıkla MCP Otomatik Bağlama Sihirbazı** (Claude / Codex / Antigravity config dosyalarını yedekleyerek otomatik yazma + canlı bağlantı testi) ve **AI Güvenlik Ağı / Zaman Makinesi (1-Tık Geri Al)**.
+  - Sunucusuz P2P kurulumu, P2P Ağ & Seed Merkezi, çok-yazarlı dal/diff karşılaştırma, görsel çakışma çözücü ve karantina/iptal ekranları → hem yeni başlayanlarla hem ileri düzey geliştiricilerle kapalı beta.
   - *Tasarım & Plan:* [2026-12-25-netground-p2p-phase4-design.md](./2026-12-25-netground-p2p-phase4-design.md), [2026-12-25-phase4-p2p-network.md](../plans/2026-12-25-phase4-p2p-network.md)
 
 - **Faz 5 — Pro / Team Katmanı, Managed 7/24 Kör Bulut Seed, Büyük Proje Ölçeği & Bağımsız Kripto Denetimi *(Kapalı Beta Sonrası)*:**

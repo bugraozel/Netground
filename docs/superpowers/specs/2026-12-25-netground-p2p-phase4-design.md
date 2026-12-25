@@ -17,7 +17,10 @@ Netground, **kuantum sonrası uçtan uca şifrelemeli (PQ-E2EE) tam teşekküll�
 ### Alt Fazlara Bölünmüş Platform Teslimatı
 - **Faz 4A — Merkeziyetsiz PQC P2P Çekirdeği (`crates/ng-p2p`):** `iroh 1.7.0` (ML-KEM QUIC) + `iroh-gossip 0.103.0`, çoklu-cihaz `(author_pubkey_hash, device_id)` akışları, akışlı/sayfalı şifreli blob aktarımı, `ciphertext_hash` adresleme, `epoch0_hash` klon güven çapası, çevrimdışı üye iptali (`StaleEpoch`) ve karantina/çözüm akışı.
 - **Faz 4B — Çevrimdışı Kör VPS Tohumu (`ng-seed`) + Çok-Yazarlı `.ngbak` v2 (`crates/ng-seed`, `crates/ng-cli`, `crates/ng-core`):** Tek-binary kör VPS tohum düğümü (`Allowlist` varsayılan + kota) ve çok-yazarlı P2P geçmişini koruyan sürümlü `.ngbak` v2 soğuk yedek + `v1` okuma uyumu.
-- **Faz 4C — `ng-desktop` P2P Platform Deneyimi & Kapalı Beta (`apps/ng-desktop`):** Sunucusuz P2P kurulumu, P2P Ağ & Seed Merkezi, çok-yazarlı dal/diff karşılaştırma ve çakışma/karantina ekranları → gerçek geliştirici ekipleriyle kapalı beta.
+- **Faz 4C — `ng-desktop` Tam Kapsamlı Platform Deneyimi (Yeni Başlayan / AI-Öncelikli ↔ Uzman Modu) & Kapalı Beta (`apps/ng-desktop`):**
+  - **Basit Mod ↔ Uzman Modu** geçişi: hiç kodlama bilmeden AI ajanlarıyla proje yapan kullanıcılar için insan diliyle sade akışlar (*Kaydet & Paylaş*, *Güncellemeleri Al*, *Zaman Makinesi / 1-Tık Geri Al*, *Arkadaşını Davet Et*), uzmanlar için tam Git/PQC/epoch/diff görünümü.
+  - **Sıfır Terminal & Tam Entegrasyon:** Native klasör seçici diyalog, hazır başlangıç şablonları, kurulu **Claude / Codex / Antigravity** istemcilerine yedek alarak **tek tıkla otomatik MCP bağlama + canlı bağlantı testi**, ve **AI Güvenlik Ağı** (AI'nin değiştirdiği dosyaların sade özeti + 1-tık geri alma).
+  - Sunucusuz P2P kurulumu, P2P Ağ & Seed Merkezi, çok-yazarlı dal/diff karşılaştırma, görsel çakışma çözücü ve karantina/iptal ekranları → hem yeni başlayanlarla hem ileri düzey geliştirici ekipleriyle kapalı beta.
 
 ---
 
