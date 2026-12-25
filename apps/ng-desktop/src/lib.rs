@@ -9,9 +9,9 @@ pub use ai_assistant::{
     AiResponse, AiTaskMode, MAX_AI_CONTEXT_BYTES, MAX_AI_PROMPT_BYTES, MAX_AI_RESPONSE_BYTES,
 };
 pub use backend::{
-    BackupExportView, ChannelInfo, ChannelMessageView, CommitAndPushResult, CryptoProofView,
-    DesktopBackend, DesktopBackendError, FetchView, IdentityOverview, McpConfigView,
-    MemberVerificationView, PaletteItem, PullView, PushReceiptView, RepoPolicyView,
+    read_server_config, BackupExportView, ChannelInfo, ChannelMessageView, CommitAndPushResult,
+    CryptoProofView, DesktopBackend, DesktopBackendError, FetchView, IdentityOverview,
+    McpConfigView, MemberVerificationView, PaletteItem, PullView, PushReceiptView, RepoPolicyView,
     RestoredRepoView, SnapshotView, WorkspaceItem, WorkspaceOverview, DEFAULT_CHANNELS,
 };
 pub use tauri_commands::{AppState, RepoPolicyPatchInput};

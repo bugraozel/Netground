@@ -6,7 +6,7 @@ pub mod http_ws;
 pub mod pin;
 pub mod transport;
 
-pub use http_ws::HttpWsTransport;
+pub use http_ws::{validate_server_url, HttpWsTransport};
 pub use pin::LocalStatePin;
 pub use transport::{
     auth_challenge_message, repo_blobs_download_path, repo_blobs_path, repo_epochs_path,
@@ -45,4 +45,6 @@ pub enum SyncError {
     Network(String),
     #[error("protocol error: {0}")]
     Protocol(String),
+    #[error("invalid server URL: {0}")]
+    InvalidUrl(String),
 }
