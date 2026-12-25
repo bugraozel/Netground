@@ -9,6 +9,7 @@ members = [
     "crates/ng-core",
     "crates/ng-mcp",
     "crates/ng-cli",
+    "apps/ng-desktop",
 ]
 
 [workspace.package]
@@ -65,3 +66,7 @@ keyring = "3.6.3"
 clap = { version = "4.6.10", features = ["derive"] }
 rpassword = "7"
 tempfile = "3.27.0"
+
+# Desktop (Tauri 2, Zero-Node)
+tauri = "2.13.1"
+tauri-build = "2.8.1"

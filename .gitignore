@@ -1,4 +1,5 @@
 /target
+/apps/ng-desktop/gen/
 **/*.rs.bk
 .superpowers/
 **/*.sqlite

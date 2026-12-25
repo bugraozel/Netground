@@ -1,0 +1,633 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ng_core::{load_repo_state, save_repo_state, AllowAllGate, MemoryVault, SecretVault};
+use ng_crypto::{CodeHistoryPolicy, RepoPolicy, Role, SocialHistoryPolicy};
+use ng_desktop::{DesktopBackend, RepoPolicyView, WorkspaceOverview};
+use ng_mcp::{AgentTier, AuditDecision, AuditEntry, EncryptedAuditLog, McpClientKind};
+use ng_server::{build_router, ServerConfig};
+use ng_social::ReviewStatus;
+use ng_vcs::create_worktree_commit;
+use sqlx::Row as _;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+struct TestServer {
+    _tmp: TempDir,
+    url: String,
+    db_path: PathBuf,
+    blob_dir: PathBuf,
+    handle: JoinHandle<()>,
+}
+
+impl TestServer {
+    async fn start() -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("server.db");
+        let blob_dir = tmp.path().join("blobs");
+        let db_url = format!("sqlite://{}", db_path.display());
+
+        let router = build_router(ServerConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            db_url,
+            blob_dir: blob_dir.clone(),
+            registration_invite_code: None,
+        })
+        .await
+        .expect("build ng-server router");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        Self {
+            _tmp: tmp,
+            url: format!("http://{addr}"),
+            db_path,
+            blob_dir,
+            handle,
+        }
+    }
+
+    async fn dump_all_raw_server_bytes(&self) -> Vec<u8> {
+        let mut all = Vec::new();
+        let db_url = format!("sqlite://{}", self.db_path.display());
+        let pool = sqlx::SqlitePool::connect(&db_url)
+            .await
+            .expect("connect sqlite for audit");
+
+        let social_rows = sqlx::query("SELECT event_bytes FROM social_events")
+            .fetch_all(&pool)
+            .await
+            .expect("query social_events");
+        for row in social_rows {
+            let bytes: Vec<u8> = row.get("event_bytes");
+            all.extend_from_slice(&bytes);
+        }
+
+        let manifest_rows = sqlx::query("SELECT manifest_bytes FROM manifests")
+            .fetch_all(&pool)
+            .await
+            .expect("query manifests");
+        for row in manifest_rows {
+            let bytes: Vec<u8> = row.get("manifest_bytes");
+            all.extend_from_slice(&bytes);
+        }
+
+        let epoch_rows = sqlx::query("SELECT bundle_bytes FROM epochs")
+            .fetch_all(&pool)
+            .await
+            .expect("query epochs");
+        for row in epoch_rows {
+            let bytes: Vec<u8> = row.get("bundle_bytes");
+            all.extend_from_slice(&bytes);
+        }
+
+        let snap_rows = sqlx::query("SELECT label_encrypted_bytes FROM snapshots")
+            .fetch_all(&pool)
+            .await
+            .expect("query snapshots");
+        for row in snap_rows {
+            let bytes: Vec<u8> = row.get("label_encrypted_bytes");
+            all.extend_from_slice(&bytes);
+        }
+
+        pool.close().await;
+
+        fn walk_dir(dir: &std::path::Path, out: &mut Vec<u8>) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        walk_dir(&path, out);
+                    } else if let Ok(data) = std::fs::read(&path) {
+                        out.extend_from_slice(&data);
+                    }
+                }
+            }
+        }
+        walk_dir(&self.blob_dir, &mut all);
+        all
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn make_backend(data_dir: PathBuf) -> (DesktopBackend, Arc<MemoryVault>) {
+    let vault = Arc::new(MemoryVault::new());
+    let backend = DesktopBackend::new(
+        data_dir,
+        Arc::clone(&vault) as Arc<dyn SecretVault>,
+        Arc::new(AllowAllGate),
+    );
+    (backend, vault)
+}
+
+fn default_full_policy() -> RepoPolicy {
+    RepoPolicy {
+        social_history: SocialHistoryPolicy::Full,
+        code_history: CodeHistoryPolicy::Full,
+        strict_human_presence: false,
+    }
+}
+
+#[tokio::test]
+async fn crypto_proof_is_honest_for_unsigned_dirty_unpushed_signed_and_tampered_states() {
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (alice, _vault) = make_backend(tmp.path().join("alice-data"));
+    let repo_dir = tmp.path().join("my-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    alice
+        .init_identity(&format!("{}/", server.url), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        alice.server_url().unwrap().as_deref(),
+        Some(server.url.as_str())
+    );
+
+    let config_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(alice.data_dir().join("config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config_json["server_url"], server.url);
+
+    let ws = alice
+        .init_repo(&repo_dir, "netground-demo", default_full_policy())
+        .await
+        .unwrap();
+    let repo_id = ws.repo_id;
+
+    // 1. Fresh repo with no signed manifest yet -> NOT verified.
+    let proof_empty = alice.get_crypto_proof(repo_id, None).unwrap();
+    assert!(!proof_empty.verified);
+    assert_eq!(proof_empty.status_label, "Yerel Değişiklik — İmzalanmadı");
+    assert!(!proof_empty.key_commitment_verified);
+
+    // 2. Uncommitted worktree edit -> NOT verified, positive added lines.
+    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+    std::fs::write(
+        repo_dir.join("src/main.rs"),
+        "fn main() {\n    println!(\"hello\");\n}\n",
+    )
+    .unwrap();
+    let status_dirty = alice.get_repo_status(repo_id).unwrap();
+    assert_eq!(status_dirty.untracked, vec!["src/main.rs"]);
+    let proof_dirty = alice.get_crypto_proof(repo_id, None).unwrap();
+    assert!(!proof_dirty.verified);
+    assert_eq!(proof_dirty.status_label, "Yerel Değişiklik — İmzalanmadı");
+    assert!(!proof_dirty.key_commitment_verified);
+    assert!(proof_dirty.changed_lines_added >= 3);
+
+    // 3. Commit and push -> live Ed25519 + ML-DSA-65 + CMT-4 key_commitment verified.
+    let pushed = alice
+        .commit_and_push(
+            repo_id,
+            "initial commit",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            Some("knk güncelledim".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pushed.receipt.manifest_seq, 1);
+
+    let files = alice.list_repo_files(repo_id, None).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "src/main.rs");
+    let file_view = alice.read_repo_file(repo_id, "src/main.rs", None).unwrap();
+    assert!(file_view.content.unwrap().contains("hello"));
+    let commits = alice.get_commit_history(repo_id, None, 10).unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].oid, pushed.commit_oid);
+
+    let proof_head = alice.get_crypto_proof(repo_id, None).unwrap();
+    assert!(proof_head.verified);
+    assert_eq!(proof_head.status_label, "Doğrulandı (Ed25519 + ML-DSA-65)");
+    assert_eq!(proof_head.signature_scheme, "Ed25519 + ML-DSA-65");
+    assert!(proof_head.key_commitment_verified);
+    assert_eq!(proof_head.epoch, 0);
+    assert_eq!(proof_head.manifest_seq, 1);
+    assert_eq!(
+        proof_head.state_root_fingerprint.as_deref(),
+        Some(pushed.receipt.state_root_fingerprint.as_str())
+    );
+    assert_eq!(
+        proof_head.commit_oid.as_deref(),
+        Some(pushed.commit_oid.as_str())
+    );
+    assert!(proof_head.author_pubkey_hash.is_some());
+    assert!(proof_head.timestamp_unix.is_some());
+    assert!(proof_head.changed_lines_added >= 3);
+    assert_eq!(proof_head.changed_lines_removed, 0);
+
+    // 4. Local uncommitted edit after push -> HEAD view becomes unsigned, old commit stays verified.
+    std::fs::write(
+        repo_dir.join("src/main.rs"),
+        "fn main() {\n    println!(\"dirty\");\n}\n",
+    )
+    .unwrap();
+    let diff = alice.get_repo_diff(repo_id, None, None).unwrap();
+    assert!(diff.contains("-    println!(\"hello\");"));
+    assert!(diff.contains("+    println!(\"dirty\");"));
+
+    let proof_after_edit = alice.get_crypto_proof(repo_id, None).unwrap();
+    assert!(!proof_after_edit.verified);
+    assert_eq!(
+        proof_after_edit.status_label,
+        "Yerel Değişiklik — İmzalanmadı"
+    );
+    assert!(!proof_after_edit.key_commitment_verified);
+    assert_eq!(proof_after_edit.changed_lines_added, 1);
+    assert_eq!(proof_after_edit.changed_lines_removed, 1);
+
+    let proof_pinned_commit = alice
+        .get_crypto_proof(repo_id, Some(&pushed.commit_oid))
+        .unwrap();
+    assert!(proof_pinned_commit.verified);
+    assert!(proof_pinned_commit.key_commitment_verified);
+    assert_eq!(
+        proof_pinned_commit.status_label,
+        "Doğrulandı (Ed25519 + ML-DSA-65)"
+    );
+
+    // 5. Local unpushed commit (clean worktree!) -> MUST report unsigned!
+    let (unpushed_oid, _) = create_worktree_commit(
+        &repo_dir,
+        "local only",
+        "Alice",
+        "alice@example.invalid",
+        None,
+    )
+    .unwrap();
+    let proof_unpushed_head = alice.get_crypto_proof(repo_id, None).unwrap();
+    assert!(!proof_unpushed_head.verified);
+    assert_eq!(
+        proof_unpushed_head.status_label,
+        "Yerel Değişiklik — İmzalanmadı"
+    );
+    assert!(!proof_unpushed_head.key_commitment_verified);
+
+    let proof_unpushed_explicit = alice
+        .get_crypto_proof(repo_id, Some(&unpushed_oid))
+        .unwrap();
+    assert!(!proof_unpushed_explicit.verified);
+    assert!(!proof_unpushed_explicit.key_commitment_verified);
+
+    // 6. Tampered manifest signature in repo.bin -> MUST NOT report verified!
+    let mut state = load_repo_state(&repo_dir).unwrap();
+    state
+        .latest_manifest
+        .as_mut()
+        .unwrap()
+        .signature
+        .ed25519_sig[0] ^= 0xFF;
+    save_repo_state(&repo_dir, &state).unwrap();
+
+    let proof_tampered = alice
+        .get_crypto_proof(repo_id, Some(&pushed.commit_oid))
+        .unwrap();
+    assert!(!proof_tampered.verified);
+    assert!(!proof_tampered.key_commitment_verified);
+    assert_ne!(
+        proof_tampered.status_label,
+        "Doğrulandı (Ed25519 + ML-DSA-65)"
+    );
+}
+
+#[tokio::test]
+async fn encrypted_channels_inline_commit_refs_review_bridge_safety_numbers_and_palette() {
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (alice, _av) = make_backend(tmp.path().join("alice-data"));
+    let (bob, _bv) = make_backend(tmp.path().join("bob-data"));
+    let alice_repo = tmp.path().join("alice-repo");
+    let bob_repo = tmp.path().join("bob-repo");
+    std::fs::create_dir_all(&alice_repo).unwrap();
+
+    alice.init_identity(&server.url, None).await.unwrap();
+    bob.init_identity(&server.url, None).await.unwrap();
+
+    let ws = alice
+        .init_repo(&alice_repo, "AlphaCore", default_full_policy())
+        .await
+        .unwrap();
+    let repo_id = ws.repo_id;
+
+    std::fs::create_dir_all(alice_repo.join("src")).unwrap();
+    std::fs::write(
+        alice_repo.join("src/lib.rs"),
+        "pub fn answer() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    let pushed = alice
+        .commit_and_push(
+            repo_id,
+            "Add answer helper",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            Some("knk güncelledim".into()),
+        )
+        .await
+        .unwrap();
+    let short6 = &pushed.commit_oid[..6];
+
+    let bob_invite_json = bob.export_invite_bundle(None).unwrap();
+    alice
+        .invite_member(repo_id, &bob_invite_json, Role::Member)
+        .await
+        .unwrap();
+
+    let pulled = bob.clone_repo(repo_id, &bob_repo).await.unwrap();
+    assert_eq!(
+        pulled.checked_out_commit.as_deref(),
+        Some(pushed.commit_oid.as_str())
+    );
+
+    // Alice sends encrypted message to #duyurular referencing #<short6> and a custom #mimari channel.
+    alice
+        .send_channel_message(
+            repo_id,
+            "duyurular",
+            &format!("Yeni surum hazir, #{short6} inceleyin!"),
+        )
+        .await
+        .unwrap();
+    alice
+        .send_channel_message(repo_id, "mimari", "Moduler katman notu")
+        .await
+        .unwrap();
+    alice
+        .send_review_comment(
+            repo_id,
+            pushed.commit_oid.clone(),
+            "src/lib.rs".into(),
+            1,
+            1,
+            "Bu satir cok temiz".into(),
+            ReviewStatus::Lgtm,
+        )
+        .await
+        .unwrap();
+    alice
+        .send_commit_ping(
+            repo_id,
+            "ekstra commit ping",
+            Some(pushed.commit_oid.clone()),
+        )
+        .await
+        .unwrap();
+
+    // Bob fetches and reads channels.
+    bob.fetch_repo(repo_id).await.unwrap();
+    let channels = bob.list_channels(repo_id).await.unwrap();
+    let names: Vec<&str> = channels.iter().map(|c| c.name.as_str()).collect();
+    assert!(names.contains(&"genel"));
+    assert!(names.contains(&"duyurular"));
+    assert!(names.contains(&"sistem-olaylari"));
+    assert!(names.contains(&"mimari"));
+
+    let duyurular = bob
+        .read_channel_messages(repo_id, Some("duyurular"))
+        .await
+        .unwrap();
+    assert_eq!(duyurular.len(), 1);
+    assert_eq!(duyurular[0].channel, "duyurular");
+    assert_eq!(
+        duyurular[0].message,
+        format!("Yeni surum hazir, #{short6} inceleyin!")
+    );
+    assert!(duyurular[0].verified);
+    assert_eq!(duyurular[0].inline_commit_refs.len(), 1);
+    assert_eq!(duyurular[0].inline_commit_refs[0].oid, pushed.commit_oid);
+    assert_eq!(
+        duyurular[0].inline_commit_refs[0].message_summary,
+        "Add answer helper"
+    );
+
+    let genel = bob
+        .read_channel_messages(repo_id, Some("genel"))
+        .await
+        .unwrap();
+    assert!(genel
+        .iter()
+        .any(|m| m.kind == "commit_ping" && m.message == "knk güncelledim" && m.verified));
+    assert!(genel.iter().any(|m| {
+        m.kind == "review_comment"
+            && m.file_path.as_deref() == Some("src/lib.rs")
+            && m.line_range == Some((1, 1))
+            && m.review_status.as_deref() == Some("lgtm")
+            && m.message == "Bu satir cok temiz"
+            && m.verified
+    }));
+
+    // Zero-knowledge assertion: server raw DB + blob storage must contain ZERO plaintext.
+    let raw_server_bytes = server.dump_all_raw_server_bytes().await;
+    for secret in [
+        "duyurular",
+        "mimari",
+        "Yeni surum hazir",
+        "Moduler katman notu",
+        "knk güncelledim",
+        "Bu satir cok temiz",
+        "ekstra commit ping",
+    ] {
+        assert!(
+            !contains_bytes(&raw_server_bytes, secret.as_bytes()),
+            "server leaked plaintext {secret:?}"
+        );
+    }
+
+    // Safety number parity between Alice and Bob.
+    let alice_members = alice.list_repo_members(repo_id).unwrap();
+    let bob_members = bob.list_repo_members(repo_id).unwrap();
+    assert_eq!(alice_members.len(), 2);
+    assert_eq!(bob_members.len(), 2);
+    let alice_view_of_bob = alice_members.iter().find(|m| !m.is_self).unwrap();
+    let bob_view_of_alice = bob_members.iter().find(|m| !m.is_self).unwrap();
+    assert_eq!(
+        alice_view_of_bob.safety_number,
+        bob_view_of_alice.safety_number
+    );
+    assert_eq!(
+        alice_view_of_bob.safety_number.split_whitespace().count(),
+        12
+    );
+
+    // Command palette search finds repos, files, commits, and channels case-insensitively.
+    let repo_hits = bob.search_palette("alphacore").await.unwrap();
+    assert!(repo_hits
+        .iter()
+        .any(|i| i.kind == "repo" && i.repo_id == repo_id));
+
+    let file_hits = bob.search_palette("LIB.RS").await.unwrap();
+    assert!(file_hits
+        .iter()
+        .any(|i| i.kind == "file" && i.target == "src/lib.rs"));
+
+    let commit_hits = bob.search_palette("answer helper").await.unwrap();
+    assert!(commit_hits
+        .iter()
+        .any(|i| i.kind == "commit" && i.target == pushed.commit_oid));
+
+    let channel_hits = bob.search_palette("duyur").await.unwrap();
+    assert!(channel_hits
+        .iter()
+        .any(|i| i.kind == "channel" && i.target == "duyurular"));
+}
+
+#[tokio::test]
+async fn backup_snapshot_restore_policy_revoke_and_mcp_hub_roundtrip() {
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (alice, alice_vault) = make_backend(tmp.path().join("alice-data"));
+    let (bob, _bob_vault) = make_backend(tmp.path().join("bob-data"));
+    let repo_dir = tmp.path().join("vault-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    alice.init_identity(&server.url, None).await.unwrap();
+    bob.init_identity(&server.url, None).await.unwrap();
+
+    let ws = alice
+        .init_repo(&repo_dir, "VaultRepo", default_full_policy())
+        .await
+        .unwrap();
+    let repo_id = ws.repo_id;
+
+    std::fs::write(repo_dir.join("README.md"), "# Vault\n").unwrap();
+    alice
+        .commit_and_push(
+            repo_id,
+            "seed vault repo",
+            "Alice",
+            "alice@example.invalid",
+            None,
+            Some("seed ping".into()),
+        )
+        .await
+        .unwrap();
+
+    // Snapshots with encrypted label decryption.
+    let created = alice
+        .create_snapshot(repo_id, "v0.1-release")
+        .await
+        .unwrap();
+    assert_eq!(created.label.as_deref(), Some("v0.1-release"));
+    let snaps = alice.list_snapshots(repo_id).await.unwrap();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].label.as_deref(), Some("v0.1-release"));
+
+    // Export Recovery Kit + .ngbak cold backup, then restore into a fresh directory.
+    let kit_path = tmp.path().join("alice.recovery");
+    let bak_path = tmp.path().join("vault.ngbak");
+    let restore_dir = tmp.path().join("restored-repo");
+    alice
+        .export_recovery_kit("correct-horse-battery-staple", &kit_path)
+        .unwrap();
+    let exported = alice.export_cold_backup(repo_id, &bak_path).await.unwrap();
+    assert!(exported.archive_bytes > 0);
+    assert!(bak_path.exists());
+
+    let restored = alice
+        .restore_cold_backup(
+            &bak_path,
+            &kit_path,
+            "correct-horse-battery-staple",
+            &restore_dir,
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored.repo_id, repo_id);
+    assert_eq!(
+        std::fs::read_to_string(restore_dir.join("README.md")).unwrap(),
+        "# Vault\n"
+    );
+
+    // Policy update & member invite/revoke.
+    let bob_invite = bob.export_invite_bundle(None).unwrap();
+    let bob_pubkey_hex = {
+        let bundle: ng_core::MemberInviteBundle = serde_json::from_str(&bob_invite).unwrap();
+        let mut h = String::with_capacity(64);
+        for b in bundle.pubkey_hash() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut h, "{b:02x}");
+        }
+        h
+    };
+    alice
+        .invite_member(repo_id, &bob_invite, Role::Member)
+        .await
+        .unwrap();
+    assert_eq!(alice.list_repo_members(repo_id).unwrap().len(), 2);
+
+    let updated: RepoPolicyView = alice
+        .update_repo_policy(
+            repo_id,
+            ng_core::RepoPolicyPatch {
+                strict_human_presence: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(updated.strict_human_presence);
+    let overview: WorkspaceOverview = alice.get_overview().await.unwrap();
+    assert!(overview.workspaces[0].strict_human_presence);
+
+    let revoke_epoch = alice.revoke_member(repo_id, &bob_pubkey_hex).await.unwrap();
+    assert!(revoke_epoch >= 2);
+    assert_eq!(alice.list_repo_members(repo_id).unwrap().len(), 1);
+
+    // MCP Hub: config, grants, and encrypted audit log decryption.
+    let cfg = alice.get_mcp_config(McpClientKind::Claude, None);
+    assert_eq!(cfg.client, "claude");
+    assert!(cfg.snippet.contains("netground"));
+    assert!(!cfg.snippet.to_ascii_lowercase().contains("secret"));
+
+    alice
+        .set_mcp_grant("claude", repo_id, AgentTier::Read)
+        .unwrap();
+    let grants = alice.list_mcp_grants(Some("claude")).unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].grants[0].repo_id, repo_id);
+    assert_eq!(grants[0].grants[0].tier, AgentTier::Read);
+
+    let device = alice_vault.load_device_identity().unwrap().unwrap();
+    let audit_log = EncryptedAuditLog::from_device(alice.data_dir(), &device);
+    audit_log
+        .append(AuditEntry {
+            seq: 0,
+            timestamp_unix: 1_766_606_954,
+            agent_id: "claude".into(),
+            repo_id: Some(repo_id),
+            action: "list_files".into(),
+            required_tier: "read".into(),
+            decision: AuditDecision::Allowed,
+            detail: "ok".into(),
+        })
+        .unwrap();
+    let entries = alice.read_mcp_audit().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].action, "list_files");
+
+    assert!(alice.revoke_mcp_grant("claude", repo_id).unwrap());
+    assert!(alice.list_mcp_grants(Some("claude")).unwrap().is_empty());
+}
