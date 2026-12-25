@@ -97,6 +97,60 @@ pub fn export_git_objects_bundle(
         worklist.push(oid);
     }
 
+    export_git_objects_from_refs(&repo, known_oids, refs_map, worklist)
+}
+
+/// Walk objects reachable strictly from the named refs in `allowed_ref_names`
+/// (`refs/heads/*` or `refs/tags/*`), excluding `known_oids`, and encode them into a deterministic
+/// length-prefixed bundle. Missing refs are ignored; invalid ref names return
+/// [`VcsError::InvalidRefName`].
+#[allow(clippy::type_complexity)]
+pub fn export_git_objects_bundle_for_refs(
+    repo_path: &Path,
+    known_oids: &HashSet<String>,
+    allowed_ref_names: &[String],
+) -> Result<(Vec<u8>, BTreeMap<String, String>, HashSet<String>), VcsError> {
+    let repo = gix::open(repo_path).map_err(|e| VcsError::Git(e.to_string()))?;
+    let mut refs_map = BTreeMap::new();
+    let mut worklist = Vec::new();
+
+    for ref_name in allowed_ref_names {
+        if !(ref_name.starts_with("refs/heads/") || ref_name.starts_with("refs/tags/"))
+            || ref_name.contains('\0')
+            || ref_name.contains('\\')
+            || ref_name
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(VcsError::InvalidRefName(ref_name.clone()));
+        }
+        FullName::try_from(ref_name.as_str())
+            .map_err(|_| VcsError::InvalidRefName(ref_name.clone()))?;
+
+        let Some(mut r) = repo
+            .try_find_reference(ref_name.as_str())
+            .map_err(|e| VcsError::Git(e.to_string()))?
+        else {
+            continue;
+        };
+        let oid = r
+            .follow_to_object()
+            .map_err(|e| VcsError::Git(e.to_string()))?
+            .detach();
+        refs_map.insert(ref_name.clone(), oid.to_hex().to_string());
+        worklist.push(oid);
+    }
+
+    export_git_objects_from_refs(&repo, known_oids, refs_map, worklist)
+}
+
+#[allow(clippy::type_complexity)]
+fn export_git_objects_from_refs(
+    repo: &gix::Repository,
+    known_oids: &HashSet<String>,
+    refs_map: BTreeMap<String, String>,
+    mut worklist: Vec<ObjectId>,
+) -> Result<(Vec<u8>, BTreeMap<String, String>, HashSet<String>), VcsError> {
     let mut visited = HashSet::new();
     let mut objects: BTreeMap<String, (ObjectId, Kind, Vec<u8>)> = BTreeMap::new();
 

@@ -17,9 +17,9 @@ use ng_social::{
 use ng_sync::{SnapshotRecord, SyncError, SyncTransport};
 use ng_vcs::{
     checkout_ref_safely, commit_is_ancestor, create_signed_manifest, decrypt_and_join_pack,
-    export_fresh_baseline_bundle, export_git_objects_bundle, import_git_objects_bundle,
-    split_and_encrypt_pack, EncryptedBlobChunk, ManifestPayload, PackRecord, SafeCheckoutOptions,
-    VcsError,
+    export_fresh_baseline_bundle, export_git_objects_bundle, export_git_objects_bundle_for_refs,
+    import_git_objects_bundle, split_and_encrypt_pack, EncryptedBlobChunk, ManifestPayload,
+    PackRecord, SafeCheckoutOptions, VcsError,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -817,12 +817,18 @@ impl<T: SyncTransport> NetgroundClient<T> {
                 let branch_ref = baseline_branch_ref(path, prev_refs.as_ref())?;
                 let (bundle, refs_map, exported_oids) =
                     export_fresh_baseline_bundle(path, &branch_ref, FRESH_BASELINE_COMMIT_MSG)?;
+                ensure_fresh_baseline_safe(path, prev_refs.as_ref(), &branch_ref, &refs_map)?;
                 (true, bundle, refs_map, exported_oids)
             } else if synced_policy.code_history == CodeHistoryPolicy::FreshBaseline {
                 let remote_refs = prev_refs.as_ref().expect("has_remote_heads implies Some");
                 if all_remote_heads_in_local_ancestry(path, remote_refs)? {
+                    let allowed_refs: Vec<String> = remote_refs
+                        .keys()
+                        .filter(|k| k.starts_with("refs/heads/"))
+                        .cloned()
+                        .collect();
                     let (bundle, refs_map, exported_oids) =
-                        export_git_objects_bundle(path, &state.known_oids)?;
+                        export_git_objects_bundle_for_refs(path, &state.known_oids, &allowed_refs)?;
                     (false, bundle, refs_map, exported_oids)
                 } else {
                     let branch_ref = baseline_branch_ref(path, Some(remote_refs))?;
@@ -832,26 +838,12 @@ impl<T: SyncTransport> NetgroundClient<T> {
                         cumulative_packs.clear();
                         (true, orphan_bundle, orphan_refs, orphan_oids)
                     } else {
-                        let local_head = ng_vcs::list_commit_history(path, None, 1)?
-                            .into_iter()
-                            .next()
-                            .map(|c| c.oid)
-                            .or_else(|| orphan_refs.get(&branch_ref).cloned())
-                            .unwrap_or_else(|| "unborn".to_owned());
-                        let remote_head = remote_refs
-                            .get(&branch_ref)
-                            .or_else(|| {
-                                remote_refs
-                                    .iter()
-                                    .find(|(k, _)| k.starts_with("refs/heads/"))
-                                    .map(|(_, v)| v)
-                            })
-                            .cloned()
-                            .unwrap_or_else(|| "unknown".to_owned());
-                        return Err(CoreError::Vcs(VcsError::NonFastForward {
-                            local_head,
-                            remote_head,
-                        }));
+                        return Err(fresh_baseline_non_fast_forward(
+                            path,
+                            remote_refs,
+                            &branch_ref,
+                            &orphan_refs,
+                        )?);
                     }
                 }
             } else {
@@ -1386,6 +1378,54 @@ impl<T: SyncTransport> NetgroundClient<T> {
                 .collect(),
         };
 
+        let prefetched_prev_refs = if new_policy.code_history == CodeHistoryPolicy::FreshBaseline {
+            let remote_manifest = self.transport.fetch_latest_manifest(state.repo_id).await?;
+            let prev_refs = if let Some(remote_m) = remote_manifest.as_ref() {
+                if remote_m.repo_id != state.repo_id {
+                    return Err(CoreError::Sync(SyncError::Protocol(
+                        "manifest repo_id mismatch".into(),
+                    )));
+                }
+                let author_epoch = find_epoch(&state.epochs, remote_m.epoch)?;
+                let mut candidate_pin = state.pin.clone();
+                match backup::verify_and_decrypt_manifest_for_epoch(
+                    remote_m,
+                    &vcs_keys,
+                    author_epoch,
+                ) {
+                    Ok(payload) => {
+                        candidate_pin.verify_and_advance_manifest(remote_m)?;
+                        Some(payload.refs)
+                    }
+                    Err(CoreError::Vcs(VcsError::MissingEpochKey(_))) => None,
+                    Err(err) => return Err(err),
+                }
+            } else {
+                match state.latest_manifest.as_ref() {
+                    Some(prev_m) => {
+                        let prev_epoch_bundle = find_epoch(&state.epochs, prev_m.epoch)?;
+                        match backup::verify_and_decrypt_manifest_for_epoch(
+                            prev_m,
+                            &vcs_keys,
+                            prev_epoch_bundle,
+                        ) {
+                            Ok(payload) => Some(payload.refs),
+                            Err(CoreError::Vcs(VcsError::MissingEpochKey(_))) => None,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    None => None,
+                }
+            };
+            let branch_ref = baseline_branch_ref(path, prev_refs.as_ref())?;
+            let (_, orphan_refs, _) =
+                export_fresh_baseline_bundle(path, &branch_ref, FRESH_BASELINE_COMMIT_MSG)?;
+            ensure_fresh_baseline_safe(path, prev_refs.as_ref(), &branch_ref, &orphan_refs)?;
+            Some(prev_refs)
+        } else {
+            None
+        };
+
         let (next_epoch, next_vcs_key, _next_social_key) = rotate_epoch(
             prev_epoch,
             &prev_vcs_history,
@@ -1408,19 +1448,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
         save_repo_state(path, state)?;
 
         if needs_fresh_baseline {
-            let prev_refs = state
-                .latest_manifest
-                .as_ref()
-                .and_then(|prev_m| {
-                    let prev_epoch_bundle = find_epoch(&state.epochs, prev_m.epoch).ok()?;
-                    backup::verify_and_decrypt_manifest_for_epoch(
-                        prev_m,
-                        &vcs_keys,
-                        prev_epoch_bundle,
-                    )
-                    .ok()
-                })
-                .map(|payload| payload.refs);
+            let prev_refs = prefetched_prev_refs.flatten();
             self.push_fresh_baseline_pack(
                 path,
                 state,
@@ -1448,6 +1476,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
         let branch_ref = baseline_branch_ref(path, prev_refs)?;
         let (bundle, refs_map, exported_oids) =
             export_fresh_baseline_bundle(path, &branch_ref, FRESH_BASELINE_COMMIT_MSG)?;
+        ensure_fresh_baseline_safe(path, prev_refs, &branch_ref, &refs_map)?;
         let prior_manifest_older_epoch = state
             .latest_manifest
             .as_ref()
@@ -1729,6 +1758,56 @@ fn all_remote_heads_in_local_ancestry(
         }
     }
     Ok(true)
+}
+
+fn ensure_fresh_baseline_safe(
+    path: &Path,
+    prev_refs: Option<&BTreeMap<String, String>>,
+    branch_ref: &str,
+    orphan_refs: &BTreeMap<String, String>,
+) -> Result<(), CoreError> {
+    let Some(remote_refs) =
+        prev_refs.filter(|refs| refs.keys().any(|k| k.starts_with("refs/heads/")))
+    else {
+        return Ok(());
+    };
+    if all_remote_heads_in_local_ancestry(path, remote_refs)? || remote_refs == orphan_refs {
+        return Ok(());
+    }
+    Err(fresh_baseline_non_fast_forward(
+        path,
+        remote_refs,
+        branch_ref,
+        orphan_refs,
+    )?)
+}
+
+fn fresh_baseline_non_fast_forward(
+    path: &Path,
+    remote_refs: &BTreeMap<String, String>,
+    branch_ref: &str,
+    orphan_refs: &BTreeMap<String, String>,
+) -> Result<CoreError, CoreError> {
+    let local_head = ng_vcs::list_commit_history(path, None, 1)?
+        .into_iter()
+        .next()
+        .map(|c| c.oid)
+        .or_else(|| orphan_refs.get(branch_ref).cloned())
+        .unwrap_or_else(|| "unborn".to_owned());
+    let remote_head = remote_refs
+        .get(branch_ref)
+        .or_else(|| {
+            remote_refs
+                .iter()
+                .find(|(k, _)| k.starts_with("refs/heads/"))
+                .map(|(_, v)| v)
+        })
+        .cloned()
+        .unwrap_or_else(|| "unknown".to_owned());
+    Ok(CoreError::Vcs(VcsError::NonFastForward {
+        local_head,
+        remote_head,
+    }))
 }
 
 fn find_epoch(epochs: &[EpochBundle], epoch: u64) -> Result<&EpochBundle, CoreError> {
