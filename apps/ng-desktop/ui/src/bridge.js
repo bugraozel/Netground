@@ -1,0 +1,346 @@
+/**
+ * Canonical Tauri 2 IPC bridge for `ng-desktop`.
+ *
+ * All cryptographic operations, `ng-core`/`ng-vcs`/`ng-mcp` orchestration,
+ * and optional local/BYOK AI calls execute strictly inside Rust behind
+ * `window.__TAURI__.core.invoke`. The WebView stays offline (`connect-src 'none'`).
+ *
+ * Command parameter keys use camelCase to match Tauri 2's default command
+ * argument deserialization into Rust `snake_case` parameters.
+ */
+
+export const COMMANDS = Object.freeze({
+  // Overview & Identity
+  GET_OVERVIEW: "get_overview",
+  SET_SERVER_URL: "set_server_url",
+  INIT_IDENTITY: "init_identity",
+  EXPORT_INVITE_BUNDLE: "export_invite_bundle",
+  EXPORT_RECOVERY_KIT: "export_recovery_kit",
+
+  // Repos & VCS
+  INIT_REPO: "init_repo",
+  CLONE_REPO: "clone_repo",
+  LIST_REPO_FILES: "list_repo_files",
+  READ_REPO_FILE: "read_repo_file",
+  GET_REPO_STATUS: "get_repo_status",
+  GET_REPO_DIFF: "get_repo_diff",
+  GET_COMMIT_HISTORY: "get_commit_history",
+  GET_CRYPTO_PROOF: "get_crypto_proof",
+  COMMIT_AND_PUSH: "commit_and_push",
+  FETCH_REPO: "fetch_repo",
+  PULL_REPO: "pull_repo",
+
+  // Encrypted Channels & Chat-Code Bridge
+  LIST_CHANNELS: "list_channels",
+  READ_CHANNEL_MESSAGES: "read_channel_messages",
+  SEND_CHANNEL_MESSAGE: "send_channel_message",
+  SEND_COMMIT_PING: "send_commit_ping",
+  SEND_REVIEW_COMMENT: "send_review_comment",
+  LIST_REPO_MEMBERS: "list_repo_members",
+  SEARCH_PALETTE: "search_palette",
+
+  // Backup & Security
+  LIST_SNAPSHOTS: "list_snapshots",
+  CREATE_SNAPSHOT: "create_snapshot",
+  EXPORT_COLD_BACKUP: "export_cold_backup",
+  RESTORE_COLD_BACKUP: "restore_cold_backup",
+  UPDATE_REPO_POLICY: "update_repo_policy",
+  INVITE_MEMBER: "invite_member",
+  REVOKE_MEMBER: "revoke_member",
+
+  // MCP & Live Approvals
+  GET_MCP_CONFIG: "get_mcp_config",
+  LIST_MCP_GRANTS: "list_mcp_grants",
+  SET_MCP_GRANT: "set_mcp_grant",
+  REVOKE_MCP_GRANT: "revoke_mcp_grant",
+  READ_MCP_AUDIT: "read_mcp_audit",
+  LIST_PENDING_APPROVALS: "list_pending_approvals",
+  RESOLVE_APPROVAL: "resolve_approval",
+
+  // AI Review & Drafting Assistant
+  AI_BUILD_CONTEXT_PREVIEW: "ai_build_context_preview",
+  AI_RUN_ASSISTANT: "ai_run_assistant",
+});
+
+export const EVENTS = Object.freeze({
+  APPROVAL_REQUESTED: "netground://approval-requested",
+  REPO_SIGNAL: "netground://repo-signal",
+});
+
+function getTauriInvoke() {
+  const invoke = globalThis.window?.__TAURI__?.core?.invoke;
+  return typeof invoke === "function" ? invoke : null;
+}
+
+function getTauriListen() {
+  const listen = globalThis.window?.__TAURI__?.event?.listen;
+  return typeof listen === "function" ? listen : null;
+}
+
+/**
+ * Returns true when running inside the Tauri 2 WebView with `withGlobalTauri`.
+ * @returns {boolean}
+ */
+export function hasTauriRuntime() {
+  return getTauriInvoke() !== null;
+}
+
+/**
+ * Invoke a canonical Rust `#[tauri::command]`.
+ * Fails loudly when the Tauri runtime is absent instead of fabricating data.
+ *
+ * @template T
+ * @param {string} command
+ * @param {Record<string, unknown>} [args]
+ * @returns {Promise<T>}
+ */
+export async function invokeCommand(command, args = {}) {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    throw new Error(`Tauri çalışma zamanı bulunamadı: ${command}`);
+  }
+  return invoke(command, args);
+}
+
+/**
+ * Subscribe to a backend-emitted Tauri event.
+ * Gracefully returns a no-op unsubscribe callback if `window.__TAURI__.event.listen` is absent.
+ *
+ * @param {string} eventName
+ * @param {(event: { event: string, payload: unknown }) => void} handler
+ * @returns {Promise<() => void>}
+ */
+export async function listenEvent(eventName, handler) {
+  const listen = getTauriListen();
+  if (!listen || typeof handler !== "function") {
+    return () => {};
+  }
+  const unlisten = await listen(eventName, handler);
+  return typeof unlisten === "function" ? unlisten : () => {};
+}
+
+// --- Overview & Identity ---
+
+export function getOverview() {
+  return invokeCommand(COMMANDS.GET_OVERVIEW);
+}
+
+export function setServerUrl(serverUrl) {
+  return invokeCommand(COMMANDS.SET_SERVER_URL, { serverUrl });
+}
+
+export function initIdentity(serverUrl, inviteCode = null) {
+  return invokeCommand(COMMANDS.INIT_IDENTITY, { serverUrl, inviteCode });
+}
+
+export function exportInviteBundle(outPath = null) {
+  return invokeCommand(COMMANDS.EXPORT_INVITE_BUNDLE, { outPath });
+}
+
+export function exportRecoveryKit(passphrase, outPath) {
+  return invokeCommand(COMMANDS.EXPORT_RECOVERY_KIT, { passphrase, outPath });
+}
+
+// --- Repos & VCS ---
+
+export function initRepo(path, repoName, policy) {
+  return invokeCommand(COMMANDS.INIT_REPO, { path, repoName, policy });
+}
+
+export function cloneRepo(repoId, destPath) {
+  return invokeCommand(COMMANDS.CLONE_REPO, { repoId, destPath });
+}
+
+export function listRepoFiles(repoId, rev = null) {
+  return invokeCommand(COMMANDS.LIST_REPO_FILES, { repoId, rev });
+}
+
+export function readRepoFile(repoId, relPath, rev = null) {
+  return invokeCommand(COMMANDS.READ_REPO_FILE, { repoId, relPath, rev });
+}
+
+export function getRepoStatus(repoId) {
+  return invokeCommand(COMMANDS.GET_REPO_STATUS, { repoId });
+}
+
+export function getRepoDiff(repoId, baseRev = null, targetRev = null) {
+  return invokeCommand(COMMANDS.GET_REPO_DIFF, { repoId, baseRev, targetRev });
+}
+
+export function getCommitHistory(repoId, rev = null, limit = 50) {
+  return invokeCommand(COMMANDS.GET_COMMIT_HISTORY, { repoId, rev, limit });
+}
+
+export function getCryptoProof(repoId, commitOid = null) {
+  return invokeCommand(COMMANDS.GET_CRYPTO_PROOF, { repoId, commitOid });
+}
+
+export function commitAndPush({
+  repoId,
+  commitMessage,
+  authorName,
+  authorEmail,
+  paths = null,
+  pingMessage = null,
+}) {
+  return invokeCommand(COMMANDS.COMMIT_AND_PUSH, {
+    repoId,
+    commitMessage,
+    authorName,
+    authorEmail,
+    paths,
+    pingMessage,
+  });
+}
+
+export function fetchRepo(repoId) {
+  return invokeCommand(COMMANDS.FETCH_REPO, { repoId });
+}
+
+export function pullRepo(repoId) {
+  return invokeCommand(COMMANDS.PULL_REPO, { repoId });
+}
+
+// --- Encrypted Channels & Chat-Code Bridge ---
+
+export function listChannels(repoId) {
+  return invokeCommand(COMMANDS.LIST_CHANNELS, { repoId });
+}
+
+export function readChannelMessages(repoId, channelFilter = null) {
+  return invokeCommand(COMMANDS.READ_CHANNEL_MESSAGES, { repoId, channelFilter });
+}
+
+export function sendChannelMessage(repoId, channel, message) {
+  return invokeCommand(COMMANDS.SEND_CHANNEL_MESSAGE, { repoId, channel, message });
+}
+
+export function sendCommitPing(repoId, message, commitOid = null) {
+  return invokeCommand(COMMANDS.SEND_COMMIT_PING, { repoId, message, commitOid });
+}
+
+export function sendReviewComment({
+  repoId,
+  commitOid,
+  filePath,
+  startLine,
+  endLine,
+  body,
+  status = "comment_only",
+}) {
+  return invokeCommand(COMMANDS.SEND_REVIEW_COMMENT, {
+    repoId,
+    commitOid,
+    filePath,
+    startLine,
+    endLine,
+    body,
+    status,
+  });
+}
+
+export function listRepoMembers(repoId) {
+  return invokeCommand(COMMANDS.LIST_REPO_MEMBERS, { repoId });
+}
+
+export function searchPalette(query = "") {
+  return invokeCommand(COMMANDS.SEARCH_PALETTE, { query });
+}
+
+// --- Backup & Security ---
+
+export function listSnapshots(repoId) {
+  return invokeCommand(COMMANDS.LIST_SNAPSHOTS, { repoId });
+}
+
+export function createSnapshot(repoId, label) {
+  return invokeCommand(COMMANDS.CREATE_SNAPSHOT, { repoId, label });
+}
+
+export function exportColdBackup(repoId, outFile) {
+  return invokeCommand(COMMANDS.EXPORT_COLD_BACKUP, { repoId, outFile });
+}
+
+export function restoreColdBackup({
+  backupFile,
+  recoveryKitPath,
+  passphrase,
+  destDir,
+}) {
+  return invokeCommand(COMMANDS.RESTORE_COLD_BACKUP, {
+    backupFile,
+    recoveryKitPath,
+    passphrase,
+    destDir,
+  });
+}
+
+export function updateRepoPolicy(repoId, patch) {
+  return invokeCommand(COMMANDS.UPDATE_REPO_POLICY, { repoId, patch });
+}
+
+export function inviteMember(repoId, inviteJson, role = "Member") {
+  return invokeCommand(COMMANDS.INVITE_MEMBER, { repoId, inviteJson, role });
+}
+
+export function revokeMember(repoId, pubkeyHashHex) {
+  return invokeCommand(COMMANDS.REVOKE_MEMBER, { repoId, pubkeyHashHex });
+}
+
+// --- MCP & Live Approvals ---
+
+export function getMcpConfig(client, ngBinaryPath = null) {
+  return invokeCommand(COMMANDS.GET_MCP_CONFIG, { client, ngBinaryPath });
+}
+
+export function listMcpGrants(agentId = null) {
+  return invokeCommand(COMMANDS.LIST_MCP_GRANTS, { agentId });
+}
+
+export function setMcpGrant(agentId, repoId, tier) {
+  return invokeCommand(COMMANDS.SET_MCP_GRANT, { agentId, repoId, tier });
+}
+
+export function revokeMcpGrant(agentId, repoId) {
+  return invokeCommand(COMMANDS.REVOKE_MCP_GRANT, { agentId, repoId });
+}
+
+export function readMcpAudit() {
+  return invokeCommand(COMMANDS.READ_MCP_AUDIT);
+}
+
+export function listPendingApprovals() {
+  return invokeCommand(COMMANDS.LIST_PENDING_APPROVALS);
+}
+
+export function resolveApproval(requestId, approved) {
+  return invokeCommand(COMMANDS.RESOLVE_APPROVAL, { requestId, approved });
+}
+
+// --- AI Review & Drafting Assistant ---
+
+export function aiBuildContextPreview(repoId, selectedPaths, includeDiff = false) {
+  return invokeCommand(COMMANDS.AI_BUILD_CONTEXT_PREVIEW, {
+    repoId,
+    selectedPaths,
+    includeDiff,
+  });
+}
+
+export function aiRunAssistant({
+  config,
+  repoId,
+  selectedPaths,
+  includeDiff = false,
+  mode = "CodeReview",
+  prompt,
+}) {
+  return invokeCommand(COMMANDS.AI_RUN_ASSISTANT, {
+    config,
+    repoId,
+    selectedPaths,
+    includeDiff,
+    mode,
+    prompt,
+  });
+}
