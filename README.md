@@ -25,6 +25,23 @@ Masaüstünde aynı sunucuyu seçin. MCP istemcisi terminalin PATH ayarını dev
 
 Sunucu başlangıç dizininde netground-server.db ve netground-blobs klasörünü kullanır. Dış erişim için HTTPS sağlayın. Yerel çalışma verilerini Git ile paylaşmayın.
 
+## P2P çekirdeğini deneme
+
+Faz 4A, Rust kütüphanesi olarak kullanılabilir. CLI komutları Faz 4B, masaüstü bağlantısı Faz 4C kapsamındadır. Aşağıdaki testler geçici dizin, bellek içi anahtar kasası ve aynı bilgisayarda çalışan bağımsız düğümler kullanır. Sunucu veya dış relay gerekmez.
+
+```powershell
+cargo test -p ng-p2p --locked --test e2e_p2p_collab
+cargo test -p ng-p2p --locked --test p2p_sync_live
+```
+
+[İstemci örneğinde](crates/ng-p2p/tests/e2e_p2p_collab.rs) bir kullanıcı proje oluşturur, diğerini davet eder ve imzalı değişiklikleri paylaşır. [Ağ örneği](crates/ng-p2p/tests/p2p_sync_live.rs) sayfalı aktarımı ve canlı bildirimleri gösterir.
+
+- Davet biletini doğrulanmış bir kanaldan iletin. İlk üyelik kaydının özeti biletten alınır. Bilet tek başına üyelik veya şifre çözme yetkisi vermez.
+- `P2pClient::push` ve `send_social_event` eş adresi verilmediğinde yerel günlüğe yazar. Eş verildiğinde önce uzak kayıtları alır ve eksik kayıtları gönderir. Çevrimdışı Git commit’leri ilk çevrimiçi gönderimde güncel anahtarla mühürlenir.
+- `fetch` değişiklikleri cihaz başına `refs/remotes/p2p/` altında tutar. `pull` açıkça seçilen dalı yalnızca güvenli ilerleme mümkünse uygular. Ayrışmış dalları elle birleştirin.
+- `FreshBaseline` yeni bir kök commit oluşturur. Eski yerel çalışma dizini korunur. Önceki geçmişi yeniden paylaşmamak için yeni kök üzerinden çalışmaya devam edin.
+- Sunucu kipinin yedek biçimi P2P günlüklerini kapsamaz. P2P için çok yazarlı yedekleme Faz 4B kapsamındadır.
+
 ## Geliştirme
 
 ```powershell
