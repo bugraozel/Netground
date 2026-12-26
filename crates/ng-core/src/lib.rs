@@ -366,6 +366,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
         policy: RepoPolicy,
         admin_root: &UserRootIdentity,
     ) -> Result<RepoInfo, CoreError> {
+        check_server_destination(path)?;
         let device = self
             .vault
             .load_device_identity()?
@@ -398,7 +399,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
         invite: &MemberInviteBundle,
         role: Role,
     ) -> Result<u64, CoreError> {
-        let mut state = load_repo_state(path)?;
+        let mut state = load_server_state(path)?;
         let cached_policy = state.current_policy()?;
         let invite_hash = invite.pubkey_hash();
         enforce_strict_mode(
@@ -466,7 +467,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
         path: &Path,
         target_pubkey_hash: [u8; 32],
     ) -> Result<u64, CoreError> {
-        let mut state = load_repo_state(path)?;
+        let mut state = load_server_state(path)?;
         let cached_policy = state.current_policy()?;
         enforce_strict_mode(
             &cached_policy,
@@ -546,7 +547,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
         path: &Path,
         patch: RepoPolicyPatch,
     ) -> Result<(u64, RepoPolicy), CoreError> {
-        let mut state = load_repo_state(path)?;
+        let mut state = load_server_state(path)?;
         let cached_policy = state.current_policy()?;
         enforce_strict_mode(
             &cached_policy,
@@ -600,6 +601,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
         repo_id: Uuid,
         dest_path: &Path,
     ) -> Result<PullSummary, CoreError> {
+        check_server_destination(dest_path)?;
         let (_root_public, device) = self.load_identity_keys()?;
         let epochs = self.transport.fetch_epochs(repo_id, 0).await?;
         verify_epoch_chain(repo_id, &[], &epochs)?;
@@ -661,7 +663,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
         path: &Path,
         ping_message: Option<&str>,
     ) -> Result<Option<u64>, CoreError> {
-        let state = load_repo_state(path)?;
+        let state = load_server_state(path)?;
         let cached_policy = state.current_policy()?;
         let (root_public, _device) = self.load_identity_keys()?;
 
@@ -730,7 +732,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
         ping_message: Option<String>,
         preapproved_epoch: Option<u64>,
     ) -> Result<PushReceipt, CoreError> {
-        let mut state = load_repo_state(path)?;
+        let mut state = load_server_state(path)?;
         let cached_policy = state.current_policy()?;
         let cached_epoch = state.current_epoch()?.epoch;
         let cached_already_approved = preapproved_epoch == Some(cached_epoch);
@@ -966,7 +968,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
 
     /// Fetch and cryptographically verify remote epochs, latest manifest, object packs, and social feed.
     pub async fn fetch(&self, path: &Path) -> Result<FetchSummary, CoreError> {
-        let mut state = load_repo_state(path)?;
+        let mut state = load_server_state(path)?;
         let (summary, _refs) = self.fetch_into_state(path, &mut state).await?;
         save_repo_state(path, &state)?;
         Ok(summary)
@@ -974,7 +976,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
 
     /// Fetch remote updates and check out the default remote branch into the local working tree.
     pub async fn pull(&self, path: &Path) -> Result<PullSummary, CoreError> {
-        let mut state = load_repo_state(path)?;
+        let mut state = load_server_state(path)?;
         let (summary, _refs) = self.pull_into_state(path, &mut state).await?;
         save_repo_state(path, &state)?;
         Ok(summary)
@@ -1046,7 +1048,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
         kind: SocialEventKind,
         preview: String,
     ) -> Result<u64, CoreError> {
-        let mut state = load_repo_state(path)?;
+        let mut state = load_server_state(path)?;
         let cached_policy = state.current_policy()?;
         enforce_strict_mode(
             &cached_policy,
@@ -1152,7 +1154,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
         path: &Path,
         label: &str,
     ) -> Result<SnapshotRecord, CoreError> {
-        let mut state = load_repo_state(path)?;
+        let mut state = load_server_state(path)?;
         let (_root_public, device) = self.load_identity_keys()?;
         self.sync_epochs(&mut state).await?;
         let (vcs_keys, _social_keys) =
@@ -1186,7 +1188,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
         &self,
         path: &Path,
     ) -> Result<Vec<SnapshotRecord>, CoreError> {
-        let state = load_repo_state(path)?;
+        let state = load_server_state(path)?;
         Ok(self.transport.list_snapshots(state.repo_id).await?)
     }
 
@@ -1200,7 +1202,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
         path: &Path,
         out_file: &Path,
     ) -> Result<BackupSummary, CoreError> {
-        let mut snapshot_state = load_repo_state(path)?;
+        let mut snapshot_state = load_server_state(path)?;
         let (root_public, device) = self.load_identity_keys()?;
         self.sync_epochs(&mut snapshot_state).await?;
         let (vcs_keys, social_keys) =
@@ -1726,6 +1728,25 @@ impl<T: SyncTransport> NetgroundClient<T> {
             refs,
         ))
     }
+}
+
+// The server pin and server archive describe a single linear history.
+// Never send P2P state to this transport or replace it with a server checkout.
+fn load_server_state(path: &Path) -> Result<LocalRepoState, CoreError> {
+    let state = load_repo_state(path)?;
+    if state.sync_mode != RepoSyncMode::Server {
+        return Err(CoreError::InvalidArgument(
+            "server operation unavailable for a P2P repository".into(),
+        ));
+    }
+    Ok(state)
+}
+
+fn check_server_destination(path: &Path) -> Result<(), CoreError> {
+    if repo_state_path(path).try_exists()? {
+        load_server_state(path)?;
+    }
+    Ok(())
 }
 
 fn baseline_branch_ref(
