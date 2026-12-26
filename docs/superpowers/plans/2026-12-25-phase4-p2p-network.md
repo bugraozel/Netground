@@ -14,6 +14,8 @@
 
 **Spec:** [docs/superpowers/specs/2026-12-25-netground-p2p-phase4-design.md](../specs/2026-12-25-netground-p2p-phase4-design.md)
 
+**Current continuation (2026-12-26):** Tasks 1–7 are complete at `e16a23b`; next is Sub-Phase 4D (Tasks 8–12), the product-wide usability and closed-beta gate. Task 7 remains historical; the new UX direction applies across the entire desktop app.
+
 ## Global Constraints
 
 - Pure-Rust workspace with ZERO Node.js / `node_modules` and ZERO blockchain / token / payment / license-DRM code in Phase 4A–4C (Free Community / Self-Host core stays 100% open; Pro/Managed Seed & `license.nglic` belong to Phase 5 after closed beta).
@@ -211,3 +213,60 @@ cargo build -p ng-seed
 Expected: ALL FIVE commands exit `0` with 0 warnings, and both `target/debug/ng-desktop.exe` and `target/debug/ng-seed.exe` build cleanly!
 
 - [x] **Step 5: Commit (`feat(ng-desktop): add Beginner/Expert dual-mode UI, 1-click MCP wizard, Time Machine and P2P Hub`)**
+
+---
+
+## Sub-Phase 4D — Product-wide UX Simplification & Closed Beta Gate (NEXT)
+
+**Status (2026-12-26):** Tasks 1–7 are completed; Task 7 landed on `2026-12-26-phase4c-desktop` at `e16a23b`. 250 workspace tests passed; the real Windows app opened successfully. The following tasks are unimplemented. This section supersedes the mode-specific UX requirements of Task 7 for future work, without undoing its functional implementation.
+
+**Product direction:** Discord-like learnability, not a Discord clone. One coherent everyday interface for all skill levels, including experienced developers. Prioritize what the person wants to do, not the protocol used to do it. Retain the full existing capabilities and expose technical details progressively in context. The existing Simple/Expert switch may become a persisted "Show technical details" preference; it must never be necessary to switch modes to perform normal work or resolve an error. Use the original Netground visual identity and existing Tauri/Rust architecture. No new networking, billing or cryptography stack for this phase.
+
+**Shared acceptance rules:**
+- Default navigation: named workspaces/projects, channels/activity, files/changes, members, settings. The center is the task at hand; right-hand members/details are optional, never a permanent cryptography dashboard. Descriptive labels on primary actions, icon tooltips and accessible labels; avoid multiple competing primary buttons.
+- Everyday words in both detail densities: use "Project", "Share changes", "Get updates", "History", "Invite", "Connect AI", "Backup and restore" (natural Turkish equivalents in the existing TR UI). Git/P2P/MCP/seed/epoch/hash/raw errors remain accessible under Details or relevant advanced settings; role/permission and destructive-action warnings must stay visible.
+- Every flow has a clear empty/loading/success/error/offline state, next action and recoverable input. Never display synced, verified, connected or backed-up unless the real backend confirmed that particular state; local saved and remotely shared are separate states.
+- Never weaken role checks, explicit AI grants, human approval, invite trust verification, history-sharing policy, rollback/dirty-tree safeguards, encryption, or existing Server/P2P compatibility. Never auto-approve, auto-share, silently overwrite or auto-reconfigure user software. No new cloud accounts, automatic third-party requests or telemetry.
+- Consistent light/dark/system appearance if implemented using existing local settings; keyboard navigation, logical focus, accessible labels, AA text contrast, reduced motion; at 1024×768, 1280×720 and 1920×1080 plus Windows 125/150% scaling, no clipped critical action or unintended horizontal page scroll. Preserve syntax highlighting and readable code at user zoom. Avoid generic card dashboards, decorative badges, gradients and copycat branding.
+
+### Task 8 (4D-1): Shared application shell, language and navigation
+
+**Files:** `apps/ng-desktop/ui/index.html`, `ui/src/{main.js,state.js,icons.js,command_palette.js}`, `ui/src/views/{sidebar.js,inspector.js}`, `ui/styles/{tokens.css,layout.css,components.css}`, `apps/ng-desktop/tests/ui_static_audit.rs` (paths under desktop unless otherwise noted).
+- [ ] Add failing UI regression checks for default navigation and shared everyday labels in both detail preferences, stable selected workspace and optional inspector; retain existing safety/IPC audits.
+- [ ] Redesign the workspace rail, project/channel sidebar, header and context panel as one consistent shell. Place important navigation where users expect it; persist local workspace, panel and technical-detail preferences compatibly. Provide quick search, predictable back/close, unread/activity indicators only when actual available state supports them.
+- [ ] Centralize visible copy/status and reusable accessible UI primitives as needed; preserve existing bridge signatures. Remove raw protocol terms from everyday surfaces, not from underlying data.
+- [ ] Verify both density settings show the same everyday actions, keyboard-only navigation, layout at the specified sizes, empty and disconnected states. Run desktop static/backend tests and commit.
+
+### Task 9 (4D-2): First launch, projects, invitations and team communication
+
+**Files:** `ui/src/main.js` (onboarding/create-or-clone flows), `ui/src/views/{sidebar.js,chat_view.js,p2p_view.js}`, `ui/src/{state.js,bridge.js}` only where needed; existing desktop backend tests.
+- [ ] Test a fresh isolated profile, existing profile, no network, invalid invitation, cancelled folder selection and insufficient permission before changes.
+- [ ] Replace technical onboarding with short guided steps: name/identity, Create project / Join project / Open existing project, folder picker, summary of local vs shared state. Explain recovery kit without silently skipping it. Recommend a supported personal/team connection path; keep server address, seed, node ticket and policy in contextual advanced settings. Do not promise a one-click join if admin membership or verification is still required.
+- [ ] Surface Invite from the project/member context; guide users through the actual supported identity exchange, admin verification and admission workflow. A copied ticket is not access. Provide truthful pending/connected/cannot-connect statuses and safe retry. Do not share past history by default when policy forbids it.
+- [ ] Make team chat/activity primary, with readable timestamps, sender identity, message input, update cards and simple open-change actions; never claim a sender is online or a message delivered without evidence. Keep room/project context during navigation and errors.
+- [ ] Run desktop tests and actual fresh-profile native Windows flow; record click counts and screenshots; commit. No external accounts or agent configs used in smoke tests.
+
+### Task 10 (4D-3): Files, change sharing, history and conflict recovery
+
+**Files:** `ui/src/views/{code_view.js,time_machine_view.js,inspector.js}`, `ui/src/main.js` (commit/push and conflict flows), `ui/src/state.js`, desktop backend and UI tests.
+- [ ] Reproduce dirty worktree, divergent branches, offline publish, partial sync and cancelled restore; use isolated temporary repos to assert file contents are preserved.
+- [ ] Make Files / Changes / History the everyday workflow: show local changes in useful groups, one clear "Save changes" / explicit "Share with team" flow, previews and human-readable history. Show advanced branch and diff controls on demand. Do not collapse local save and remote publication into a misleading success state.
+- [ ] Turn error resolution into clear choices: keep local work, compare, or safely restore; preview what changes, explain impact before confirmation and preserve unsaved work. Show recovery/backup where appropriate. Restore does not publish automatically.
+- [ ] Verify new/existing project, share/get updates, offline recovery, preserve local changes, Time Machine preview and confirmed restore; run relevant Rust and UI regressions, then commit.
+
+### Task 11 (4D-4): AI connections, permissions, security, backup and settings
+
+**Files:** `ui/src/views/{mcp_ai_view.js,vault_security_view.js,p2p_view.js,inspector.js}`, `ui/src/{approval_modal.js,security_popover.js,main.js}`, existing backend/IPC tests.
+- [ ] Add regressions for denied scope, missing client, failed/partial connection, revoked peer, expired approval and cancelled backup/restore; assert no automatic grant or configuration write.
+- [ ] Present AI integrations as client cards with Connect / Review permissions / Disconnect and meaningful setup status. Explain side effects and backup path before installing; distinguish installed configuration, live IPC probe and actual client availability. If a mode is unsupported (including current stdio Server-profile constraint), explain it rather than imply success.
+- [ ] Present human approval in ordinary language: who/which project, specific action, files or data affected, risk, Allow once / Deny where supported. No blanket grant by default. Offer exact technical details and audit log separately.
+- [ ] Put networking, security proofs, device management, backup, recovery kit, appearance and developer tools in categories under appropriate project settings; prominently surface security failures, access removal and incomplete backups. Never expose recovery secrets/keys in logs, clipboard by default or screenshots.
+- [ ] Test safe config fixture install/rollback, approval gates, revoked access, archive validation and restore using temporary profiles. Verify ordinary settings and advanced details remain discoverable; run desktop tests and commit.
+
+### Task 12 (4D-5): First-use usability, real network and release readiness
+
+- [ ] Conduct a no-instructions first-use session with at least 3 representative people (new AI-assisted developer, casual collaborator, experienced developer). Each should independently create/open or join a project, locate chat and files, share/receive changes, locate history and initiate a safe recovery, and find AI settings. Target all core steps completed without terminal commands or needing to switch to a different mode, at least 90% overall task completion and no critical errors. Record help requests, failed steps, time-to-first-project (target ≤2 minutes excluding network/admin delays) and iterate; targets are acceptance criteria, not measured results.
+- [ ] Test real Windows builds with two independent physical devices and accounts on same LAN and different networks; direct/relay/seed path where available, invite verification, encrypted chat, bidirectional changes, offline/reconnect, concurrent changes, revocation and recovery. Record environment and results, no production personal data or unapproved external infrastructure. If a device or network is absent, mark this gate pending; loopback alone does not pass it.
+- [ ] Review permission boundaries, threat/failure scenarios, CSP/IPC parity, file-loss prevention, truthful labels, accessibility and performance on the supported Windows sizes; verify backup v1/v2 compatibility and clean-data startup/upgrade. Keep security findings explicit, not marketing claims.
+- [ ] Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build -p ng-desktop`, `cargo build -p ng-seed`. Verify a clean install/uninstall and candidate package using isolated user data; document setup, known limitations and test evidence.
+- [ ] Only after all release gates pass, prepare closed-beta candidate and review merging to main. No public source, binary distribution, payment, or production rollout without the owner's separate decision. Phase 5 commercial work remains after closed beta.

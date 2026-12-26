@@ -216,11 +216,11 @@ Her bağlı ajan (veya MCP istemcisi) için repo bazında izin seviyesi atanır:
 2. **Sol Navigasyon Paneli (Repolar & Kanallar):**
    - **Repolar:** Açılır-kapanır (accordion) repo listesi — altında **Kod / Dosyalar**, **Commit Geçmişi**, **Değişiklik İstekleri / Diff**, **Repo Sohbeti** ve **Yedekleme Kasası** sekmeleri.
    - **Ekip Kanalları (`#`):** `#genel`, `#duyurular`, `#sistem-olaylari` gibi tamamen şifreli metin kanalları (kanal adları dahi şifreli sosyal zarf içinde taşınır; sunucu görmez).
-   - **Alt Durum Şeridi:** Kullanıcı profili, çevrimiçi/senkron durumu ve aktif **PQC (`ML-KEM-768 + ML-DSA-65`) / Epoch** göstergesi.
+   - **Alt Durum Şeridi:** Kullanıcı profili, çevrimiçi/senkron durumu ve anlaşılır bağlantı/güvenlik durumu; PQC ve epoch ayrıntıları isteğe bağlı.
 3. **Ana Çalışma Alanı (Dinamik İçerik):**
-   - **Kod Modu (GitHub):** Üstte branch/epoch seçici, dosya yolu (breadcrumb), tek tıkla kopyalanabilir repo kimliği, sade senkronizasyon barı ve **Zero-Trust Doğrulandı Rozeti**; ortada dosya ağacı + sözdizimi renklendirmeli kod/diff görüntüleyici.
-   - **Sohbet & Akış Modu (Discord):** Gerçek zamanlı şifreli `"knk güncelledim"` mesajlaşma, kod blokları, satır içi **`#a1b2c3` commit önizleme kartları**, sistem olayları (yeni üye, epoch değişimi, manifest güncellemesi) ve tek tıkla **"Fetchle & İncele"**.
-4. **Sağ Bağlam Paneli (Açılır/Kapanır):**
+   - **Kod Modu (GitHub):** Üstte dosya yolu, değişiklik/paylaşım durumu ve doğrulanmışsa anlaşılır durum etiketi; branch/epoch/repo kimliği ayrıntıları bağlamdan açılır; ortada dosya ağacı + sözdizimi renklendirmeli kod/diff görüntüleyici.
+   - **Sohbet & Akış Modu (Discord):** Gerçek zamanlı şifreli `"knk güncelledim"` mesajlaşma, kod blokları, satır içi **`#a1b2c3` commit önizleme kartları**, sistem olayları (yeni üye, epoch değişimi, manifest güncellemesi) ve tek tıkla **"Güncellemeleri al ve incele"**.
+4. **Sağ Bağlam Paneli (Varsayılan olarak ihtiyaç halinde açılır; kapatılabilir):**
    - **Sohbet Modunda:** Ekip üyeleri, roller (`Admin` / `Member` / `ReadOnly`) ve Güvenlik Numarası doğrulama durumları.
    - **Kod Modunda:** Seçili dosya/commit'in kriptografik özeti (yazarın PQC imzası `Ed25519 + ML-DSA-65`, CMT-4 `key_commitment` doğrulama durumu, epoch, `state_root_fingerprint`, zaman damgası, değişen satır sayısı).
 
@@ -231,15 +231,17 @@ Her bağlı ajan (veya MCP istemcisi) için repo bazında izin seviyesi atanır:
 - **AI & MCP Merkezi + Canlı Onay Penceresi:** Claude / Codex / Antigravity config üretimi, repo bazlı ajan izinleri, şifreli denetim günlüğü, **`ng mcp serve --transport stdio` ile yerel IPC köprüsü üzerinden canlı onay modalı** ve şeffaf bağlam önizlemeli **İnceleme & Taslak AI Paneli** (Ollama / BYOK).
 - **Görsel Estetik:** Varsayılan karanlık tema (`#0E1014`, `#161920`), sans-serif arayüz (`Inter` / `Geist` / sistem UI) + monospace kod/hash/epoch tipografisi (`JetBrains Mono` / `Geist Mono`), temiz inline SVG ikonlar, gereksiz gölge/animasyonsuz keskin native masaüstü hissi.
 
-### 8.3 Herkes İçin Kapsamlı Arayüz: Basit Mod (Yeni Başlayan / AI-Öncelikli) ↔ Uzman Modu (Faz 4C)
-Netground yalnızca ileri düzey Git/kriptografi mühendisleri için değil; **hiç kodlama bilmeden Claude, Codex veya Antigravity gibi AI ajanlarıyla yazılım geliştiren yeni başlayanlar** için de sıfır terminal gerektiren, tam entegre ve hatasız bir deneyim sunar (güvenlik ve PQC garantisinden tek taviz vermeden):
-- **Basit Mod ↔ Uzman Modu Anahtarı:**
-  - **Basit Mod (Yeni Başlayan & AI ile Geliştirme):** `epoch`, `OID`, `fast-forward`, `tree`, `CMT-4` gibi teknik jargonu gizleyip sade insan dili kullanır (**"Kaydet & Ekiple Paylaş"**, **"Güncellemeleri Al"**, **"Zaman Makinesi / Eski Sürüme Dön"**, **"Şifreli & Doğrulandı ✓"**, **"Arkadaşını Davet Et"**). Kriptografik kanıtlar istenirse 1 tıkla popover'da açılır.
-  - **Uzman Modu (Mühendis):** Tam Git dalları, commit hash'leri, unified/split diff, epoch/policy/key_commitment detayları, ayrıntılı MCP izin matrisi ve `Ctrl+K` komut paleti.
-- **Sıfır Terminal Kurulumu & Proje Şablonları:** Elle dosya yolu yazmak yerine **native klasör seçici diyalog**, hazır proje başlangıç şablonları (*Boş Proje*, *Web Sitesi*, *API / Servis*) ve tek tıkla sunucusuz P2P başlangıç.
-- **Tek Tıkla Tam AI Entegrasyonu (1-Click MCP Auto-Setup):** Kullanıcıya ham JSON/TOML kopyalattırmak yerine, kurulu **Claude / Codex / Antigravity** istemcilerini otomatik algılayıp yedek alarak kullanıcı onayıyla tek tıkla bağlayan kurulum sihirbazı + canlı `"Bağlandı ✓"` sağlık testi.
-- **AI Güvenlik Ağı & Zaman Makinesi (1-Tık Undo):** AI ajanının yaptığı dosya değişikliklerini sade özet kartlarla (*"3 dosya değişti, +42 / -8 satır"*) gösterir; kullanıcı beğenmezse tek tıkla önceki çalışan şifreli sürüme (**Zaman Makinesi**) geri dönebilir.
-- **Görsel Çakışma Çözücü & Tek-Bilet Davet:** `pull` çakışmasında korkutucu Git hata metni yerine 3 net seçenek (*"Önce Benimkileri Kaydet"*, *"Değişiklikleri Yan Yana Gör"*, *"Güvenli Geri Al"*); arkadaş daveti için tek tıkla kopyalanabilir şifreli davet bileti ve adım adım Güvenlik Kodu onay kartı.
+### 8.3 Tek, sade ürün deneyimi — herkes için (Faz 4D, 26 Aralık 2026 kararı)
+
+Netground'un tamamı Discord gibi sezgisel olmalıdır: kullanıcı önce projesini, ekibini, sohbetini ve dosyalarını görür; Git, P2P, MCP veya kriptografi protokollerini öğrenmek zorunda kalmaz. Bu bir Discord kopyası değil, Netground'un kendi marka kimliğiyle tanıdık bir çalışma düzenidir. Faz 4C Görev 7'nin işlevleri korunur. Yeni tasarım kararı önceki ayrı Basit/Uzman deneyiminin yerine geçer: tek ortak navigasyon ve akış; mevcut mod tercihi, gerekiyorsa yalnızca teknik ayrıntı yoğunluğu olarak korunabilir. Uzman kullanıcı da aynı sade gündelik ekranı kullanır; dal, diff, hash, imza, epoch ve denetim ayrıntıları bağlamında açılır. Hiçbir normal eylem mod değiştirmeyi gerektirmez.
+
+- **İlk açılış:** kısa, anlaşılır başlangıç; proje oluştur, mevcut proje aç veya davetle katıl; klasör seçici ve gerçek sonraki adım. Bağlantı türü ve teknik ayarlar gerektiğinde açıklanır. Kurtarma kiti ile kimlik doğrulama açıkça anlatılır.
+- **Günlük ekran:** sol çalışma alanları, projeler/kanallar; merkezde sohbet, dosyalar veya değişiklikler; üyeler ve ayrıntılar açılır panelde. Arama, bildirim, geçmiş ve ayarlar kolay bulunur; boş/çevrimdışı durumlar yol gösterir.
+- **Dosya ve ekip akışı:** “Değişikliklerimi kaydet”, “Ekiple paylaş”, “Güncellemeleri al”, “Geçmiş”, “Arkadaşını davet et”. Kaydedilen, paylaşılan ve doğrulanan durumlar birbirine karıştırılmaz. Çakışmada yerel çalışma korunur; karşılaştırma ve geri alma etkileri önceden gösterilir.
+- **AI bağlantısı:** AI istemcilerini anlaşılır bağlantı kartlarıyla göster; kurulum/izin kapsamı ve yedekleme açık, sonuç gerçekten doğrulanmış olmalı. Onayda hangi ajan, ne yapacak, hangi proje/dosyalar etkilenecek ve kullanıcı hangi izni veriyor görünür. İnsan onayı ve güvenlik politikasından ödün verilmez.
+- **Güvenlik ve yedekleme:** gündelik etikette anlam, gerektiğinde teknik kanıt. Riskli durumlar veya eksik bağlantılar gizlenmez. Davet bileti üyelik değildir; yetki, doğrulama ve geçmiş paylaşımı kuralları aynı kalır. Teknik ayarların taşınması güvenlik kontrollerinin kaldırılması anlamına gelmez.
+- **Tasarım:** native masaüstü hissi, tutarlı tipografi/ikon/alanlar, sade metin, net birincil aksiyon; gereksiz kart yığınları, süs rozetleri, jargon ve kopya Discord markalaması yok. Klavye, ölçekleme, kontrast ve ekran boyutu kontrolleri yayından önce zorunlu.
+- **Başarı ölçütü:** yeni kullanıcı terminal veya rehber gerekmeksizin temel görevleri tamamlar. Gerçek iki cihaz, ağ hataları, yerel veri korunumu, izinler ve kapalı beta testleri Faz 4D çıkış kapılarıdır. İlgili adımlar [Faz 4 planı — 4D Görev 8–12](../plans/2026-12-25-phase4-p2p-network.md#sub-phase-4d--product-wide-ux-simplification--closed-beta-gate-next) içinde tanımlıdır. Bu bölüm planlanan tasarımdır, tamamlanmış uygulama iddiası değildir.
 
 ---
 
@@ -287,11 +289,13 @@ Netground, kaynak kodu, commit geçmişini, kod inceleme / değişiklik istekler
 - **Faz 4B — Çevrimdışı Kör VPS Tohum Düğümü (`ng-seed`) ve Çok-Yazarlı `.ngbak` v2 *(main dalına alındı, 9f57b55)*:**
   - Tek-binary kör VPS tohum düğümü (`Allowlist` varsayılan + kota) ve çok-yazarlı P2P geçmişini koruyan sürümlü `.ngbak` v2 soğuk yedek + `v1` okuma uyumu.
 
-- **Faz 4C — `ng-desktop` Tam Kapsamlı Platform Deneyimi (Yeni Başlayan / AI-Öncelikli + Uzman Modu) & Kapalı Beta *(Görev 6 tamamlandı, Görev 7 sırada)*:**
+- **Faz 4C — `ng-desktop` Tam Kapsamlı Platform Deneyimi (Yeni Başlayan / AI-Öncelikli + Uzman Modu) & Kapalı Beta *(Görev 6–7 tamamlandı; sırada Faz 4D)*:**
   - **Basit Mod ↔ Uzman Modu** geçişi, native klasör seçici + başlangıç şablonları (sıfır terminal).
   - **Tek Tıkla MCP Otomatik Bağlama Sihirbazı** (Claude / Codex / Antigravity config dosyalarını yedekleyerek otomatik yazma + canlı bağlantı testi) ve **AI Güvenlik Ağı / Zaman Makinesi (1-Tık Geri Al)**.
-  - Sunucusuz P2P kurulumu, P2P Ağ & Seed Merkezi, çok-yazarlı dal/diff karşılaştırma, görsel çakışma çözücü ve karantina/iptal ekranları → hem yeni başlayanlarla hem ileri düzey geliştiricilerle kapalı beta.
+  - Sunucusuz P2P kurulumu, P2P Ağ & Seed Merkezi, çok-yazarlı dal/diff karşılaştırma, görsel çakışma çözücü ve karantina/iptal ekranları → Faz 4D kullanıcı deneyimi ve kapalı beta çıkış testleri.
   - *Tasarım & Plan:* [2026-12-25-netground-p2p-phase4-design.md](./2026-12-25-netground-p2p-phase4-design.md), [2026-12-25-phase4-p2p-network.md](../plans/2026-12-25-phase4-p2p-network.md)
+
+- **Faz 4D — Uygulama genelinde sade kullanıcı deneyimi ve kapalı beta doğrulaması (Görev 8–12, sırada):** Tek ortak navigasyon; sade ilk açılış/projeler/davetler, sohbet/dosyalar/değişiklikler, geçmiş/geri alma, AI izinleri ve güvenlik/ayarlar. Teknik ayrıntılar bağlamında açılır; herkes aynı anlaşılır günlük akıştan yararlanır. Gerçek iki cihaz ve ilk kullanım testleri tamamlanmadan kapalı beta hazır sayılmaz. [Uygulama planı](../plans/2026-12-25-phase4-p2p-network.md).
 
 - **Faz 5 — Pro / Team Katmanı, Managed 7/24 Kör Bulut Seed, Büyük Proje Ölçeği & Bağımsız Kripto Denetimi *(Kapalı Beta Sonrası)*:**
   - Çok-kiracılı (multi-tenant) **Managed 7/24 Kör Bulut Seed** & otomatik şifreli yedekleme servisi + kota/faturalama.

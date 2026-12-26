@@ -27,7 +27,7 @@ Sunucu başlangıç dizininde netground-server.db ve netground-blobs klasörün�
 
 ## P2P ve Seed
 
-Faz 4B ile P2P, `ng` ve `ng-seed` üzerinden kullanılabilir. Masaüstü bağlantısı Faz 4C kapsamındadır. Yeni bir profilde `ng identity init --p2p` çalıştırın, ardından `ng repo init --p2p ornek --path <proje>` ile depoyu oluşturun.
+Faz 4B ile P2P, `ng` ve `ng-seed` üzerinden kullanılabilir. Masaüstü bağlantısı Faz 4C Görev 6–7 ile uygulanmıştır; Faz 4D genel kullanım deneyimini sadeleştirecek ve kapalı beta öncesi doğrulamayı tamamlayacaktır. Yeni bir profilde `ng identity init --p2p` çalıştırın, ardından `ng repo init --p2p ornek --path <proje>` ile depoyu oluşturun.
 
 1. `ng p2p status --path <proje>` çıktısından `repo_id` ve `epoch0_hash` değerlerini alın.
 2. Seed’i `ng-seed --data-dir <seed-verisi> --bind-port 9443 --allow-repo <repo_id>:<epoch0_hash>` ile başlatın. Seed varsayılan olarak izin listesi ve kota uygular.
