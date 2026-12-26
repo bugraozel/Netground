@@ -1178,8 +1178,8 @@ fn bridge_commands_match_tauri_commands_and_handler_registration() {
     let bridge_cmds: BTreeSet<String> = key_to_cmd.values().cloned().collect();
     assert_eq!(
         bridge_cmds.len(),
-        54,
-        "expected 54 canonical bridge commands"
+        56,
+        "expected 56 canonical bridge commands"
     );
 
     let invoked_cmds: BTreeSet<String> = bridge_args.keys().cloned().collect();
@@ -1253,7 +1253,14 @@ fn shell_uses_one_vocabulary_independent_of_detail_preference() {
     let sidebar = include_str!("../ui/src/views/sidebar.js");
     let code = include_str!("../ui/src/views/code_view.js");
     assert!(!sidebar.contains("state.uiMode"));
-    assert!(!code.contains("state.uiMode"));
+    assert!(code
+        .lines()
+        .filter(|line| line.contains("state.uiMode"))
+        .all(|line| matches!(
+            line.trim(),
+            "technical.open = state.uiMode === \"expert\";"
+                | "details.open = state.uiMode === \"expert\";"
+        )));
     for name in [
         "files",
         "changes",
@@ -1267,7 +1274,7 @@ fn shell_uses_one_vocabulary_independent_of_detail_preference() {
             "missing {name}"
         );
     }
-    for name in ["getUpdates", "shareChanges"] {
+    for name in ["getUpdates", "saveChanges", "shareChanges"] {
         assert!(code.contains(&format!("LABELS.{name}")), "missing {name}");
     }
 }

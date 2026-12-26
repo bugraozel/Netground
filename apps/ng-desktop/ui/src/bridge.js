@@ -28,6 +28,8 @@ export const COMMANDS = Object.freeze({
   GET_COMMIT_HISTORY: "get_commit_history",
   GET_CRYPTO_PROOF: "get_crypto_proof",
   COMMIT_AND_PUSH: "commit_and_push",
+  SAVE_PROJECT_CHANGES: "save_project_changes",
+  PUBLISH_SAVED_CHANGES: "publish_saved_changes",
   FETCH_REPO: "fetch_repo",
   PULL_REPO: "pull_repo",
 
@@ -230,6 +232,14 @@ export function listChannels(repoId) {
 
 export function readChannelMessages(repoId, channelFilter = null) {
   return invokeCommand(COMMANDS.READ_CHANNEL_MESSAGES, { repoId, channelFilter });
+}
+
+export function saveProjectChanges(repoId, message, authorName, authorEmail) {
+  return invokeCommand(COMMANDS.SAVE_PROJECT_CHANGES, { repoId, message, authorName, authorEmail });
+}
+
+export function publishSavedChanges(repoId, expectedHead, pingMessage) {
+  return invokeCommand(COMMANDS.PUBLISH_SAVED_CHANGES, { repoId, expectedHead, pingMessage });
 }
 
 export function sendChannelMessage(repoId, channel, message) {

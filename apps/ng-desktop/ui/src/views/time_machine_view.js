@@ -4,6 +4,7 @@ import { LABELS } from "../labels.js";
  */
 
 import { createIcon } from "../icons.js";
+import { renderDiffElement } from "./code_view.js";
 
 function makeChangeCard(titleText, paths, icon, className = "") {
   const card = document.createElement("section");
@@ -53,7 +54,7 @@ function buildSummary(activeRepo, state, actions) {
   title.className = "card-title";
   title.appendChild(createIcon("shield-check", { size: 16 }));
   const titleText = document.createElement("span");
-  titleText.textContent = "AI Güvenlik Ağı: Değişiklik Özeti";
+  titleText.textContent = "Yerel değişiklikler";
   title.appendChild(titleText);
   const refresh = document.createElement("button");
   refresh.type = "button";
@@ -72,7 +73,7 @@ function buildSummary(activeRepo, state, actions) {
   if (!summary) {
     const message = document.createElement("p");
     message.className = "text-sm text-secondary";
-    message.textContent = "Çalışma ağacı özeti yüklenmedi.";
+    message.textContent = "Değişiklik özeti yükleniyor…";
     body.appendChild(message);
   } else {
     const total = new Set([
@@ -106,9 +107,12 @@ function buildSummary(activeRepo, state, actions) {
   approve.className = "btn btn-primary";
   approve.appendChild(createIcon("upload", { size: 14 }));
   const approveLabel = document.createElement("span");
-  approveLabel.textContent = LABELS.shareChanges;
+  approveLabel.textContent = LABELS.saveChanges;
   approve.appendChild(approveLabel);
-  approve.addEventListener("click", () => actions.onOpenCommitPushModal());
+  approve.disabled = !state.aiChangeSummary || !["added", "modified", "deleted", "untracked"].some(
+    key => state.aiChangeSummary[key]?.length,
+  );
+  approve.addEventListener("click", actions.onOpenSaveChanges);
   actionsRow.appendChild(approve);
   body.appendChild(actionsRow);
   card.appendChild(body);
@@ -124,7 +128,7 @@ function buildRestoreCard(activeRepo, state, actions) {
   title.className = "card-title";
   title.appendChild(createIcon("clock", { size: 16 }));
   const titleText = document.createElement("span");
-  titleText.textContent = "Zaman Makinesi";
+  titleText.textContent = LABELS.recovery;
   title.appendChild(titleText);
   head.appendChild(title);
 
@@ -133,12 +137,12 @@ function buildRestoreCard(activeRepo, state, actions) {
   const hint = document.createElement("p");
   hint.className = "text-sm text-secondary";
   hint.textContent =
-    "Geri alma, mevcut çalışma ağacını kurtarma referansı oluşturarak seçilen commit'e taşır. Devam etmeden önce hedefi doğrulayın.";
+    "Seçtiğiniz sürüm yalnızca bu cihaza uygulanır. Kaydedilmemiş değişiklikler önce yerel bir kurtarma kaydına alınır.";
   body.appendChild(hint);
 
   const select = document.createElement("select");
   select.className = "select mono";
-  select.setAttribute("aria-label", "Geri alınacak kayıtlı commit");
+  select.setAttribute("aria-label", "Geri dönülecek sürüm");
   const commits = Array.isArray(state.commitHistory) ? state.commitHistory : [];
   const olderCommits = commits.filter(
     (commit) => commit.oid && commit.oid !== state.repoStatus?.head_oid,
@@ -146,21 +150,54 @@ function buildRestoreCard(activeRepo, state, actions) {
   for (const commit of olderCommits) {
     const option = document.createElement("option");
     option.value = commit.oid;
-    option.textContent =
-      `#${commit.short_oid} · ${commit.message_summary ?? "Commit"}`;
+    option.textContent = commit.message_summary || commit.short_oid;
     select.appendChild(option);
   }
 
+  const preview = document.createElement("button");
+  preview.type = "button";
+  preview.className = "btn";
+  preview.textContent = "Sürümü önizle";
+  preview.disabled = olderCommits.length === 0;
+  const previewRegion = document.createElement("div");
+  previewRegion.className = "stack";
+  let previewTarget = null;
+  let previewRequest = 0;
   const restore = document.createElement("button");
   restore.type = "button";
   restore.className = "btn btn-danger";
-  restore.disabled = olderCommits.length === 0;
+  restore.disabled = true;
   restore.appendChild(createIcon("history", { size: 14 }));
   const restoreLabel = document.createElement("span");
   restoreLabel.textContent = "Seçilen sürüme geri dön";
   restore.appendChild(restoreLabel);
-  restore.addEventListener("click", async () => {
+  select.addEventListener("change", () => {
+    previewRequest += 1;
+    previewTarget = null;
+    restore.disabled = true;
+    previewRegion.replaceChildren();
+  });
+  preview.addEventListener("click", async () => {
+    const request = ++previewRequest;
     const target = select.value;
+    previewTarget = null;
+    restore.disabled = true;
+    previewRegion.textContent = "Önizleme yükleniyor…";
+    try {
+      const diff = await actions.previewRestore(activeRepo.repo_id, target);
+      if (request !== previewRequest) return;
+      const caption = document.createElement("p");
+      caption.textContent = diff ? "Son kayda göre uygulanacak farklar" : "Kayıtlı dosyalarda fark yok.";
+      previewRegion.replaceChildren(caption);
+      if (diff) previewRegion.append(renderDiffElement(diff));
+      previewTarget = target;
+      restore.disabled = false;
+    } catch {
+      if (request === previewRequest) previewRegion.textContent = "Önizleme alınamadı. Yeniden deneyin.";
+    }
+  });
+  restore.addEventListener("click", async () => {
+    const target = previewTarget;
     if (!target) {
       return;
     }
@@ -169,7 +206,7 @@ function buildRestoreCard(activeRepo, state, actions) {
       return;
     }
     if (!globalThis.confirm(
-      "Seçilen commit'e dönülsün mü? Mevcut çalışma ağacı kurtarma referansıyla korunacak.",
+      "Seçilen sürüm bu cihaza uygulansın mı? Kaydedilmemiş çalışma önce yerel kurtarma kaydına alınacak.",
     )) {
       return;
     }
@@ -177,14 +214,14 @@ function buildRestoreCard(activeRepo, state, actions) {
     try {
       await actions.restoreTimeMachineCommit(activeRepo.repo_id, target);
     } finally {
-      restore.disabled = false;
+      restore.disabled = previewTarget !== target;
     }
   });
-  body.append(select, restore);
+  body.append(select, preview, previewRegion, restore);
   if (olderCommits.length === 0) {
     const empty = document.createElement("div");
     empty.className = "text-xs text-muted";
-    empty.textContent = "Geri dönülebilecek eski bir commit bulunamadı.";
+    empty.textContent = "Geri dönülebilecek eski bir sürüm yok.";
     body.appendChild(empty);
   }
   card.append(head, body);

@@ -413,6 +413,38 @@ pub async fn commit_and_push(
 }
 
 #[tauri::command]
+pub async fn save_project_changes(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    message: String,
+    author_name: String,
+    author_email: String,
+) -> Result<String, String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .save_project_changes(repo_id, &message, &author_name, &author_email)
+            .await
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn publish_saved_changes(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    expected_head: String,
+    ping_message: Option<String>,
+) -> Result<CommitAndPushResult, String> {
+    let backend = state.backend()?;
+    backend
+        .publish_saved_changes(repo_id, &expected_head, ping_message)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
 pub async fn fetch_repo(state: State<'_, AppState>, repo_id: Uuid) -> Result<FetchView, String> {
     let backend = state.backend()?;
     backend.fetch_repo(repo_id).await.map_err(err_str)

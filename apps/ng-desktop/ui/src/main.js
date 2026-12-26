@@ -11,7 +11,7 @@ import {
   addP2pPeer,
   cloneRepo,
   cloneRepoP2p,
-  commitAndPush,
+  publishSavedChanges,
   createProjectFromTemplate,
   createSnapshot,
   detectAndInstallMcpClient,
@@ -53,6 +53,7 @@ import {
   revokeMember,
   removeP2pPeer,
   restoreTimeMachineCommit,
+  saveProjectChanges,
   searchPalette,
   sendChannelMessage,
   sendCommitPing,
@@ -348,7 +349,9 @@ function openActionModal({ title, icon = "folder", wide = false, buildBody }) {
 
   const body = document.createElement("div");
   body.className = "modal-body";
-  buildBody(body, () => closeActionModal());
+  buildBody(body, () => {
+    if (backdrop.isConnected) closeActionModal();
+  });
 
   dialog.append(header, body);
   backdrop.appendChild(dialog);
@@ -682,8 +685,7 @@ function openConflictResolver(err) {
   detail.setAttribute("role", "status");
   detail.appendChild(createIcon("alert-triangle", { size: 15 }));
   const text = document.createElement("span");
-  text.textContent =
-    `Pull durduruldu ve yerel dosyalarınız korundu. Ayrıntı: ${errMessage(err)}`;
+  text.textContent = "Güncellemeler uygulanamadı. Yerel dosyalarınız korundu.";
   detail.appendChild(text);
 
   openActionModal({
@@ -700,130 +702,164 @@ function openConflictResolver(err) {
       const save = document.createElement("button");
       save.type = "button";
       save.className = "btn btn-primary";
-      save.textContent = "Önce Benimkileri Kaydet";
+      save.textContent = LABELS.saveChanges;
+      save.disabled = !["added", "modified", "deleted", "untracked"].some(
+        key => store.getState().repoStatus?.[key]?.length,
+      );
       save.addEventListener("click", () => {
         close();
-        actions.onOpenCommitPushModal();
+        actions.onOpenSaveChanges();
       });
 
       const compare = document.createElement("button");
       compare.type = "button";
       compare.className = "btn";
-      compare.textContent = "Farkları Karşılaştır";
+      compare.textContent = "Yerel değişiklikleri gör";
       compare.addEventListener("click", () => {
         close();
-        actions.onSwitchCodeTab("diff");
+        actions.onNavigateMode("code", "diff");
       });
 
       const restore = document.createElement("button");
       restore.type = "button";
-      restore.className = "btn btn-danger";
-      restore.textContent = "Güvenli Geri Al";
+      restore.className = "btn";
+      restore.textContent = "Geri alma seçenekleri";
       restore.addEventListener("click", () => {
         close();
         actions.onNavigateMode("time-machine");
       });
 
-      choices.append(save, compare, restore);
-      body.append(detail, description, choices);
+      const keep = document.createElement("button");
+      keep.type = "button";
+      keep.className = "btn";
+      keep.textContent = "Yerel çalışmayı koru";
+      keep.addEventListener("click", close);
+      const diagnostics = document.createElement("details");
+      const summary = document.createElement("summary");
+      const reason = document.createElement("p");
+      summary.textContent = "Çakışma ayrıntıları";
+      reason.textContent = errMessage(err);
+      diagnostics.append(summary, reason);
+      choices.append(keep, save, compare, restore);
+      body.append(detail, description, choices, diagnostics);
     },
   });
 }
 
-function openCommitPushModal() {
+function openProjectChangesModal(saveLocally = false) {
   const activeRepo = store.selectActiveRepo();
-  if (!activeRepo) {
-    return;
-  }
+  if (!activeRepo) return;
+  const state = store.getState();
+  const status = state.repoStatus;
+  const head = status?.head_oid;
+  const label = saveLocally ? LABELS.saveChanges : LABELS.shareChanges;
 
   openActionModal({
-    title: `Commit & Push — ${activeRepo.repo_name}`,
-    icon: "upload",
+    title: `${label} — ${activeRepo.repo_name}`,
+    icon: saveLocally ? "history" : "upload",
     buildBody(body, close) {
       const form = document.createElement("form");
       form.className = "stack";
+      const guide = document.createElement("p");
+      guide.textContent = saveLocally
+        ? "Bu kayıt bu cihazda kalır. Ekibinize göndermek için daha sonra paylaşabilirsiniz."
+        : "Bu işlem projenin paylaşım politikasına göre kayıtlı geçmişi gönderir. Yalnızca kayıtlı dosya sürümleri gönderilir.";
+      form.append(guide);
 
-      const msgField = document.createElement("div");
-      msgField.className = "field";
-      const mLbl = document.createElement("label");
-      mLbl.className = "field-label";
-      mLbl.htmlFor = "commit-msg-input";
-      mLbl.textContent = "Commit Mesajı";
-      const msgInput = document.createElement("input");
-      msgInput.id = "commit-msg-input";
-      msgInput.type = "text";
-      msgInput.className = "input";
-      msgInput.placeholder = "Değişikliği özetleyen commit mesajı";
-      msgField.append(mLbl, msgInput);
+      const messageLabel = document.createElement("label");
+      messageLabel.htmlFor = "project-change-message";
+      messageLabel.textContent = saveLocally ? "Değişiklik özeti" : "Ekip sohbetine not (isteğe bağlı)";
+      const message = document.createElement("input");
+      message.id = messageLabel.htmlFor;
+      message.className = "input";
+      message.required = saveLocally;
+      form.append(messageLabel, message);
 
-      const authorGrid = document.createElement("div");
-      authorGrid.className = "form-grid";
-      const nameInput = document.createElement("input");
-      nameInput.type = "text";
-      nameInput.className = "input";
-      nameInput.placeholder = "Yazar adı";
-      nameInput.value = store.getState().identity?.short_fingerprint || "Netground Kullanıcısı";
-      nameInput.required = true;
+      const name = document.createElement("input");
+      const email = document.createElement("input");
+      if (saveLocally) {
+        const details = document.createElement("details");
+        const summary = document.createElement("summary");
+        summary.textContent = "Yazar bilgileri";
+        name.className = email.className = "input";
+        name.setAttribute("aria-label", "Yazar adı");
+        name.value = state.identity?.short_fingerprint || "Netground Kullanıcısı";
+        email.type = "email";
+        email.setAttribute("aria-label", "Yazar e-postası");
+        email.value = "dev@netground.local";
+        details.append(summary, name, email);
+        form.append(details);
+      } else {
+        const last = state.commitHistory.find(commit => commit.oid === head);
+        const preview = document.createElement("p");
+        preview.textContent = head
+          ? `Son kayıt: ${last?.message_summary || head.slice(0, 8)}`
+          : "Paylaşmak için önce değişikliklerinizi kaydedin.";
+        form.prepend(preview);
+      }
 
-      const emailInput = document.createElement("input");
-      emailInput.type = "email";
-      emailInput.className = "input";
-      emailInput.placeholder = "yazar@netground.local";
-      emailInput.value = "dev@netground.local";
-      emailInput.required = true;
-      authorGrid.append(nameInput, emailInput);
-
-      const pingField = document.createElement("div");
-      pingField.className = "field";
-      const pLbl = document.createElement("label");
-      pLbl.className = "field-label";
-      pLbl.htmlFor = "commit-ping-input";
-      pLbl.textContent = "İsteğe Bağlı Ekip Pingi";
-      const pingInput = document.createElement("input");
-      pingInput.id = "commit-ping-input";
-      pingInput.type = "text";
-      pingInput.className = "input";
-      pingInput.placeholder = "Örn. knk güncelledim";
-      pingField.append(pLbl, pingInput);
-
-      const submitBtn = document.createElement("button");
-      submitBtn.type = "submit";
-      submitBtn.className = "btn btn-primary";
-      submitBtn.textContent = "İmzala ve Push Et";
-
-      form.append(msgField, authorGrid, pingField, submitBtn);
-      form.addEventListener("submit", async (event) => {
+      const error = document.createElement("div");
+      error.setAttribute("role", "alert");
+      error.hidden = true;
+      function showError(text, raw) {
+        error.textContent = text;
+        error.hidden = false;
+        const details = document.createElement("details");
+        const summary = document.createElement("summary");
+        const detailText = document.createElement("p");
+        summary.textContent = "Hata ayrıntıları";
+        detailText.textContent = raw;
+        details.append(summary, detailText);
+        error.append(details);
+      }
+      const submit = document.createElement("button");
+      submit.type = "submit";
+      submit.className = "btn btn-primary";
+      submit.textContent = label;
+      submit.disabled = !saveLocally && !head;
+      form.append(error, submit);
+      form.addEventListener("submit", async event => {
         event.preventDefault();
-        submitBtn.disabled = true;
-        store.setState({ syncing: true, syncLabel: "İmzalanıp gönderiliyor..." });
+        if (submit.disabled || store.getState().syncing) return;
+        const description = message.value.trim();
+        if (saveLocally && (!description || !name.value.trim() || !email.value.trim())) {
+          error.hidden = false;
+          error.textContent = "Özeti ve yazar bilgilerini doldurun.";
+          return;
+        }
+        submit.disabled = true;
+        error.hidden = true;
+        store.setState({ syncing: true, syncLabel: saveLocally ? "Kaydediliyor…" : "Paylaşım hazırlanıyor…" });
         try {
-          const result = await commitAndPush({
-            repoId: activeRepo.repo_id,
-            commitMessage: msgInput.value.trim(),
-            authorName: nameInput.value.trim(),
-            authorEmail: emailInput.value.trim(),
-            paths: null,
-            pingMessage: pingInput.value.trim() || null,
-          });
-          store.pushToast({
-            kind: "success",
-            message: `Push tamamlandı: #${String(result.commit_oid).slice(0, 8)} (Manifest #${result.receipt.manifest_seq})`,
-          });
+          if (saveLocally) {
+            await saveProjectChanges(activeRepo.repo_id, description, name.value.trim(), email.value.trim());
+            store.pushToast({ kind: "success", message: "Değişiklikler bu cihaza kaydedildi." });
+          } else {
+            const result = await publishSavedChanges(activeRepo.repo_id, head, description || null);
+            const warnings = result.warnings ?? [];
+            if (warnings.length) {
+              if (result.receipt?.ping_seq != null) message.value = "";
+              showError("Paylaşım bazı bağlantılarda tamamlanamadı. Kayıt bu cihazda duruyor.", warnings.join("\n"));
+              return;
+            } else if (activeRepo.sync_mode === "P2p") {
+              store.pushToast({ kind: "info", message: "Kayıt paylaşım için hazır. Ekip cihazlarına ulaşma durumu henüz doğrulanmadı." });
+            } else {
+              store.pushToast({ kind: "success", message: "Kayıt proje sunucusuna gönderildi." });
+            }
+          }
           close();
-          await refreshOverview(activeRepo.repo_id);
+          if (store.getState().activeRepoId === activeRepo.repo_id) await refreshOverview(activeRepo.repo_id);
         } catch (err) {
-          store.pushToast({ kind: "error", message: errMessage(err) });
+          showError(saveLocally ? "Yerel kayıt tamamlanamadı." : "Paylaşım doğrulanamadı. Kayıt bu cihazda duruyor.", errMessage(err));
         } finally {
           store.setState({ syncing: false, syncLabel: "Hazır" });
-          submitBtn.disabled = false;
+          submit.disabled = false;
         }
       });
-
-      body.appendChild(form);
+      body.append(form);
     },
   });
 }
-
 function renderOnboardingView(container, state) {
   const wrap = document.createElement("div");
   wrap.className = "onboarding-wrap";
@@ -1746,7 +1782,7 @@ const actions = {
         kind: "success",
         message:
           `Geri alma tamamlandı. ${result.updated_files} dosya güncellendi, ` +
-          `${result.removed_files} dosya kaldırıldı; önceki durum kurtarma referansında korundu.`,
+          `${result.removed_files} dosya kaldırıldı. Bu işlem yalnızca bu cihazda yapıldı.`,
       });
       await refreshOverview(repoId);
       await actions.getAiChangeSummary(repoId);
@@ -1756,8 +1792,14 @@ const actions = {
       return null;
     }
   },
+  previewRestore(repoId, commitOid) {
+    return getRepoDiff(repoId, null, commitOid);
+  },
+  onOpenSaveChanges() {
+    openProjectChangesModal(true);
+  },
   onOpenCommitPushModal() {
-    openCommitPushModal();
+    openProjectChangesModal();
   },
   onToggleInspector() {
     if (!store.selectActiveRepo()) return;
@@ -1802,6 +1844,8 @@ const actions = {
       await actions.onRefreshSnapshots();
     } else if (!switching && mode === "chat") {
       await actions.onSelectChannel(store.getState().activeChannel);
+    } else if (!switching && mode === "code" && codeTab === "diff") {
+      await actions.onClearCommitView();
     }
   },
   async onNavigateMode(mode, codeTab = null) {
@@ -1816,6 +1860,8 @@ const actions = {
       await actions.onRefreshSnapshots();
     } else if (mode === "p2p") {
       await loadP2pHubData();
+    } else if (mode === "code" && codeTab === "diff") {
+      await actions.onClearCommitView();
     } else if (mode === "time-machine") {
       const repoId = store.getState().activeRepoId;
       if (repoId) {
@@ -1825,15 +1871,7 @@ const actions = {
   },
   async onSwitchCodeTab(tab) {
     store.setState({ activeCodeTab: tab });
-    const activeRepo = store.selectActiveRepo();
-    if (activeRepo && tab === "diff" && !store.getState().selectedCommitOid) {
-      try {
-        const diff = await getRepoDiff(activeRepo.repo_id, null, null);
-        store.setState({ repoDiff: diff });
-      } catch (err) {
-        store.pushToast({ kind: "error", message: errMessage(err) });
-      }
-    }
+    if (tab === "diff") await actions.onClearCommitView();
   },
   async onSelectFile(relPath) {
     const activeRepo = store.selectActiveRepo();
@@ -1942,9 +1980,10 @@ const actions = {
     const pSeq = ++commitProofSeq;
     const repoId = activeRepo.repo_id;
     try {
-      const [diff, proof] = await Promise.all([
+      const [diff, proof, status] = await Promise.all([
         getRepoDiff(repoId, null, null),
         getCryptoProof(repoId, null),
+        getRepoStatus(repoId),
       ]);
       if (
         seq !== commitDiffSeq ||
@@ -1953,7 +1992,7 @@ const actions = {
       ) {
         return;
       }
-      store.setState({ selectedCommitOid: null, repoDiff: diff, cryptoProof: proof });
+      store.setState({ selectedCommitOid: null, repoDiff: diff, cryptoProof: proof, repoStatus: status });
       if (store.getState().selectedFilePath) {
         await loadFilePreview(repoId, store.getState().selectedFilePath, null);
       }
@@ -1972,10 +2011,9 @@ const actions = {
     store.setState({ syncing: true, syncLabel: "Güncellemeler alınıyor…" });
     try {
       const res = await fetchRepo(activeRepo.repo_id);
-      store.pushToast({
-        kind: "success",
-        message: `Güncellemeler alındı (${res.new_social_events} yeni ekip etkinliği).`,
-      });
+      store.pushToast(res.warnings?.length
+        ? { kind: "warning", message: "Bazı ekip bağlantıları yanıt vermedi. Yalnızca alınabilen güncellemeler gösteriliyor." }
+        : { kind: "info", message: `Güncelleme kontrolü tamamlandı (${res.new_social_events} yeni ekip etkinliği).` });
       await loadRepoData(activeRepo.repo_id);
     } catch (err) {
       store.pushToast({ kind: "error", message: errMessage(err) });
@@ -1993,8 +2031,12 @@ const actions = {
     }
     store.setState({ syncing: true, syncLabel: "Güncellemeler uygulanıyor…" });
     try {
-      await pullRepo(activeRepo.repo_id);
-      store.pushToast({ kind: "success", message: "Güncellemeler proje dosyalarına uygulandı." });
+      const result = await pullRepo(activeRepo.repo_id);
+      store.pushToast(result.fetch?.warnings?.length
+        ? { kind: "warning", message: "Bazı ekip bağlantıları yanıt vermedi. Yalnızca alınabilen değişiklikler uygulandı." }
+        : { kind: "info", message: result.checked_out_commit
+          ? "Alınan sürüm proje dosyalarına uygulandı."
+          : "Uygulanacak yeni bir sürüm bulunamadı." });
       await refreshOverview(activeRepo.repo_id);
     } catch (err) {
       if (isPullConflictError(err)) {

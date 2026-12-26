@@ -369,6 +369,8 @@ fn main() {
             tauri_commands::get_commit_history,
             tauri_commands::get_crypto_proof,
             tauri_commands::commit_and_push,
+            tauri_commands::save_project_changes,
+            tauri_commands::publish_saved_changes,
             tauri_commands::fetch_repo,
             tauri_commands::pull_repo,
             tauri_commands::list_channels,

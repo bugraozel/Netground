@@ -254,9 +254,11 @@ Expected: ALL FIVE commands exit `0` with 0 warnings, and both `target/debug/ng-
 
 **Files:** `ui/src/views/{code_view.js,time_machine_view.js,inspector.js}`, `ui/src/main.js` (commit/push and conflict flows), `ui/src/state.js`, desktop backend and UI tests.
 - [ ] Reproduce dirty worktree, divergent branches, offline publish, partial sync and cancelled restore; use isolated temporary repos to assert file contents are preserved.
-- [ ] Make Files / Changes / History the everyday workflow: show local changes in useful groups, one clear "Save changes" / explicit "Share with team" flow, previews and human-readable history. Show advanced branch and diff controls on demand. Do not collapse local save and remote publication into a misleading success state.
-- [ ] Turn error resolution into clear choices: keep local work, compare, or safely restore; preview what changes, explain impact before confirmation and preserve unsaved work. Show recovery/backup where appropriate. Restore does not publish automatically.
+- [x] Make Files / Changes / History the everyday workflow: show local changes in useful groups, one clear "Save changes" / explicit "Share with team" flow, previews and human-readable history. Show advanced branch and diff controls on demand. Do not collapse local save and remote publication into a misleading success state.
+- [x] Turn error resolution into clear choices: keep local work, compare, or safely restore; preview what changes, explain impact before confirmation and preserve unsaved work. Show recovery/backup where appropriate. Restore does not publish automatically.
 - [ ] Verify new/existing project, share/get updates, offline recovery, preserve local changes, Time Machine preview and confirmed restore; run relevant Rust and UI regressions, then commit.
+
+**Evidence:** 14 desktop backend tests and 16 static UI audits passed. The isolated Windows WebView2 run passed local save, explicit share, retaining later edits, preview, and cancelling or confirming restore. The isolated core test covered dirty and divergent histories without changing worktree files. The saved-version integration test checks stale selection and verifies the local-only save writes no publication manifest. Direct offline and partial-sync UI scenarios remain open.
 
 ### Task 11 (4D-4): AI connections, permissions, security, backup and settings
 

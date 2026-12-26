@@ -580,11 +580,8 @@ impl DesktopBackend {
     pub(super) async fn commit_and_push_p2p(
         &self,
         path: &Path,
-        message: &str,
-        author: &str,
-        email: &str,
-        paths: Option<&[String]>,
         ping: Option<String>,
+        prepare: impl FnOnce() -> Result<(String, u32), ng_vcs::VcsError> + Send + 'static,
     ) -> Result<CommitAndPushResult, DesktopBackendError> {
         let _guard = self.p2p.operations.lock().await;
         let client = self.p2p_client().await?;
@@ -594,26 +591,8 @@ impl DesktopBackend {
             .exchange_with_peers(&client, &state, false)
             .await
             .unwrap_or_else(|error| vec![error.to_string()]);
-        let worktree = path.to_owned();
-        let message = message.to_owned();
-        let author = author.to_owned();
-        let email = email.to_owned();
-        let paths = paths.map(<[String]>::to_vec);
         let ((commit_oid, changed_files_count), manifest_seq) = client
-            .prepare_and_push_local(path, ping.clone(), move || {
-                let status = inspect_repo_status(&worktree)?;
-                if is_status_dirty(&status) {
-                    Ok(create_worktree_commit(
-                        &worktree,
-                        &message,
-                        &author,
-                        &email,
-                        paths.as_deref(),
-                    )?)
-                } else {
-                    Ok((status.head_oid.unwrap_or_default(), 0))
-                }
-            })
+            .prepare_and_push_local(path, ping.clone(), move || Ok(prepare()?))
             .await?;
         let ping_seq = if let Some(message) = ping.filter(|message| !message.trim().is_empty()) {
             let event = if commit_oid.is_empty() {
@@ -658,6 +637,16 @@ impl DesktopBackend {
             },
             warnings,
         })
+    }
+
+    pub(super) async fn preflight_p2p_local_save(
+        &self,
+        path: &Path,
+    ) -> Result<(), DesktopBackendError> {
+        let _guard = self.p2p.operations.lock().await;
+        let client = self.p2p_client().await?;
+        client.preflight_local_write(path).await?;
+        Ok(())
     }
 
     pub(super) async fn invite_p2p(

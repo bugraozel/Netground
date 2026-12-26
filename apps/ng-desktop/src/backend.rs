@@ -624,31 +624,89 @@ impl DesktopBackend {
             ));
         }
 
-        if is_p2p(&repo_path)? {
+        let worktree = repo_path.clone();
+        let message = commit_message.to_owned();
+        let name = author_name.to_owned();
+        let email = author_email.to_owned();
+        let paths = paths.map(<[String]>::to_vec);
+        self.publish_project(&repo_path, ping_message, move || {
+            let status = inspect_repo_status(&worktree)?;
+            if is_status_dirty(&status) {
+                create_worktree_commit(&worktree, &message, &name, &email, paths.as_deref())
+            } else {
+                Ok((status.head_oid.unwrap_or_default(), 0))
+            }
+        })
+        .await
+    }
+
+    pub async fn save_project_changes(
+        &self,
+        repo_id: Uuid,
+        message: &str,
+        author: &str,
+        email: &str,
+    ) -> Result<String, DesktopBackendError> {
+        let _worktree = self.worktree_write.lock().await;
+        let path = self.resolve_repo_path(repo_id)?;
+        if message.trim().is_empty() || !is_status_dirty(&inspect_repo_status(&path)?) {
+            return Err(DesktopBackendError::InvalidArgument(
+                "a summary and unsaved changes are required".into(),
+            ));
+        }
+        if is_p2p(&path)? {
+            self.preflight_p2p_local_save(&path).await?;
+        } else {
+            self.build_authenticated_client()
+                .await?
+                .preflight_push(&path, None)
+                .await?;
+        }
+        let (oid, _) = create_worktree_commit(&path, message, author, email, None)?;
+        Ok(oid)
+    }
+
+    pub async fn publish_saved_changes(
+        &self,
+        repo_id: Uuid,
+        expected_head: &str,
+        ping_message: Option<String>,
+    ) -> Result<CommitAndPushResult, DesktopBackendError> {
+        let _worktree = self.worktree_write.lock().await;
+        let path = self.resolve_repo_path(repo_id)?;
+        let worktree = path.clone();
+        let expected_head = expected_head.to_owned();
+        self.publish_project(&path, ping_message, move || {
+            let current = inspect_repo_status(&worktree)?.head_oid;
+            if current.as_deref() != Some(expected_head.as_str()) {
+                return Err(ng_vcs::VcsError::Git(
+                    "saved version changed; review again".into(),
+                ));
+            }
+            Ok((expected_head, 0))
+        })
+        .await
+    }
+
+    async fn publish_project(
+        &self,
+        repo_path: &Path,
+        ping_message: Option<String>,
+        prepare: impl FnOnce() -> Result<(String, u32), ng_vcs::VcsError> + Send + 'static,
+    ) -> Result<CommitAndPushResult, DesktopBackendError> {
+        if is_p2p(repo_path)? {
             return self
-                .commit_and_push_p2p(
-                    &repo_path,
-                    commit_message,
-                    author_name,
-                    author_email,
-                    paths,
-                    ping_message,
-                )
+                .commit_and_push_p2p(repo_path, ping_message, prepare)
                 .await;
         }
         let client = self.build_authenticated_client().await?;
         let preapproved_epoch = client
-            .preflight_push(&repo_path, ping_message.as_deref())
+            .preflight_push(repo_path, ping_message.as_deref())
             .await?;
-
-        let (commit_oid, changed_files_count) = if is_dirty {
-            create_worktree_commit(&repo_path, commit_message, author_name, author_email, paths)?
-        } else {
-            (status.head_oid.unwrap_or_default(), 0)
-        };
+        let (commit_oid, changed_files_count) = prepare()?;
 
         let receipt = client
-            .push_after_preflight(&repo_path, ping_message, preapproved_epoch)
+            .push_after_preflight(repo_path, ping_message, preapproved_epoch)
             .await?;
         Ok(CommitAndPushResult {
             commit_oid,

@@ -1588,6 +1588,47 @@ fn offline_project_templates_preserve_existing_files() {
 }
 
 #[tokio::test]
+async fn local_save_and_explicit_share_preserve_new_unsaved_edits() {
+    let temp = TempDir::new().unwrap();
+    let (backend, _) = make_backend(temp.path().join("state"));
+    backend.init_identity_p2p().await.unwrap();
+    let path = temp.path().join("repo");
+    let project = backend
+        .init_repo_p2p(&path, "local saves", default_full_policy())
+        .await
+        .unwrap();
+    let file = path.join("app.txt");
+    std::fs::write(&file, "saved contents\n").unwrap();
+    let oid = backend
+        .save_project_changes(project.repo_id, "First version", "Tester", "test@localhost")
+        .await
+        .unwrap();
+    assert!(load_repo_state(&path).unwrap().latest_manifest.is_none());
+
+    std::fs::write(&file, "unsaved edit\n").unwrap();
+    assert!(backend
+        .publish_saved_changes(project.repo_id, &"0".repeat(oid.len()), None)
+        .await
+        .is_err());
+    assert!(load_repo_state(&path).unwrap().latest_manifest.is_none());
+    let result = backend
+        .publish_saved_changes(project.repo_id, &oid, None)
+        .await
+        .unwrap();
+    assert_eq!(result.commit_oid, oid);
+    assert_eq!(result.changed_files_count, 0);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "unsaved edit\n");
+    assert_eq!(
+        backend
+            .get_ai_change_summary(project.repo_id)
+            .unwrap()
+            .modified,
+        ["app.txt"]
+    );
+    backend.shutdown_p2p().await.unwrap();
+}
+
+#[tokio::test]
 async fn time_machine_previews_and_restores_tracked_ai_edits() {
     let temp = TempDir::new().unwrap();
     let (backend, _) = make_backend(temp.path().join("state"));
