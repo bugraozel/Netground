@@ -26,6 +26,17 @@ impl PinningPolicy {
             max_total_bytes: 2 << 30,
         }
     }
+
+    /// Restore quota aligned with [`ng_core::backup::COLD_BACKUP_V2_LIMIT`] so any valid
+    /// `.ngbak` v2 archive up to the format cap can be restored without hitting `Quota`.
+    pub fn for_v2_restore() -> Self {
+        let max_repo_bytes = ng_core::backup::COLD_BACKUP_V2_LIMIT as u64;
+        Self::OpenWithQuota {
+            max_repos: 64,
+            max_repo_bytes,
+            max_total_bytes: (2 << 30).max(max_repo_bytes),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]

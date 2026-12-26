@@ -254,6 +254,30 @@ impl P2pClient {
         let mut s = self.refresh(p, Some(t)).await?;
         self.materialize(p, &mut s).await
     }
+    /// Materialize remote tracking refs solely from the local P2P store.
+    pub async fn materialize_local(&self, p: &Path) -> P2pResult<Refs> {
+        let mut s = self.refresh(p, None).await?;
+        self.materialize(p, &mut s).await
+    }
+    /// Materialize locally and safely check out `remote` without performing network RPCs.
+    pub async fn checkout_remote_ref(
+        &self,
+        p: &Path,
+        remote: &str,
+    ) -> P2pResult<SafeCheckoutOutcome> {
+        let refs = self.materialize_local(p).await?;
+        if !refs.contains_key(remote) {
+            return Err(P2pError::NotFound);
+        }
+        Ok(checkout_ref_safely(
+            p,
+            remote,
+            SafeCheckoutOptions {
+                allow_unborn_head: true,
+                ..Default::default()
+            },
+        )?)
+    }
     pub async fn pull(
         &self,
         p: &Path,
@@ -530,7 +554,18 @@ impl P2pClient {
         invite: &MemberInviteBundle,
         role: Role,
     ) -> P2pResult<u64> {
-        self.rotate(p, Change::Invite(invite, role)).await
+        self.invite_member_with_options(p, invite, role, false)
+            .await
+    }
+    pub async fn invite_member_with_options(
+        &self,
+        p: &Path,
+        invite: &MemberInviteBundle,
+        role: Role,
+        grant_social_history: bool,
+    ) -> P2pResult<u64> {
+        self.rotate(p, Change::Invite(invite, role, grant_social_history))
+            .await
     }
     pub async fn revoke_member(&self, p: &Path, hash: Hash) -> P2pResult<u64> {
         self.rotate(p, Change::Revoke(hash)).await
@@ -548,10 +583,17 @@ impl P2pClient {
         }
         let mut members = old.members.clone();
         let mut policy = old.policy;
+        let mut grant_invitee = None;
         let summary = match change {
-            Change::Invite(bundle, role) => {
+            Change::Invite(bundle, role, grant_social_history) => {
                 if old.member_role(&bundle.pubkey_hash()).is_some() {
                     return Err(invalid("member already exists"));
+                }
+                if grant_social_history {
+                    if policy.social_history != SocialHistoryPolicy::Full {
+                        return Err(invalid("grant_social_history requires social history full"));
+                    }
+                    grant_invitee = Some(bundle.pubkey_hash());
                 }
                 members.push(bundle.to_member_entry(role));
                 format!("invite {:?} as {role:?}", bundle.pubkey_hash())
@@ -576,12 +618,15 @@ impl P2pClient {
             },
         )
         .await?;
-        let grant: Vec<_> = old
+        let mut grant: Vec<_> = old
             .members
             .iter()
             .filter(|m| members.contains(m))
             .map(|m| m.user_pubkey_hash)
             .collect();
+        if let Some(invitee) = grant_invitee {
+            grant.push(invitee);
+        }
         let (vcs, soc) = self.keys(&s)?;
         let fresh = policy.code_history == CodeHistoryPolicy::FreshBaseline;
         if fresh {
@@ -636,7 +681,7 @@ impl P2pClient {
     }
 }
 enum Change<'a> {
-    Invite(&'a MemberInviteBundle, Role),
+    Invite(&'a MemberInviteBundle, Role, bool),
     Revoke(Hash),
     Policy(RepoPolicy),
 }

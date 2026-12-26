@@ -131,6 +131,72 @@ async fn offline_clone_multi_writer_backup_and_tampering() -> P2pResult<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn restore_validates_dest_before_opening_store_and_bounds_write() -> P2pResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let p = tmp.path();
+    let v: Arc<dyn SecretVault> = Arc::new(MemoryVault::new());
+    let (_, root) = init_identity_local(&v, &p.join("a"))?;
+    let a = user(&p.join("a"), v).await?;
+    let repo_dir = p.join("repo");
+    let id = a
+        .init_repo(&repo_dir, "bounded", RepoPolicy::default(), None)
+        .await?;
+    let archive_path = p.join("ok.ngbak");
+    a.export_cold_backup_v2(&repo_dir, &archive_path).await?;
+    let archive = ng_core::backup::ColdBackupArchiveV2::read(&archive_path)?;
+    // Bounded write refuses to exceed limit and never writes partial output.
+    let too_small = p.join("too_small.ngbak");
+    let signing = ng_crypto::DeviceIdentity::generate();
+    assert!(archive
+        .write_with_limit(&too_small, &signing.signing, 64)
+        .is_err());
+    assert!(!too_small.exists());
+    // Bounded read refuses files exceeding limit and truncated headers.
+    assert!(ng_core::backup::ColdBackupArchiveV2::read_with_limit(&archive_path, 64).is_err());
+    let tiny = p.join("tiny.ngbak");
+    fs::write(&tiny, b"NGBAK")?;
+    assert!(ng_core::backup::ColdBackupArchiveV2::read(&tiny).is_err());
+    // Restore quota accommodates COLD_BACKUP_V2_LIMIT.
+    let PinningPolicy::OpenWithQuota { max_repo_bytes, .. } = PinningPolicy::for_v2_restore()
+    else {
+        panic!("expected OpenWithQuota");
+    };
+    assert!(max_repo_bytes >= ng_core::backup::COLD_BACKUP_V2_LIMIT as u64);
+    // Reject non-empty directory and regular file before creating p2p.sqlite in state_dir.
+    let kit = ng_crypto::RecoveryKit::seal(&root, "pass")?;
+    let state_dir = p.join("never-opened");
+    let file_dest = p.join("existing-file");
+    fs::write(&file_dest, b"keep")?;
+    assert!(restore_cold_backup_v2_with_kit(
+        &archive_path,
+        &file_dest,
+        &state_dir,
+        &kit,
+        "pass",
+        &AllowAllGate,
+    )
+    .await
+    .is_err());
+    assert!(!state_dir.join("p2p.sqlite").exists());
+    let nonempty = p.join("nonempty");
+    fs::create_dir_all(&nonempty)?;
+    fs::write(nonempty.join("keep"), b"data")?;
+    assert!(restore_cold_backup_v2_with_kit(
+        &archive_path,
+        &nonempty,
+        &state_dir,
+        &kit,
+        "pass",
+        &AllowAllGate,
+    )
+    .await
+    .is_err());
+    assert!(!state_dir.join("p2p.sqlite").exists());
+    assert_eq!(a.node.store().count(id).await?, 1);
+    a.node.shutdown().await
+}
 #[tokio::test]
 async fn default_deny_wrong_pin_and_quota() -> P2pResult<()> {
     let d = tempfile::tempdir()?;

@@ -151,7 +151,7 @@ impl Service {
             | P2pRequest::FetchId { repo_id, .. }
             | P2pRequest::Has { repo_id, .. }
             | P2pRequest::FetchRecord { repo_id, .. } => db.check_read(*repo_id).await?,
-            P2pRequest::Push(_) => {}
+            P2pRequest::Push(r) => db.check_admission(r)?,
         }
         Ok(match q {
             P2pRequest::GetRepoSummary { repo_id } => R::Summary {
@@ -268,6 +268,11 @@ impl P2pNode {
                 b = b
                     .clear_ip_transports()
                     .bind_addr(format!("0.0.0.0:{port}"))
+                    .map_err(network)?
+                    .bind_addr_with_opts(
+                        format!("[::]:{port}"),
+                        iroh::endpoint::BindOpts::default().set_is_required(false),
+                    )
                     .map_err(network)?;
             }
             b

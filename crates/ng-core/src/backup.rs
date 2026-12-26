@@ -455,11 +455,13 @@ pub(crate) fn restore_verified_archive(
     })
 }
 
-pub(crate) fn check_dest_dir_untouched(dest_dir: &Path) -> Result<bool, CoreError> {
-    if !dest_dir.exists() {
-        return Ok(false);
-    }
-    if !dest_dir.is_dir() {
+pub fn check_dest_dir_untouched(dest_dir: &Path) -> Result<bool, CoreError> {
+    let meta = match std::fs::symlink_metadata(dest_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(CoreError::Io(e)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(CoreError::InvalidArgument(format!(
             "restore destination exists and is not a directory: {}",
             dest_dir.display()
@@ -812,8 +814,35 @@ fn is_safe_ref_subpath(branch: &str) -> bool {
 /// to keep the dependency direction ng-p2p -> ng-core. ng-p2p verifies each
 /// record and reconstructs its signed pages before publishing a restore.
 pub const COLD_BACKUP_V2_MAGIC: &[u8; 8] = b"NGBAK002";
+pub const COLD_BACKUP_V2_LIMIT: usize = 512 * 1024 * 1024;
 const V2_DOMAIN: &str = "netground-v2-p2p-cold-backup";
-const V2_LIMIT: usize = 512 * 1024 * 1024;
+
+struct BoundedWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self
+            .buf
+            .len()
+            .checked_add(data.len())
+            .is_none_or(|n| n > self.limit)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "archive exceeds size limit",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct ColdBackupArchiveV2 {
@@ -856,24 +885,41 @@ impl ColdBackupArchiveV2 {
             .ok_or(CoreError::NotAuthorizedInBackup)
     }
     pub fn write(&self, path: &Path, key: &HybridSigningKeypair) -> Result<(), CoreError> {
-        let mut bytes = COLD_BACKUP_V2_MAGIC.to_vec();
-        bytes = postcard::to_extend(self, bytes).map_err(bad_archive)?;
-        let sig = key.sign(V2_DOMAIN, &bytes);
-        self.signer()?.verify(V2_DOMAIN, &bytes, &sig)?;
-        bytes = postcard::to_extend(&sig, bytes).map_err(bad_archive)?;
-        if bytes.len() > V2_LIMIT {
-            return Err(bad_archive("archive exceeds 512 MiB"));
+        self.write_with_limit(path, key, COLD_BACKUP_V2_LIMIT)
+    }
+    pub fn write_with_limit(
+        &self,
+        path: &Path,
+        key: &HybridSigningKeypair,
+        limit: usize,
+    ) -> Result<(), CoreError> {
+        if COLD_BACKUP_V2_MAGIC.len() > limit {
+            return Err(bad_archive("archive exceeds size limit"));
         }
-        crate::store::write_file_atomic_with_mode(path, &bytes, Some(0o600))
+        let mut writer = BoundedWriter {
+            buf: COLD_BACKUP_V2_MAGIC.to_vec(),
+            limit,
+        };
+        postcard::to_io(self, &mut writer).map_err(bad_archive)?;
+        let sig = key.sign(V2_DOMAIN, &writer.buf);
+        self.signer()?.verify(V2_DOMAIN, &writer.buf, &sig)?;
+        postcard::to_io(&sig, &mut writer).map_err(bad_archive)?;
+        crate::store::write_file_atomic_with_mode(path, &writer.buf, Some(0o600))
     }
     pub fn read(path: &Path) -> Result<Self, CoreError> {
+        Self::read_with_limit(path, COLD_BACKUP_V2_LIMIT)
+    }
+    pub fn read_with_limit(path: &Path, limit: usize) -> Result<Self, CoreError> {
         use std::io::Read;
         let mut bytes = vec![];
         std::fs::File::open(path)?
-            .take(V2_LIMIT as u64 + 1)
+            .take(limit.saturating_add(1) as u64)
             .read_to_end(&mut bytes)?;
-        if bytes.len() > V2_LIMIT || !bytes.starts_with(COLD_BACKUP_V2_MAGIC) {
-            return Err(bad_archive("invalid v2 header or size"));
+        if bytes.len() > limit {
+            return Err(bad_archive("archive exceeds size limit"));
+        }
+        if !bytes.starts_with(COLD_BACKUP_V2_MAGIC) {
+            return Err(bad_archive("invalid v2 header"));
         }
         let (archive, tail) =
             postcard::take_from_bytes::<Self>(&bytes[COLD_BACKUP_V2_MAGIC.len()..])

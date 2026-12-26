@@ -231,6 +231,13 @@ pub(super) async fn execute(
             .repo_id
             .ok_or_else(|| invalid("clone requires a repository ticket"))?;
         PinningPolicy::Allowlist([(id, t.epoch0_hash)].into())
+    } else if matches!(
+        &cmd,
+        Command::Backup {
+            command: BackupCommand::Restore(_),
+        }
+    ) {
+        PinningPolicy::for_v2_restore()
     } else {
         PinningPolicy::open_with_quota()
     };
@@ -330,7 +337,9 @@ async fn run(
                 ));
             }
             let bundle = load_invite_bundle(&a.member_bundle_path)?;
-            let epoch = client.invite_member(path, &bundle, a.role.into()).await?;
+            let epoch = client
+                .invite_member_with_options(path, &bundle, a.role.into(), a.grant_social_history)
+                .await?;
             Ok(format!(
                 "member invited\nrepo_id: {id}\nepoch: {epoch}\npubkey_hash: {}",
                 hex_encode(&bundle.pubkey_hash())
@@ -388,28 +397,36 @@ async fn run(
             Ok(lines.join("\n"))
         }
         Command::Fetch(_) | Command::Pull(_) => {
-            let mut refs = std::collections::BTreeMap::new();
-            let last = peers.last().ok_or_else(|| invalid("no configured peer"))?;
-            for peer in peers {
-                refs = client.fetch(path, peer).await?;
+            if peers.is_empty() {
+                return Err(invalid("no configured peer"));
             }
-            if let Command::Pull(a) = cmd {
-                let remote = a
-                    .remote_ref
-                    .as_deref()
-                    .ok_or_else(|| invalid("select a ref from ng fetch with --remote-ref"))?;
-                let outcome = client.pull(path, last, remote).await?;
-                Ok(format!(
-                    "P2P pull complete\nnew_head: {}",
-                    safe(&outcome.new_head)
-                ))
+            let remote_ref = match cmd {
+                Command::Pull(a) => Some(
+                    a.remote_ref
+                        .as_deref()
+                        .ok_or_else(|| invalid("select a ref from ng fetch with --remote-ref"))?,
+                ),
+                _ => None,
+            };
+            let (reachable, warnings) = sync_from_peers(&client.node, peers, false).await;
+            if reachable.is_empty() {
+                return Err(invalid(&format!(
+                    "all peers failed to sync: {}",
+                    safe(&warnings.join("; "))
+                )));
+            }
+            let mut out = if let Some(remote) = remote_ref {
+                let outcome = client.checkout_remote_ref(path, remote).await?;
+                format!("P2P pull complete\nnew_head: {}", safe(&outcome.new_head))
             } else {
-                Ok(refs
-                    .iter()
+                let refs = client.materialize_local(path).await?;
+                refs.iter()
                     .map(|(name, oid)| format!("{} {}", safe(name), safe(oid)))
                     .collect::<Vec<_>>()
-                    .join("\n"))
-            }
+                    .join("\n")
+            };
+            append_warnings(&mut out, &warnings);
+            Ok(out)
         }
         Command::Backup {
             command: BackupCommand::Export(a),
@@ -426,6 +443,32 @@ async fn run(
         )),
         _ => Err(invalid("unsupported P2P command")),
     }
+}
+
+fn append_warnings(out: &mut String, warnings: &[String]) {
+    for warning in warnings {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!("warning: {}", safe(warning)));
+    }
+}
+
+async fn sync_from_peers<'a>(
+    node: &P2pNode,
+    peers: &'a [PeerTicketPayload],
+    allow_empty: bool,
+) -> (Vec<&'a PeerTicketPayload>, Vec<String>) {
+    let mut reachable = Vec::new();
+    let mut warnings = Vec::new();
+    for t in peers {
+        match node.sync_repo_with_peer(t).await {
+            Ok(()) => reachable.push(t),
+            Err(P2pError::NotFound) if allow_empty => reachable.push(t),
+            Err(e) => warnings.push(format!("pull {}: {e}", t.addr.id)),
+        }
+    }
+    (reachable, warnings)
 }
 
 fn note(message: &str, commit: Option<String>) -> SocialEventKind {
@@ -488,21 +531,28 @@ async fn control(
             }
             // Pull all existing records before relaying to any peers. A new blind seed
             // has an empty journal until we push our locally pinned epoch zero.
-            for t in peers {
-                match node.sync_repo_with_peer(t).await {
-                    Ok(()) | Err(P2pError::NotFound) => {}
-                    Err(e) => return Err(e.into()),
+            let (reachable, mut warnings) = sync_from_peers(node, peers, true).await;
+            let mut push_ok = 0usize;
+            for t in &reachable {
+                match node.push_to_peer(t).await {
+                    Ok(()) => push_ok += 1,
+                    Err(e) => warnings.push(format!("push {}: {e}", t.addr.id)),
                 }
             }
-            for t in peers {
-                node.push_to_peer(t).await?;
+            if reachable.is_empty() {
+                return Err(invalid(&format!(
+                    "all peers failed to sync: {}",
+                    safe(&warnings.join("; "))
+                )));
             }
-            client.fetch(path, &peers[0]).await?;
-            Ok(format!(
-                "P2P sync complete\nrepo_id: {id}\npeers: {}\nrecords: {}",
+            client.materialize_local(path).await?;
+            let mut out = format!(
+                "P2P sync complete\nrepo_id: {id}\npeers: {push_ok}/{}\nrecords: {}",
                 peers.len(),
                 store.count(id).await?
-            ))
+            );
+            append_warnings(&mut out, &warnings);
+            Ok(out)
         }
         P2pCommand::Equivocations => {
             let mut lines = vec![];

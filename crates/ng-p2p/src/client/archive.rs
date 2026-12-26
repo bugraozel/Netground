@@ -1,7 +1,7 @@
 //! Offline transport of a verified P2P journal, including its proofs.
 //! Keep every signed page's original order, storing each ciphertext only once.
 use super::*;
-use ng_core::backup::{ArchivedRecord, ColdBackupArchiveV2};
+use ng_core::backup::{check_dest_dir_untouched, ArchivedRecord, ColdBackupArchiveV2};
 use ng_crypto::{HybridKemKeypair, RecoveryKit};
 use std::{collections::HashSet, fs};
 
@@ -92,6 +92,7 @@ pub async fn restore_cold_backup_v2_with_kit(
     gate: &dyn HumanApprovalGate,
 ) -> P2pResult<Uuid> {
     let data = ColdBackupArchiveV2::read(archive)?;
+    check_dest_dir_untouched(dest)?;
     let root = RecoveryKit::open(kit, passphrase)?;
     if data
         .epochs
@@ -101,8 +102,8 @@ pub async fn restore_cold_backup_v2_with_kit(
     {
         return Err(P2pError::Denied);
     }
-    let store = P2pRepoStore::open(state_dir, PinningPolicy::open_with_quota()).await?;
-    restore(
+    let store = P2pRepoStore::open(state_dir, PinningPolicy::for_v2_restore()).await?;
+    let result = restore(
         data,
         dest,
         &LocalStore::new(state_dir),
@@ -110,7 +111,9 @@ pub async fn restore_cold_backup_v2_with_kit(
         &root.recovery_kem,
         gate,
     )
-    .await
+    .await;
+    store.close().await;
+    result
 }
 
 fn unpack(
@@ -167,9 +170,7 @@ async fn restore(
     gate: &dyn HumanApprovalGate,
 ) -> P2pResult<Uuid> {
     let id = data.repo_id;
-    if dest.is_symlink() || dest.try_exists()? && dest.read_dir()?.next().is_some() {
-        return Err(invalid("restore needs an empty destination"));
-    }
+    let empty = check_dest_dir_untouched(dest)?;
     let (vcs, social) = unwrap_all_epoch_keys_for_kem(&data.epochs, kem)?;
     let latest = data.epochs.last().ok_or(P2pError::NotFound)?;
     enforce_strict_mode(
@@ -186,70 +187,84 @@ async fn restore(
         PinningPolicy::Allowlist([(id, Some(epoch_bundle_hash(&data.epochs[0])))].into()),
     )
     .await?;
-    let mut used = HashSet::new();
-    for (i, entry) in std::mem::take(&mut data.journal).into_iter().enumerate() {
-        let r = unpack(entry, &data, &mut used)?;
-        if let Record::Social(item) = &r {
-            let e = &item.event;
-            let author = data
-                .epochs
-                .get(e.epoch as usize)
-                .ok_or(P2pError::NotFound)?;
-            verify_and_decrypt_event(
-                e,
-                &social,
-                writer_key(author, item.stream())?,
-                e.prev_event_hash,
-            )?;
+    let result = async {
+        let mut used = HashSet::new();
+        for (i, entry) in std::mem::take(&mut data.journal).into_iter().enumerate() {
+            let r = unpack(entry, &data, &mut used)?;
+            if let Record::Social(item) = &r {
+                let e = &item.event;
+                let author = data
+                    .epochs
+                    .get(e.epoch as usize)
+                    .ok_or(P2pError::NotFound)?;
+                verify_and_decrypt_event(
+                    e,
+                    &social,
+                    writer_key(author, item.stream())?,
+                    e.prev_event_hash,
+                )?;
+            }
+            staged.ingest_history(r).await?;
+            if staged.count(id).await? != i as u64 + 1 {
+                return Err(invalid("duplicate journal record"));
+            }
         }
-        staged.ingest_history(r).await?;
-        if staged.count(id).await? != i as u64 + 1 {
-            return Err(invalid("duplicate journal record"));
+        if used.len() != data.chunks.len() || staged.epochs(id).await? != data.epochs {
+            return Err(invalid("incomplete journal"));
         }
-    }
-    if used.len() != data.chunks.len() || staged.epochs(id).await? != data.epochs {
-        return Err(invalid("incomplete journal"));
-    }
-    if staged
-        .quarantined(
-            id,
-            StreamId {
-                author_pubkey_hash: data.exporter,
-                device_id: data.device_id,
-            },
-        )
-        .await?
-    {
-        return Err(P2pError::Quarantined);
-    }
-    let mut state = LocalRepoState::new(id, id.to_string(), data.epochs);
-    state.sync_mode = RepoSyncMode::P2p;
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let work = tempfile::tempdir_in(parent)?;
-    let refs = P2pClient::import_records(&staged, work.path(), &mut state, &vcs).await?;
-    checkout_admin(work.path(), &state, &refs)?;
-    save_repo_state(work.path(), &state)?;
-    store.restore_verified(&staged, id).await?;
-    staged.close().await;
-    let empty = dest.try_exists()?;
-    if empty {
-        fs::remove_dir(dest)?
-    }
-    if let Err(e) = fs::rename(work.path(), dest) {
+        if staged
+            .quarantined(
+                id,
+                StreamId {
+                    author_pubkey_hash: data.exporter,
+                    device_id: data.device_id,
+                },
+            )
+            .await?
+        {
+            return Err(P2pError::Quarantined);
+        }
+        let mut state = LocalRepoState::new(id, id.to_string(), data.epochs);
+        state.sync_mode = RepoSyncMode::P2p;
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        let work = tempfile::tempdir_in(parent)?;
+        let refs = P2pClient::import_records(&staged, work.path(), &mut state, &vcs).await?;
+        checkout_admin(work.path(), &state, &refs)?;
+        save_repo_state(work.path(), &state)?;
+        let pending = store.stage_restore(&staged, id).await?;
         if empty {
-            let _ = fs::create_dir(dest);
+            if let Err(e) = fs::remove_dir(dest) {
+                pending.rollback().await;
+                return Err(e.into());
+            }
         }
-        return Err(e.into());
+        if let Err(e) = fs::rename(work.path(), dest) {
+            if empty {
+                let _ = fs::create_dir(dest);
+            }
+            pending.rollback().await;
+            return Err(e.into());
+        }
+        if let Err(e) = pending.commit().await {
+            let _ = fs::remove_dir_all(dest);
+            if empty {
+                let _ = fs::create_dir(dest);
+            }
+            return Err(e);
+        }
+        local.register_repo(RepoRegistryEntry {
+            repo_id: id,
+            repo_name: state.repo_name,
+            local_path: dest.to_owned(),
+            sync_mode: RepoSyncMode::P2p,
+        })?;
+        Ok(id)
     }
-    local.register_repo(RepoRegistryEntry {
-        repo_id: id,
-        repo_name: state.repo_name,
-        local_path: dest.to_owned(),
-        sync_mode: RepoSyncMode::P2p,
-    })?;
-    Ok(id)
+    .await;
+    staged.close().await;
+    result
 }
