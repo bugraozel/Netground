@@ -36,6 +36,7 @@ pub struct P2pRepoStore {
     db: SqlitePool,
     base: PathBuf,
     gate: Arc<LocalPolicyGate>,
+    additional: Option<Arc<LocalPolicyGate>>,
 }
 
 fn invalid(s: &str) -> P2pError {
@@ -99,12 +100,51 @@ impl P2pRepoStore {
             db,
             base: dir.join("p2p-blobs"),
             gate: Arc::new(LocalPolicyGate::new(policy)),
+            additional: None,
         })
+    }
+    pub fn with_additional_policy(mut self, policy: PinningPolicy) -> Self {
+        self.additional = Some(Arc::new(LocalPolicyGate::new(policy)));
+        self
     }
     fn file(&self, id: Uuid, h: Hash) -> PathBuf {
         self.base
             .join(id.to_string())
             .join(format!("{}.bin", blake3::Hash::from(h).to_hex()))
+    }
+    pub(crate) fn check_admission(&self, r: &Record) -> P2pResult<()> {
+        let id = r.repo_id();
+        for gate in std::iter::once(&self.gate).chain(self.additional.iter()) {
+            if let Some(pin) = gate.allowed_pin(id)? {
+                if let Record::Epoch(e) = r {
+                    if e.epoch == 0 && epoch_bundle_hash(e) != pin {
+                        return Err(P2pError::Denied);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(crate) async fn check_read(&self, id: Uuid) -> P2pResult<()> {
+        for gate in std::iter::once(&self.gate).chain(self.additional.iter()) {
+            if let Some(pin) = gate.allowed_pin(id)? {
+                let first = sqlx::query_scalar::<_, Vec<u8>>(
+                    "SELECT data FROM journal WHERE repo=? AND idx=0",
+                )
+                .bind(id)
+                .fetch_optional(&self.db)
+                .await?;
+                if let Some(bytes) = first {
+                    if !matches!(metadata(&bytes)?,Record::Epoch(e) if epoch_bundle_hash(&e)==pin) {
+                        return Err(P2pError::Denied);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(crate) async fn close(self) {
+        self.db.close().await;
     }
     pub async fn count(&self, id: Uuid) -> P2pResult<u64> {
         Ok(
@@ -220,10 +260,76 @@ impl P2pRepoStore {
         self.insert(r, true).await
     }
 
-    async fn insert(&self, mut r: Record, historical: bool) -> P2pResult<()> {
-        let id = r.repo_id();
-        // Serialize admission and quota decisions across connections and processes.
+    async fn insert(&self, r: Record, historical: bool) -> P2pResult<()> {
+        self.check_admission(&r)?;
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let mut created = Vec::new();
+        let result = self.append(&mut tx, r, historical, &mut created).await;
+        // A detected fork commits its proof but still reports an error to the sender.
+        if matches!(result, Ok(()) | Err(P2pError::Equivocation)) {
+            if let Err(e) = tx.commit().await {
+                cleanup_files(&created).await;
+                return Err(e.into());
+            }
+            result
+        } else {
+            let _ = tx.rollback().await;
+            cleanup_files(&created).await;
+            result
+        }
+    }
+
+    /// Stage merging an already validated archive into a held write transaction
+    /// so the caller can publish the restored worktree before committing.
+    /// Newly written blob files are deleted if staging or commit fails.
+    pub(crate) async fn stage_restore<'a>(
+        &'a self,
+        staged: &Self,
+        id: Uuid,
+    ) -> P2pResult<PendingRestore<'a>> {
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let mut created = Vec::new();
+        let res = async {
+            let local = sqlx::query_scalar::<_, Vec<u8>>(
+                "SELECT hash FROM journal WHERE repo=? ORDER BY idx",
+            )
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let count = staged.count(id).await?;
+            if local.len() as u64 > count {
+                return Err(invalid("backup older than local journal"));
+            }
+            for i in 0..count {
+                if let Some(h) = local.get(i as usize) {
+                    if staged.record_id(id, i).await?.0.as_slice() != h {
+                        return Err(invalid("divergent local journal"));
+                    }
+                } else {
+                    self.append(&mut tx, staged.record(id, i).await?, true, &mut created)
+                        .await?;
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = res {
+            let _ = tx.rollback().await;
+            cleanup_files(&created).await;
+            return Err(e);
+        }
+        Ok(PendingRestore { tx, created })
+    }
+
+    async fn append(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        mut r: Record,
+        historical: bool,
+        created: &mut Vec<PathBuf>,
+    ) -> P2pResult<()> {
+        self.check_admission(&r)?;
+        let id = r.repo_id();
         let rows = sqlx::query_scalar::<_, Vec<u8>>(
             "SELECT data FROM journal WHERE repo=? AND kind='epoch' ORDER BY seq",
         )
@@ -231,6 +337,14 @@ impl P2pRepoStore {
         .fetch_all(&mut *tx)
         .await?;
         let epochs = decode_epochs(rows)?;
+        if let Some(root) = epochs.first() {
+            let root_hash = epoch_bundle_hash(root);
+            for gate in std::iter::once(&self.gate).chain(self.additional.iter()) {
+                if gate.allowed_pin(id)?.is_some_and(|pin| pin != root_hash) {
+                    return Err(P2pError::Denied);
+                }
+            }
+        }
         let latest = epochs.last().map(|e| e.epoch);
         let at = usize::try_from(r.epoch()).map_err(|_| invalid("epoch overflow"))?;
         let epoch = || epochs.get(at).ok_or(P2pError::NotFound);
@@ -329,14 +443,16 @@ impl P2pRepoStore {
             })
             .ok_or(P2pError::NotFound)?;
         let totals=sqlx::query("SELECT COUNT(DISTINCT repo),SUM(CASE WHEN repo=? THEN size END),COALESCE(SUM(size),0),COUNT(CASE WHEN repo=? THEN 1 END) FROM journal").bind(id).bind(id).fetch_one(&mut *tx).await?;
-        self.gate.check(
-            id,
-            epoch_bundle_hash(root),
-            totals.try_get::<i64, _>(0)? as u64,
-            totals.try_get::<Option<i64>, _>(1)?.map(|v| v as u64),
-            totals.try_get::<i64, _>(2)? as u64,
-            size as u64,
-        )?;
+        for gate in std::iter::once(&self.gate).chain(self.additional.iter()) {
+            gate.check(
+                id,
+                epoch_bundle_hash(root),
+                totals.try_get::<i64, _>(0)? as u64,
+                totals.try_get::<Option<i64>, _>(1)?.map(|v| v as u64),
+                totals.try_get::<i64, _>(2)? as u64,
+                size as u64,
+            )?;
+        }
         match &mut r {
             Record::Blobs(page) => {
                 tokio::fs::create_dir_all(self.base.join(id.to_string())).await?;
@@ -349,8 +465,15 @@ impl P2pRepoStore {
                         }
                     } else {
                         let tmp = path.with_extension(Uuid::new_v4().to_string());
-                        tokio::fs::write(&tmp, postcard::to_stdvec(&c)?).await?;
-                        tokio::fs::rename(tmp, path).await?;
+                        if let Err(e) = tokio::fs::write(&tmp, postcard::to_stdvec(&c)?).await {
+                            let _ = tokio::fs::remove_file(&tmp).await;
+                            return Err(e.into());
+                        }
+                        if let Err(e) = tokio::fs::rename(&tmp, &path).await {
+                            let _ = tokio::fs::remove_file(&tmp).await;
+                            return Err(e.into());
+                        }
+                        created.push(path);
                     }
                     sqlx::query("INSERT INTO chunks VALUES(?,?,?,?,?)")
                         .bind(id)
@@ -400,7 +523,7 @@ impl P2pRepoStore {
             .bind(size as i64)
             .execute(&mut *tx)
             .await?;
-        tx.commit().await?;
+
         if collision {
             Err(P2pError::Equivocation)
         } else {
@@ -408,6 +531,34 @@ impl P2pRepoStore {
         }
     }
 }
+pub(crate) struct PendingRestore<'a> {
+    tx: sqlx::Transaction<'a, sqlx::Sqlite>,
+    created: Vec<PathBuf>,
+}
+
+impl PendingRestore<'_> {
+    pub(crate) async fn commit(self) -> P2pResult<()> {
+        let Self { tx, created } = self;
+        if let Err(e) = tx.commit().await {
+            cleanup_files(&created).await;
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn rollback(self) {
+        let Self { tx, created } = self;
+        let _ = tx.rollback().await;
+        cleanup_files(&created).await;
+    }
+}
+
+async fn cleanup_files(files: &[PathBuf]) {
+    for path in files {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}
+
 fn active(epoch: Option<&EpochBundle>, s: StreamId) -> bool {
     epoch.is_some_and(|e| {
         e.members.iter().any(|m| {

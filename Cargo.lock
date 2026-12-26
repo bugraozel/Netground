@@ -4603,6 +4603,7 @@ dependencies = [
  "ng-core",
  "ng-crypto",
  "ng-mcp",
+ "ng-p2p",
  "ng-server",
  "ng-social",
  "ng-sync",
@@ -4742,6 +4743,23 @@ dependencies = [
  "tokio",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "ng-seed"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "gix",
+ "ng-core",
+ "ng-crypto",
+ "ng-p2p",
+ "ng-social",
+ "ng-vcs",
+ "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

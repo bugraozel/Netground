@@ -10,6 +10,7 @@ members = [
     "crates/ng-mcp",
     "crates/ng-cli",
     "crates/ng-p2p",
+    "crates/ng-seed",
     "apps/ng-desktop",
 ]
 
@@ -20,7 +21,7 @@ license = "Apache-2.0"
 rust-version = "1.95"
 
 [workspace.dependencies]
-# Add the ng-p2p workspace dependency with its first consumer (ng-seed).
+ng-p2p = { path = "crates/ng-p2p" }
 iroh = "=1.7.0"
 iroh-gossip = "=0.103.0"
 base64 = "0.22"

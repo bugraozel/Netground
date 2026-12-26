@@ -115,3 +115,76 @@ async fn per_device_chain_revocation_and_quota() -> P2pResult<()> {
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn allowlist_and_pin_reject_before_signature_verification() -> P2pResult<()> {
+    let dir = tempfile::tempdir()?;
+    let id = Uuid::new_v4();
+    let root = UserRootIdentity::generate();
+    let dev = DeviceIdentity::generate();
+    let (mut forged, _, _) = create_initial_epoch(id, &root, &dev, RepoPolicy::default())?;
+    forged.signature.ed25519_sig[0] ^= 0xff;
+    let empty_allowlist = P2pRepoStore::open(
+        &dir.path().join("deny"),
+        PinningPolicy::Allowlist(Default::default()),
+    )
+    .await?;
+    assert!(matches!(
+        empty_allowlist.push(Record::Epoch(forged.clone())).await,
+        Err(P2pError::Denied)
+    ));
+    let wrong_pin = [0xaa; 32];
+    let pinned = P2pRepoStore::open(
+        &dir.path().join("pin"),
+        PinningPolicy::Allowlist([(id, Some(wrong_pin))].into()),
+    )
+    .await?;
+    assert!(matches!(
+        pinned.push(Record::Epoch(forged)).await,
+        Err(P2pError::Denied)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_blob_insert_cleans_up_new_ciphertext_files() -> P2pResult<()> {
+    let dir = tempfile::tempdir()?;
+    let id = Uuid::new_v4();
+    let root = UserRootIdentity::generate();
+    let dev = DeviceIdentity::generate();
+    let (e0, key, _) = create_initial_epoch(id, &root, &dev, RepoPolicy::default())?;
+    let store = P2pRepoStore::open(dir.path(), PinningPolicy::open_with_quota()).await?;
+    store.push(Record::Epoch(e0)).await?;
+    let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("p2p.sqlite"));
+    let db = sqlx::SqlitePool::connect_with(opts).await?;
+    sqlx::query(
+        "CREATE TRIGGER fail_blob_journal BEFORE INSERT ON journal WHEN NEW.kind='blob' \
+         BEGIN SELECT RAISE(ABORT, 'inject failure'); END;",
+    )
+    .execute(&db)
+    .await?;
+    db.close().await;
+    let stream = StreamId {
+        author_pubkey_hash: root.pubkey_hash(),
+        device_id: dev.device_id,
+    };
+    let chunks = split_and_encrypt_pack(id, &key, b"rollback-me")?.1;
+    assert!(store
+        .push(Record::Blobs(SignedBlobBatch::sign(
+            id,
+            stream,
+            chunks,
+            &dev.signing
+        )?))
+        .await
+        .is_err());
+    let blob_dir = dir.path().join("p2p-blobs").join(id.to_string());
+    let entries: Vec<_> = std::fs::read_dir(&blob_dir)?.collect();
+    assert!(
+        entries.is_empty(),
+        "expected orphaned .bin files to be cleaned up, found {}",
+        entries.len()
+    );
+    assert_eq!(store.count(id).await?, 1);
+    Ok(())
+}

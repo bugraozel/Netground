@@ -455,11 +455,13 @@ pub(crate) fn restore_verified_archive(
     })
 }
 
-pub(crate) fn check_dest_dir_untouched(dest_dir: &Path) -> Result<bool, CoreError> {
-    if !dest_dir.exists() {
-        return Ok(false);
-    }
-    if !dest_dir.is_dir() {
+pub fn check_dest_dir_untouched(dest_dir: &Path) -> Result<bool, CoreError> {
+    let meta = match std::fs::symlink_metadata(dest_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(CoreError::Io(e)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(CoreError::InvalidArgument(format!(
             "restore destination exists and is not a directory: {}",
             dest_dir.display()
@@ -806,4 +808,130 @@ fn is_safe_ref_subpath(branch: &str) -> bool {
         && branch
             .split('/')
             .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// V2 wraps a signed, canonical P2P journal. Record bodies are opaque here
+/// to keep the dependency direction ng-p2p -> ng-core. ng-p2p verifies each
+/// record and reconstructs its signed pages before publishing a restore.
+pub const COLD_BACKUP_V2_MAGIC: &[u8; 8] = b"NGBAK002";
+pub const COLD_BACKUP_V2_LIMIT: usize = 512 * 1024 * 1024;
+const V2_DOMAIN: &str = "netground-v2-p2p-cold-backup";
+
+struct BoundedWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self
+            .buf
+            .len()
+            .checked_add(data.len())
+            .is_none_or(|n| n > self.limit)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "archive exceeds size limit",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ColdBackupArchiveV2 {
+    pub version: u8,
+    pub repo_id: Uuid,
+    pub epochs: Vec<EpochBundle>,
+    pub exporter: [u8; 32],
+    pub device_id: Uuid,
+    pub journal: Vec<ArchivedRecord>,
+    pub chunks: BTreeMap<[u8; 32], EncryptedBlobChunk>,
+}
+#[derive(Serialize, Deserialize)]
+pub enum ArchivedRecord {
+    Epoch(u64),
+    Control(Vec<u8>),
+    BlobPage {
+        header: Vec<u8>,
+        hashes: Vec<[u8; 32]>,
+    },
+}
+fn bad_archive(reason: impl ToString) -> CoreError {
+    CoreError::BackupIntegrityFailed(reason.to_string())
+}
+impl ColdBackupArchiveV2 {
+    fn signer(&self) -> Result<&HybridVerifyingKey, CoreError> {
+        if self.version != 2 {
+            return Err(bad_archive("unsupported archive version"));
+        }
+        crate::store::verify_epoch_chain(self.repo_id, &[], &self.epochs)?;
+        let epoch = self
+            .epochs
+            .last()
+            .ok_or_else(|| bad_archive("missing epochs"))?;
+        epoch
+            .members
+            .iter()
+            .find(|m| m.user_pubkey_hash == self.exporter)
+            .and_then(|m| m.devices.iter().find(|d| d.device_id == self.device_id))
+            .map(|d| &d.signing_vk)
+            .ok_or(CoreError::NotAuthorizedInBackup)
+    }
+    pub fn write(&self, path: &Path, key: &HybridSigningKeypair) -> Result<(), CoreError> {
+        self.write_with_limit(path, key, COLD_BACKUP_V2_LIMIT)
+    }
+    pub fn write_with_limit(
+        &self,
+        path: &Path,
+        key: &HybridSigningKeypair,
+        limit: usize,
+    ) -> Result<(), CoreError> {
+        if COLD_BACKUP_V2_MAGIC.len() > limit {
+            return Err(bad_archive("archive exceeds size limit"));
+        }
+        let mut writer = BoundedWriter {
+            buf: COLD_BACKUP_V2_MAGIC.to_vec(),
+            limit,
+        };
+        postcard::to_io(self, &mut writer).map_err(bad_archive)?;
+        let sig = key.sign(V2_DOMAIN, &writer.buf);
+        self.signer()?.verify(V2_DOMAIN, &writer.buf, &sig)?;
+        postcard::to_io(&sig, &mut writer).map_err(bad_archive)?;
+        crate::store::write_file_atomic_with_mode(path, &writer.buf, Some(0o600))
+    }
+    pub fn read(path: &Path) -> Result<Self, CoreError> {
+        Self::read_with_limit(path, COLD_BACKUP_V2_LIMIT)
+    }
+    pub fn read_with_limit(path: &Path, limit: usize) -> Result<Self, CoreError> {
+        use std::io::Read;
+        let mut bytes = vec![];
+        std::fs::File::open(path)?
+            .take(limit.saturating_add(1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return Err(bad_archive("archive exceeds size limit"));
+        }
+        if !bytes.starts_with(COLD_BACKUP_V2_MAGIC) {
+            return Err(bad_archive("invalid v2 header"));
+        }
+        let (archive, tail) =
+            postcard::take_from_bytes::<Self>(&bytes[COLD_BACKUP_V2_MAGIC.len()..])
+                .map_err(bad_archive)?;
+        let (sig, extra) =
+            postcard::take_from_bytes::<HybridSignature>(tail).map_err(bad_archive)?;
+        if !extra.is_empty() {
+            return Err(bad_archive("trailing archive bytes"));
+        }
+        archive
+            .signer()?
+            .verify(V2_DOMAIN, &bytes[..bytes.len() - tail.len()], &sig)?;
+        Ok(archive)
+    }
 }

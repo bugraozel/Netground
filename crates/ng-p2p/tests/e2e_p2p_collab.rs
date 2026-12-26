@@ -266,3 +266,61 @@ async fn fork_is_quarantined_until_admin_revokes_and_stale_writes_fail() -> P2pR
     alice.node.shutdown().await?;
     mallory.node.shutdown().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn grant_social_history_enforces_policy_and_unlocks_history() -> P2pResult<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let alice = user(&root.join("a")).await?;
+    let bob = user(&root.join("b")).await?;
+    let note = |text: &str| SocialEventKind::ChatNote {
+        message: text.into(),
+        mentions: vec![],
+    };
+
+    // FromJoin rejects grant_social_history=true and keeps pre-invite messages hidden when false.
+    let fj_a = root.join("fj_a");
+    let fj_b = root.join("fj_b");
+    let fj_id = alice
+        .init_repo(&fj_a, "from-join", RepoPolicy::default(), None)
+        .await?;
+    alice
+        .send_social_event(&fj_a, note("secret-before-join"), None)
+        .await?;
+    assert!(alice
+        .invite_member_with_options(&fj_a, &bob.identity, Role::Member, true)
+        .await
+        .is_err());
+    alice
+        .invite_member_with_options(&fj_a, &bob.identity, Role::Member, false)
+        .await?;
+    let fj_ticket = alice.node.ticket(Some(fj_id)).await?;
+    bob.clone_repo(&fj_b, &fj_ticket).await?;
+    assert!(bob.read_feed(&fj_b).await?.is_empty());
+
+    // Full allows grant_social_history=true and Bob decrypts pre-invite messages.
+    let full_a = root.join("full_a");
+    let full_b = root.join("full_b");
+    let full_policy = RepoPolicy {
+        social_history: SocialHistoryPolicy::Full,
+        ..RepoPolicy::default()
+    };
+    let full_id = alice.init_repo(&full_a, "full", full_policy, None).await?;
+    alice
+        .send_social_event(&full_a, note("history-visible"), None)
+        .await?;
+    alice
+        .invite_member_with_options(&full_a, &bob.identity, Role::Member, true)
+        .await?;
+    let full_ticket = alice.node.ticket(Some(full_id)).await?;
+    bob.clone_repo(&full_b, &full_ticket).await?;
+    let feed = bob.read_feed(&full_b).await?;
+    assert_eq!(feed.len(), 1);
+    assert!(matches!(
+        &feed[0].kind,
+        SocialEventKind::ChatNote { message, .. } if message == "history-visible"
+    ));
+
+    alice.node.shutdown().await?;
+    bob.node.shutdown().await
+}

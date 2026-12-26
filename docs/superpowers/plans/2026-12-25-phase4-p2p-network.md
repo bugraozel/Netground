@@ -139,11 +139,11 @@
   - Versioned `.ngbak` v2 preserving all verified epochs, per-device manifests, per-device social streams, and deduplicated blobs, with offline restore supporting both `v1` and `v2`.
   - CLI commands: `ng identity init --p2p`, `ng repo init --p2p`, `ng clone --p2p <ticket> <dest>`, `ng p2p status|ticket|peer add|peer list|peer remove|sync|equivocations`.
 
-- [ ] **Step 1: Write failing tests in `crates/ng-seed/tests/seed_e2e.rs` (Alice → blind `ng-seed` → offline Bob + zero-plaintext disk scan + allowlist/quota tests + `.ngbak` v2 offline restore) and `crates/ng-cli/tests/e2e_p2p_cli.rs`**
-- [ ] **Step 2: Run `cargo test -p ng-seed; cargo test -p ng-cli --test e2e_p2p_cli` (Expected: FAIL)**
-- [ ] **Step 3: Implement `ng-seed`, `.ngbak` v2 in `ng-core`/`ng-p2p`, and `ng-cli` P2P commands**
-- [ ] **Step 4: Run `cargo test -p ng-core; cargo test -p ng-p2p; cargo test -p ng-seed; cargo test -p ng-cli; cargo build -p ng-seed` (Expected: PASS)**
-- [ ] **Step 5: Commit (`feat(ng-seed,ng-core,ng-cli): add blind VPS seed daemon, multi-author .ngbak v2 and P2P CLI`)**
+- [x] **Step 1: Write failing tests in `crates/ng-seed/tests/seed_e2e.rs` (Alice → blind `ng-seed` → offline Bob + zero-plaintext disk scan + allowlist/quota tests + `.ngbak` v2 offline restore) and `crates/ng-cli/tests/e2e_p2p_cli.rs`**
+- [x] **Step 2: Run `cargo test -p ng-seed; cargo test -p ng-cli --test e2e_p2p_cli` (Expected: FAIL)**
+- [x] **Step 3: Implement `ng-seed`, `.ngbak` v2 in `ng-core`/`ng-p2p`, and `ng-cli` P2P commands**
+- [x] **Step 4: Run `cargo test -p ng-core; cargo test -p ng-p2p; cargo test -p ng-seed; cargo test -p ng-cli; cargo build -p ng-seed` (Expected: PASS)**
+- [x] **Step 5: Commit (`feat(ng-seed,ng-core,ng-cli): add blind VPS seed daemon, multi-author .ngbak v2 and P2P CLI`)**
 
 ---
 

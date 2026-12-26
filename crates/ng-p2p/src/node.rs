@@ -146,6 +146,13 @@ impl Service {
     async fn handle(&self, q: P2pRequest) -> P2pResult<P2pResponse> {
         use P2pResponse as R;
         let db = &self.store;
+        match &q {
+            P2pRequest::GetRepoSummary { repo_id }
+            | P2pRequest::FetchId { repo_id, .. }
+            | P2pRequest::Has { repo_id, .. }
+            | P2pRequest::FetchRecord { repo_id, .. } => db.check_read(*repo_id).await?,
+            P2pRequest::Push(r) => db.check_admission(r)?,
+        }
         Ok(match q {
             P2pRequest::GetRepoSummary { repo_id } => R::Summary {
                 count: db.count(repo_id).await?,
@@ -233,15 +240,42 @@ pub struct P2pNode {
 }
 impl P2pNode {
     pub async fn start(config: P2pNodeConfig, store: P2pRepoStore) -> P2pResult<Self> {
+        Self::start_bound(config, store, 0, false).await
+    }
+
+    /// Bind a persistent daemon to a configured UDP port. The loopback
+    /// configuration always disables relays and non-local transports.
+    pub async fn start_bound(
+        config: P2pNodeConfig,
+        store: P2pRepoStore,
+        port: u16,
+        no_relay: bool,
+    ) -> P2pResult<Self> {
         let lookup = MemoryLookup::new();
         let mut builder = if config.loopback_only {
             Endpoint::builder(presets::Minimal)
                 .relay_mode(RelayMode::Disabled)
                 .clear_ip_transports()
-                .bind_addr("127.0.0.1:0")
+                .bind_addr(format!("127.0.0.1:{port}"))
                 .map_err(network)?
         } else {
-            Endpoint::builder(presets::N0)
+            let mut b = if no_relay {
+                Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+            } else {
+                Endpoint::builder(presets::N0)
+            };
+            if port != 0 {
+                b = b
+                    .clear_ip_transports()
+                    .bind_addr(format!("0.0.0.0:{port}"))
+                    .map_err(network)?
+                    .bind_addr_with_opts(
+                        format!("[::]:{port}"),
+                        iroh::endpoint::BindOpts::default().set_is_required(false),
+                    )
+                    .map_err(network)?;
+            }
+            b
         };
         if let Some(key) = config.secret_key {
             builder = builder.secret_key(key)
@@ -271,6 +305,16 @@ impl P2pNode {
             service,
             loopback: config.loopback_only,
         })
+    }
+    /// Give relay discovery a bounded opportunity to populate the advertised address.
+    pub async fn wait_for_relay(&self) {
+        if !self.loopback {
+            let _ = timeout(
+                std::time::Duration::from_secs(8),
+                self.router.endpoint().online(),
+            )
+            .await;
+        }
     }
     pub fn node_id(&self) -> EndpointId {
         self.router.endpoint().id()
