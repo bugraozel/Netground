@@ -2,7 +2,7 @@
 name = "ng-server"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file = "../../LICENSE-FSL.md"
 rust-version.workspace = true
 
 [[bin]]

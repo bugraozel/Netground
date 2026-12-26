@@ -1,5 +1,7 @@
 # Netground Phase 1 (Core, Hybrid PQC, Zero-Knowledge Server & CLI) Implementation Plan
 
+> Tamamlandı. Kutular, main dalındaki teslim edilen kapsamı geriye dönük gösterir. Geçmişteki test çalıştırma sırasının kaydı değildir.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build the working, end-to-end tested Phase 1 MVP of Netground in Rust: Hybrid Post-Quantum E2EE cryptography, Git-compatible encrypted sync, `"knk güncelledim"` encrypted team feed, single-binary Zero-Knowledge server, `.ngbak` cold backups, and the `ng` CLI.
@@ -134,25 +136,25 @@ Netground/
 - Consumes: None (greenfield workspace).
 - Produces: Compiling Cargo workspace with all 7 Phase 1 crates, pinned `[workspace.dependencies]`, and initialized Git repository tracking the design spec and plans.
 
-- [ ] **Step 1: Verify or install local Rust (`rustup`/`cargo`) and `git` toolchains**
+- [x] **Step 1: Verify or install local Rust (`rustup`/`cargo`) and `git` toolchains**
 
 Run: `rustc --version; cargo --version; git --version`
 Expected: Valid versions printed for Rust (>= 1.85 stable), Cargo, and Git. (If missing on Windows, install via `winget install Rustlang.Rustup Git.Git` or rustup-init, refresh PATH, and re-verify.)
 
-- [ ] **Step 2: Initialize Git repository and `.gitignore`**
+- [x] **Step 2: Initialize Git repository and `.gitignore`**
 
 Initialize `git init` in `c:\proje\Netground`. Create `.gitignore` ignoring `/target`, `**/*.sqlite*`, `.netground/`, `*.ngbak`, and OS temp files.
 
-- [ ] **Step 3: Create workspace `Cargo.toml` and minimal crate stubs**
+- [x] **Step 3: Create workspace `Cargo.toml` and minimal crate stubs**
 
 Define `[workspace]` with `resolver = "2"` and all 7 member crates under `crates/`. Pin `[workspace.dependencies]` for `ml-kem`, `ml-dsa`, `x25519-dalek`, `ed25519-dalek`, `chacha20poly1305`, `blake3`, `argon2`, `rand`, `zeroize`, `serde`, `serde_json`, `postcard`, `thiserror`, `uuid`, `chrono`, `tokio`, `async-trait`, `gix`, `axum`, `sqlx` (`sqlite`, `runtime-tokio`), `reqwest` (`rustls-tls`, `json`), `tokio-tungstenite`, `keyring`, `clap`, `tempfile`. Create minimal `lib.rs` / `main.rs` files.
 
-- [ ] **Step 4: Verify workspace compiles cleanly**
+- [x] **Step 4: Verify workspace compiles cleanly**
 
 Run: `cargo check --workspace`
 Expected: PASS (`Finished dev profile` with 0 errors).
 
-- [ ] **Step 5: Commit workspace bootstrap and docs**
+- [x] **Step 5: Commit workspace bootstrap and docs**
 
 ```powershell
 git add Cargo.toml .gitignore crates/ docs/
@@ -180,7 +182,7 @@ git commit -m "chore: bootstrap Netground Rust workspace and design docs"
   - `pub fn format_safety_number(a: &UserPublicBundle, b: &UserPublicBundle) -> String` (order-independent 12-group 5-digit human-verifiable fingerprint)
   - `pub struct RecoveryKit` with `RecoveryKit::seal(root: &UserRootIdentity, passphrase: &str) -> Result<Vec<u8>, CryptoError>` and `RecoveryKit::open(bytes: &[u8], passphrase: &str) -> Result<UserRootIdentity, CryptoError>`
 
-- [ ] **Step 1: Write failing unit tests for hybrid KEM, hybrid signatures, safety numbers, and Recovery Kit**
+- [x] **Step 1: Write failing unit tests for hybrid KEM, hybrid signatures, safety numbers, and Recovery Kit**
 
 Add tests in `crates/ng-crypto/src/identity.rs` (under `#[cfg(test)]`):
 ```rust
@@ -225,23 +227,23 @@ fn safety_number_is_symmetric_and_recovery_kit_roundtrips() {
 }
 ```
 
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 2: Run tests to verify failure**
 
 Run: `cargo test -p ng-crypto`
 Expected: FAIL (unresolved imports / missing modules).
 
-- [ ] **Step 3: Implement `hybrid_kem.rs`, `hybrid_sig.rs`, `identity.rs`, and wire `lib.rs`**
+- [x] **Step 3: Implement `hybrid_kem.rs`, `hybrid_sig.rs`, `identity.rs`, and wire `lib.rs`**
 
 - `hybrid_kem.rs`: Combine `X25519` static/ephemeral DH + `MlKem768` encapsulation; derive the 32-byte shared secret with `blake3::derive_key("netground-v1-hybrid-kem", &(x25519_ss || mlkem_ss || context))`. Zeroize secret key bytes on drop.
 - `hybrid_sig.rs`: Domain-separate input as `BLAKE3(domain || 0x00 || msg)` before signing with BOTH `Ed25519` and `MlDsa65`; `verify` fails with `CryptoError::InvalidSignature` unless BOTH verifications succeed.
 - `identity.rs`: Implement `UserRootIdentity` (Hybrid Signing + Hybrid Recovery KEM), `DeviceIdentity`, order-independent `format_safety_number` (sort canonical public bundle hashes before hashing into 12 groups of 5 decimal digits), and `RecoveryKit` using `Argon2id` (memory >= 64 MiB in prod, configurable lower cost only under `#[cfg(test)]` if needed, or explicit `Argon2Params`) + `XChaCha20-Poly1305` with AAD `"netground-v1-recovery-kit"`.
 
-- [ ] **Step 4: Run tests to verify pass**
+- [x] **Step 4: Run tests to verify pass**
 
 Run: `cargo test -p ng-crypto`
 Expected: PASS (all 3 tests green).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/ng-crypto/
@@ -274,7 +276,7 @@ git commit -m "feat(ng-crypto): add hybrid ML-KEM-768/ML-DSA-65 identities and r
   - `pub fn wrap_secret_for_recipient(repo_id: Uuid, epoch: u64, recipient_pk: &HybridKemPublicKey, secret: &[u8; 32]) -> Result<WrappedKeySlot, CryptoError>`
   - `pub fn unwrap_secret(repo_id: Uuid, epoch: u64, recipient_kp: &HybridKemKeypair, slot: &WrappedKeySlot) -> Result<[u8; 32], CryptoError>`
 
-- [ ] **Step 1: Write failing tests including Review Focus #1 (cross-context AAD replay) and keyed dedup isolation**
+- [x] **Step 1: Write failing tests including Review Focus #1 (cross-context AAD replay) and keyed dedup isolation**
 
 Create `crates/ng-crypto/tests/crypto_vectors.rs`:
 ```rust
@@ -308,22 +310,22 @@ fn keyed_dedup_differs_across_repos_and_matches_within_same_epoch() {
 }
 ```
 
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 2: Run tests to verify failure**
 
 Run: `cargo test -p ng-crypto --test crypto_vectors`
 Expected: FAIL (missing `envelope` and `epoch` modules).
 
-- [ ] **Step 3: Implement `envelope.rs` and `epoch.rs`**
+- [x] **Step 3: Implement `envelope.rs` and `epoch.rs`**
 
 - `envelope.rs`: Canonical byte encoding of `AadContext` (`u16 BE || 16B UUID || u64 BE || u8 object_type`), random 24-byte nonce via `OsRng`, `XChaCha20Poly1305` encrypt/decrypt verifying `env.aad == *expected_aad` AND AEAD tag. Implement `wrap_secret_for_recipient` and `unwrap_secret` using `HybridKemPublicKey::encapsulate` with context `aad_bytes`.
 - `epoch.rs`: Derive domain-separated subkeys using `blake3::keyed_hash(&self.secret, domain_label)` (e.g. `b"ng-v1-blob-enc"`, `b"ng-v1-manifest-enc"`, `b"ng-v1-dedup-mac"`, `b"ng-v1-social-enc"`). Compute `blob_id` via `blake3::keyed_hash(&self.dedup_mac_key(), plaintext_chunk)`. Zeroize `VcsEpochKey` and `SocialEpochKey` on drop.
 
-- [ ] **Step 4: Run tests to verify pass**
+- [x] **Step 4: Run tests to verify pass**
 
 Run: `cargo test -p ng-crypto`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/ng-crypto/
@@ -351,7 +353,7 @@ git commit -m "feat(ng-crypto): add AEAD envelopes, separated epoch keys and key
   - `pub fn verify_epoch_bundle(bundle: &EpochBundle, prev: Option<&EpochBundle>) -> Result<(), CryptoError>`
   - `pub fn unwrap_epoch_keys_for_member(bundle: &EpochBundle, recipient_kem: &HybridKemKeypair) -> Result<(VcsEpochKey, SocialEpochKey, Vec<VcsEpochKey>, Vec<SocialEpochKey>), CryptoError>`
 
-- [ ] **Step 1: Write failing tests covering Review Focus #3 (revoked member isolation) and owner-controlled `FromJoin` vs `Full` social history**
+- [x] **Step 1: Write failing tests covering Review Focus #3 (revoked member isolation) and owner-controlled `FromJoin` vs `Full` social history**
 
 Append to `crates/ng-crypto/tests/crypto_vectors.rs`:
 ```rust
@@ -414,24 +416,24 @@ fn revoked_member_cannot_unwrap_next_epoch_and_new_member_respects_social_histor
 }
 ```
 
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 2: Run tests to verify failure**
 
 Run: `cargo test -p ng-crypto --test crypto_vectors`
 Expected: FAIL (`membership` module missing).
 
-- [ ] **Step 3: Implement `membership.rs`**
+- [x] **Step 3: Implement `membership.rs`**
 
 - Wrap `VcsEpochKey` and `SocialEpochKey` for every member's active `DevicePublicBundle.kem` AND `UserPublicBundle.recovery_kem`.
 - When `policy.code_history == CodeHistoryPolicy::Full`, encrypt `prev_vcs_history` under `VCS_REK_{e+1}` as `encrypted_vcs_history_bag`; when `CodeHistoryPolicy::FreshBaseline`, leave `encrypted_vcs_history_bag = None` (signaling `ng-core` to push a fresh baseline bundle under `VCS_REK_{e+1}`).
 - For `encrypted_social_history_bag`: encrypt `prev_social_history` with a fresh random `social_hist_key`, and wrap `social_hist_key` only for recipients matching `grant_social_history_to` (or all members when `policy.social_history == SocialHistoryPolicy::Full`).
 - `verify_epoch_bundle`: verify `author_pubkey_hash` is an `Admin` in `prev` (or self-signed for `epoch == 0`), verify `prev_transition_hash == hash(prev)` and `epoch == prev.epoch + 1`, and verify Hybrid PQC signature over canonical `postcard` bytes excluding `signature`.
 
-- [ ] **Step 4: Run tests to verify pass**
+- [x] **Step 4: Run tests to verify pass**
 
 Run: `cargo test -p ng-crypto`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/ng-crypto/
@@ -463,7 +465,7 @@ git commit -m "feat(ng-crypto): add signed epoch transitions, revocation and pol
   - `pub fn export_git_objects_bundle(repo_path: &Path, known_oids: &HashSet<String>) -> Result<(Vec<u8>, BTreeMap<String, String>, HashSet<String>), VcsError>`
   - `pub fn import_git_objects_bundle(repo_path: &Path, bundle_bytes: &[u8], remote_refs: &BTreeMap<String, String>) -> Result<(), VcsError>`
 
-- [ ] **Step 1: Write failing round-trip test for packing, encrypting, decrypting, and cloning a Git repo**
+- [x] **Step 1: Write failing round-trip test for packing, encrypting, decrypting, and cloning a Git repo**
 
 Create `crates/ng-vcs/tests/vcs_roundtrip.rs`:
 ```rust
@@ -478,23 +480,23 @@ fn git_repo_packs_encrypts_verifies_manifest_and_restores_into_fresh_clone() {
 }
 ```
 
-- [ ] **Step 2: Run test to verify failure**
+- [x] **Step 2: Run test to verify failure**
 
 Run: `cargo test -p ng-vcs --test vcs_roundtrip`
 Expected: FAIL (missing modules).
 
-- [ ] **Step 3: Implement `chunks.rs`, `manifest.rs`, and `git_bridge.rs`**
+- [x] **Step 3: Implement `chunks.rs`, `manifest.rs`, and `git_bridge.rs`**
 
 - `chunks.rs`: Split raw object bundle bytes into `<= MAX_CHUNK_BYTES` slices, compute `blob_id = key.compute_blob_id(slice)`, seal each with `ObjectType::BlobChunk` and `key.blob_enc_key()`. On decrypt, verify `blob_id == key.compute_blob_id(&plaintext)` to guarantee chunk integrity against substitution.
 - `manifest.rs`: Serialize `ManifestPayload` with `postcard`, encrypt under `key.manifest_enc_key()` with `ObjectType::RepoManifest`, chain `prev_state_hash`, sign with `HybridSigningKeypair` domain `"netground-v1-manifest"`.
 - `git_bridge.rs`: Use `gix` to open/init Git repos, walk reachable Git objects (`commit`, `tree`, `blob`, `tag`) excluding `known_oids`, serialize as a deterministic length-prefixed `(oid, kind, raw_data)` object bundle, and on import write each object into `repo_path/.git/objects` via `gix` ODB write and update `refs/remotes/netground/<branch>`.
 
-- [ ] **Step 4: Run tests to verify pass**
+- [x] **Step 4: Run tests to verify pass**
 
 Run: `cargo test -p ng-vcs`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/ng-vcs/
@@ -520,7 +522,7 @@ git commit -m "feat(ng-vcs): add gitoxide encrypted object packing and signed ma
   - `pub fn create_signed_event(repo_id: Uuid, key: &SocialEpochKey, seq: u64, prev_hash: Option<[u8; 32]>, payload: &SocialEventPayload, signer: &HybridSigningKeypair, author_pubkey_hash: [u8; 32]) -> Result<SignedSocialEvent, SocialError>`
   - `pub fn verify_and_decrypt_event(event: &SignedSocialEvent, keys: &HashMap<u64, SocialEpochKey>, verifier: &HybridVerifyingKey, expected_prev_hash: Option<[u8; 32]>) -> Result<Option<SocialEventPayload>, SocialError>` (returns `Ok(None)` cleanly when the event belongs to a pre-join epoch whose `SocialEpochKey` the user does not hold, while still verifying the signature chain!)
 
-- [ ] **Step 1: Write failing tests for `"knk güncelledim"` CommitPing, ReviewComment, chain tamper detection, and `FromJoin` key-unavailable graceful skip**
+- [x] **Step 1: Write failing tests for `"knk güncelledim"` CommitPing, ReviewComment, chain tamper detection, and `FromJoin` key-unavailable graceful skip**
 
 Create `crates/ng-social/tests/social_feed.rs`:
 ```rust
@@ -535,21 +537,21 @@ fn social_event_chain_encrypts_verifies_and_skips_pre_join_epochs_cleanly() {
 }
 ```
 
-- [ ] **Step 2: Run test to verify failure**
+- [x] **Step 2: Run test to verify failure**
 
 Run: `cargo test -p ng-social --test social_feed`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `crates/ng-social/src/events.rs`**
+- [x] **Step 3: Implement `crates/ng-social/src/events.rs`**
 
 Sign canonical event metadata + ciphertext hash with domain `"netground-v1-social-event"`, check `expected_prev_hash` before decryption, and return `Ok(None)` when `keys.get(&event.epoch)` is `None` (so `FromJoin` members can verify the causal chain without failing on inaccessible historical epochs).
 
-- [ ] **Step 4: Run tests to verify pass**
+- [x] **Step 4: Run tests to verify pass**
 
 Run: `cargo test -p ng-social`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/ng-social/
@@ -589,7 +591,7 @@ git commit -m "feat(ng-social): add E2EE social commit ping and review event cha
     - `list_snapshots(&self, repo_id: Uuid) -> Result<Vec<SnapshotRecord>, SyncError>`
   - `pub struct HttpWsTransport` implementing `SyncTransport` + `subscribe_repo_signals(&self, repo_id: Uuid) -> Result<mpsc::Receiver<RepoSignal>, SyncError>`
 
-- [ ] **Step 1: Write failing tests for Review Focus #2 (rollback detection and equivocation/fork detection)**
+- [x] **Step 1: Write failing tests for Review Focus #2 (rollback detection and equivocation/fork detection)**
 
 Create `crates/ng-sync/tests/anti_rollback.rs`:
 ```rust
@@ -602,22 +604,22 @@ fn local_state_pin_rejects_rollback_and_same_seq_equivocation() {
 }
 ```
 
-- [ ] **Step 2: Run test to verify failure**
+- [x] **Step 2: Run test to verify failure**
 
 Run: `cargo test -p ng-sync --test anti_rollback`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `transport.rs`, `pin.rs`, and `http_ws.rs`**
+- [x] **Step 3: Implement `transport.rs`, `pin.rs`, and `http_ws.rs`**
 
 - `pin.rs`: Reject `manifest.seq < self.manifest_seq` (`RollbackDetected`), reject `manifest.seq == self.manifest_seq && hash != self.manifest_hash` (`EquivocationDetected`), and for `manifest.seq == self.manifest_seq + 1` require `manifest.prev_state_hash == Some(self.manifest_hash)`.
 - `http_ws.rs`: Implement `reqwest` JSON/binary endpoints matching Task 7's `ng-server` routes (`/v1/auth/register`, `/v1/auth/challenge`, `/v1/auth/verify`, `/v1/repos/...`, `/v1/ws/:repo_id`) with bearer token from challenge-response and HTTP `409` mapped to `SyncError::ConflictRequiresFetch`, `403` mapped to `SyncError::Forbidden`.
 
-- [ ] **Step 4: Run tests to verify pass**
+- [x] **Step 4: Run tests to verify pass**
 
 Run: `cargo test -p ng-sync`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/ng-sync/
@@ -644,7 +646,7 @@ git commit -m "feat(ng-sync): add SyncTransport trait, anti-rollback pinning and
   - `pub async fn build_router(config: ServerConfig) -> Result<axum::Router, ServerError>`
   - Single executable `netground-server` with zero-knowledge SQLite tables (`identities`, `repos`, `repo_members`, `epochs`, `manifests`, `social_events`, `snapshots`).
 
-- [ ] **Step 1: Write failing integration tests covering Review Focus #2 (CAS push race) & Review Focus #3 (revoked member rejected on push & WebSocket)**
+- [x] **Step 1: Write failing integration tests covering Review Focus #2 (CAS push race) & Review Focus #3 (revoked member rejected on push & WebSocket)**
 
 Create `crates/ng-server/tests/server_cas_auth.rs`:
 ```rust
@@ -661,24 +663,24 @@ async fn server_enforces_pqc_auth_cas_conflict_and_revocation() {
 }
 ```
 
-- [ ] **Step 2: Run test to verify failure**
+- [x] **Step 2: Run test to verify failure**
 
 Run: `cargo test -p ng-server --test server_cas_auth`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `db.rs`, `blobs.rs`, `auth.rs`, `routes.rs`, `ws.rs`, `lib.rs`, and `main.rs`**
+- [x] **Step 3: Implement `db.rs`, `blobs.rs`, `auth.rs`, `routes.rs`, `ws.rs`, `lib.rs`, and `main.rs`**
 
 - `db.rs`: Auto-run SQLite migrations on startup. Store only opaque `pubkey_hash`, `verifying_key_bytes`, `repo_id`, `role`, `epoch`, `seq`, and opaque ciphertext bytes. Enforce `expected_seq` inside SQLite transactions for manifest and social event CAS.
 - `auth.rs`: Issue 32-byte random single-use challenge nonce (`TTL 60s`), verify Hybrid PQC signature (`domain = "netground-v1-auth-challenge"`) against registered `HybridVerifyingKey`, return signed/opaque session bearer token.
 - `routes.rs`: Verify `verify_epoch_bundle` on `create_repo` and `push_epoch`, update `repo_members` table atomically from the verified `EpochBundle`, enforce `Role::{Admin, Member}` for writes (`ReadOnly` gets `403` on writes, allowed on reads/WS), enforce active membership on all repo endpoints.
 - `ws.rs`: Authenticate bearer token + active repo membership before upgrading WebSocket; broadcast lightweight JSON `{"repo_id": "...", "kind": "manifest"|"social", "seq": N}` signals (zero plaintext).
 
-- [ ] **Step 4: Run tests to verify pass**
+- [x] **Step 4: Run tests to verify pass**
 
 Run: `cargo test -p ng-server`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/ng-server/
@@ -714,7 +716,7 @@ git commit -m "feat(ng-server): implement single-binary zero-knowledge server wi
     - `export_cold_backup(path, out_file: &Path) -> Result<BackupSummary, CoreError>`
     - `restore_cold_backup(backup_file: &Path, recovery_kit_bytes: &[u8], passphrase: &str, dest_dir: &Path) -> Result<RestoredRepoSummary, CoreError>`
 
-- [ ] **Step 1: Write failing tests covering Review Focus #4 (corrupted/wrong-passphrase/non-member `.ngbak` rejection + offline active-member restore) and Strict Mode gate enforcement**
+- [x] **Step 1: Write failing tests covering Review Focus #4 (corrupted/wrong-passphrase/non-member `.ngbak` rejection + offline active-member restore) and Strict Mode gate enforcement**
 
 Create `crates/ng-core/tests/cold_backup.rs`:
 ```rust
@@ -734,22 +736,22 @@ async fn strict_mode_blocks_push_when_approval_gate_denies() {
 }
 ```
 
-- [ ] **Step 2: Run test to verify failure**
+- [x] **Step 2: Run test to verify failure**
 
 Run: `cargo test -p ng-core --test cold_backup`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `vault.rs`, `approval.rs`, `store.rs`, `backup.rs`, and `lib.rs`**
+- [x] **Step 3: Implement `vault.rs`, `approval.rs`, `store.rs`, `backup.rs`, and `lib.rs`**
 
 - `backup.rs`: `.ngbak` binary format = magic `b"NGBAK001"` + `postcard`-encoded `ColdBackupArchive { epochs, latest_manifest, social_events, chunks, archive_signature }` signed with the exporter's Hybrid PQC key; `restore_cold_backup` verifies signature + epoch chain + decrypts via the caller's `RecoveryKit` Root Recovery KEM into a staging temp directory and atomically moves into `dest_dir` only after full verification passes.
 - `lib.rs`: Wire `NetgroundClient` end-to-end across `ng-crypto`, `ng-vcs`, `ng-social`, and `ng-sync`.
 
-- [ ] **Step 4: Run tests to verify pass**
+- [x] **Step 4: Run tests to verify pass**
 
 Run: `cargo test -p ng-core`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/ng-core/
@@ -783,7 +785,7 @@ git commit -m "feat(ng-core): add unified client, vault, strict-mode gate and .n
   - `ng member revoke <pubkey-hash>`
   - `ng backup snapshot [--label <text>]` / `ng backup export --out <file.ngbak>` / `ng backup restore <file.ngbak> --recovery <kit> --to <dir>`
 
-- [ ] **Step 1: Write failing full E2E test including Review Focus #5 (Zero-Knowledge server leak scan)**
+- [x] **Step 1: Write failing full E2E test including Review Focus #5 (Zero-Knowledge server leak scan)**
 
 Create `crates/ng-cli/tests/e2e_zero_knowledge.rs`:
 ```rust
@@ -803,21 +805,21 @@ async fn two_developers_collaborate_and_server_stores_zero_plaintext() {
 }
 ```
 
-- [ ] **Step 2: Run test to verify failure**
+- [x] **Step 2: Run test to verify failure**
 
 Run: `cargo test -p ng-cli --test e2e_zero_knowledge`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `main.rs`, `commands.rs`, and `tty_gate.rs`**
+- [x] **Step 3: Implement `main.rs`, `commands.rs`, and `tty_gate.rs`**
 
 Wire `clap` subcommands cleanly to `NetgroundClient`, display friendly formatted output for `ng feed` (showing author, relative timestamp, short commit OID, `"knk güncelledim"` message, and `state_root_fingerprint`), and implement `TtyApprovalGate` prompting explicitly on stdin when `strict_human_presence` is enabled.
 
-- [ ] **Step 4: Run full workspace test suite**
+- [x] **Step 4: Run full workspace test suite**
 
 Run: `cargo test --workspace`
 Expected: PASS (all unit, integration, crypto vector, CAS/revocation, cold-backup, and E2E zero-knowledge audit tests green).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/ng-cli/

@@ -474,7 +474,7 @@ pub(crate) fn check_dest_dir_untouched(dest_dir: &Path) -> Result<bool, CoreErro
     Ok(true)
 }
 
-pub(crate) type EpochKeyMaps = (HashMap<u64, VcsEpochKey>, HashMap<u64, SocialEpochKey>);
+pub type EpochKeyMaps = (HashMap<u64, VcsEpochKey>, HashMap<u64, SocialEpochKey>);
 
 /// Unwrap VCS and Social epoch keys across the member's current continuous epoch tenure.
 ///
@@ -482,7 +482,7 @@ pub(crate) type EpochKeyMaps = (HashMap<u64, VcsEpochKey>, HashMap<u64, SocialEp
 /// `FromJoin` apply faithfully), then walks backwards stopping at the first epoch where this
 /// KEM key was absent so a member who continuously remained active retains earlier keys across
 /// multi-invite `FromJoin` rotations without leaking prior history to newer members.
-pub(crate) fn unwrap_all_epoch_keys_for_kem(
+pub fn unwrap_all_epoch_keys_for_kem(
     epochs: &[EpochBundle],
     recipient_kem: &HybridKemKeypair,
 ) -> Result<EpochKeyMaps, CoreError> {

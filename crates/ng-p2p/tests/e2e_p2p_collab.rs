@@ -1,0 +1,268 @@
+use ng_core::{
+    init_identity_local, load_repo_state, AllowAllGate, MemoryVault, RepoSyncMode, SecretVault,
+};
+use ng_crypto::*;
+use ng_p2p::*;
+use ng_social::SocialEventKind;
+use ng_vcs::create_worktree_commit;
+use std::{fs, path::Path, sync::Arc};
+async fn user(dir: &Path) -> P2pResult<P2pClient> {
+    let v: Arc<dyn SecretVault> = Arc::new(MemoryVault::new());
+    init_identity_local(&v, dir)?;
+    let store = P2pRepoStore::open(dir, PinningPolicy::open_with_quota()).await?;
+    let node = P2pNode::start(P2pNodeConfig::loopback(), store).await?;
+    P2pClient::new(node, dir, v, Arc::new(AllowAllGate))
+}
+fn commit(p: &Path, text: &str) {
+    fs::write(p.join("readme"), text).unwrap();
+    create_worktree_commit(p, text, "user", "u@example.com", None).unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn collab() -> P2pResult<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let alice = user(&root.join("a")).await?;
+    let bob = user(&root.join("b")).await?;
+    let mallory = user(&root.join("m")).await?;
+    let a = root.join("alice");
+    let b = root.join("bob");
+    let m = root.join("mallory");
+    let id = alice
+        .init_repo(&a, "demo", RepoPolicy::default(), None)
+        .await?;
+    commit(&a, "first");
+    alice.push(&a, None).await?;
+    alice.invite_member(&a, &bob.identity, Role::Member).await?;
+    alice
+        .invite_member(&a, &mallory.identity, Role::Member)
+        .await?;
+    let t = alice.node.ticket(Some(id)).await?;
+    let mut bad = t.clone();
+    bad.epoch0_hash = Some([9; 32]);
+    assert!(bob.clone_repo(&b, &bad).await.is_err());
+    assert!(!b.exists());
+    assert_eq!(bob.node.store().count(id).await?, 0);
+    bob.clone_repo(&b, &t).await?;
+    mallory.clone_repo(&m, &t).await?;
+    assert_eq!(load_repo_state(&b)?.sync_mode, RepoSyncMode::P2p);
+    assert_eq!(fs::read_to_string(b.join("readme"))?, "first");
+    commit(&b, "bob offline");
+    commit(&a, "alice offline");
+    alice.push(&a, None).await?;
+    alice
+        .revoke_member(&a, mallory.identity.pubkey_hash())
+        .await?;
+    let stale = mallory.node.store().record(id, 1).await?;
+    assert!(matches!(
+        mallory.node.push_record(&t, stale).await,
+        Err(P2pError::StaleEpoch { latest_epoch: 3 })
+    ));
+    assert!(mallory.push(&m, Some(&t)).await.is_err());
+    bob.push(&b, Some(&t)).await?;
+    assert_eq!(load_repo_state(&b)?.current_epoch()?.epoch, 3);
+    bob.send_social_event(
+        &b,
+        SocialEventKind::ChatNote {
+            message: "offline".into(),
+            mentions: vec![],
+        },
+        None,
+    )
+    .await?;
+    bob.send_social_event(
+        &b,
+        SocialEventKind::ChatNote {
+            message: "knk güncelledim".into(),
+            mentions: vec![],
+        },
+        Some(&t),
+    )
+    .await?;
+    assert!(
+        matches!(&alice.read_feed(&a).await?[1].kind,SocialEventKind::ChatNote{message,..} if message=="knk güncelledim")
+    );
+    let bt = bob.node.ticket(Some(id)).await?;
+    let refs = alice.fetch(&a, &bt).await?;
+    let remote = refs
+        .keys()
+        .find(|k| k.starts_with(&bob.stream().remote_prefix()))
+        .unwrap();
+    assert!(alice.pull(&a, &bt, remote).await.is_err());
+    assert_eq!(fs::read_to_string(a.join("readme"))?, "alice offline");
+    for c in [alice, bob, mallory] {
+        c.node.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fresh_baseline_before_first_commit() -> P2pResult<()> {
+    let d = tempfile::tempdir()?;
+    let client = user(&d.path().join("state")).await?;
+    let path = d.path().join("repo");
+    client
+        .init_repo(&path, "demo", RepoPolicy::default(), None)
+        .await?;
+    client
+        .update_repo_policy(
+            &path,
+            RepoPolicy {
+                code_history: CodeHistoryPolicy::FreshBaseline,
+                ..Default::default()
+            },
+        )
+        .await?;
+    commit(&path, "first");
+    client.push(&path, None).await?;
+    client.node.shutdown().await
+}
+
+#[tokio::test]
+async fn cumulative_device_packs_and_admin_default() -> P2pResult<()> {
+    let d = tempfile::tempdir()?;
+    let alice = user(&d.path().join("a")).await?;
+    let bob = user(&d.path().join("b")).await?;
+    let p = d.path().join("a-repo");
+    let id = alice
+        .init_repo(&p, "demo", RepoPolicy::default(), None)
+        .await?;
+    commit(&p, "one");
+    alice.push(&p, None).await?;
+    commit(&p, "two");
+    alice.push(&p, None).await?;
+    let s = load_repo_state(&p)?;
+    assert!(!s.known_oids.is_empty());
+    assert_eq!(s.latest_manifest.unwrap().seq, 2);
+    alice.invite_member(&p, &bob.identity, Role::Member).await?;
+    let b = d.path().join("b-repo");
+    let ticket = alice.node.ticket(Some(id)).await?;
+    bob.clone_repo(&b, &ticket).await?;
+    assert_eq!(fs::read_to_string(b.join("readme"))?, "two");
+    alice.node.shutdown().await?;
+    bob.node.shutdown().await
+}
+
+#[tokio::test]
+async fn reset_hides_history_and_keeps_pre_reset_worktree_intact() -> P2pResult<()> {
+    let d = tempfile::tempdir()?;
+    let alice = user(&d.path().join("a")).await?;
+    let bob = user(&d.path().join("b")).await?;
+    let p = d.path().join("a-repo");
+    let id = alice
+        .init_repo(&p, "demo", RepoPolicy::default(), None)
+        .await?;
+    commit(&p, "previous");
+    let old = ng_vcs::inspect_repo_status(&p)?.head_oid.unwrap();
+    commit(&p, "current");
+    alice.push(&p, None).await?;
+    alice.invite_member(&p, &bob.identity, Role::Member).await?;
+    alice
+        .update_repo_policy(
+            &p,
+            RepoPolicy {
+                code_history: CodeHistoryPolicy::FreshBaseline,
+                ..Default::default()
+            },
+        )
+        .await?;
+    let b = d.path().join("b-repo");
+    let ticket = alice.node.ticket(Some(id)).await?;
+    bob.clone_repo(&b, &ticket).await?;
+    assert_eq!(fs::read_to_string(b.join("readme"))?, "current");
+    let head = ng_vcs::read_head_branch_ref(&b)?.unwrap();
+    assert!(!ng_vcs::commit_is_ancestor(&b, &old, &head)?);
+    assert!(!gix::open(&b)
+        .unwrap()
+        .has_object(gix::ObjectId::from_hex(old.as_bytes()).unwrap()));
+    assert!(ng_vcs::commit_is_ancestor(
+        &p,
+        &old,
+        &ng_vcs::read_head_branch_ref(&p)?.unwrap()
+    )?);
+    alice.node.shutdown().await?;
+    bob.node.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn fork_is_quarantined_until_admin_revokes_and_stale_writes_fail() -> P2pResult<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let alice = user(&root.join("a")).await?;
+    let vault: Arc<dyn SecretVault> = Arc::new(MemoryVault::new());
+    let state = root.join("m");
+    init_identity_local(&vault, &state)?;
+    let db = P2pRepoStore::open(&state, PinningPolicy::open_with_quota()).await?;
+    let node = P2pNode::start(P2pNodeConfig::loopback(), db).await?;
+    let mallory = P2pClient::new(node, &state, vault.clone(), Arc::new(AllowAllGate))?;
+    let dev = vault.load_device_identity()?.unwrap();
+    let a = root.join("alice");
+    let m = root.join("mallory");
+    let id = alice
+        .init_repo(&a, "demo", RepoPolicy::default(), None)
+        .await?;
+    alice
+        .invite_member(&a, &mallory.identity, Role::Member)
+        .await?;
+    let t = alice.node.ticket(Some(id)).await?;
+    mallory.clone_repo(&m, &t).await?;
+    let epochs = mallory.node.store().epochs(id).await?;
+    let (vcs, social) = ng_core::backup::unwrap_all_epoch_keys_for_kem(&epochs, &dev.kem)?;
+    let stream = mallory.stream();
+    let message = |text: &str| -> P2pResult<Record> {
+        let payload = ng_social::SocialEventPayload {
+            author_display_hint: "m".into(),
+            created_at_unix: 0,
+            kind: SocialEventKind::ChatNote {
+                message: text.into(),
+                mentions: vec![],
+            },
+        };
+        Ok(Record::Social(P2pSocialEnvelope {
+            device_id: dev.device_id,
+            event: ng_social::create_signed_event(
+                id,
+                &social[&1],
+                1,
+                None,
+                &payload,
+                &dev.signing,
+                stream.author_pubkey_hash,
+            )?,
+        }))
+    };
+    mallory.node.push_record(&t, message("one")?).await?;
+    assert!(matches!(
+        mallory.node.push_record(&t, message("two")?).await,
+        Err(P2pError::Equivocation)
+    ));
+    assert!(alice.node.store().quarantined(id, stream).await?);
+    assert!(alice.read_feed(&a).await?.is_empty());
+    alice.revoke_member(&a, stream.author_pubkey_hash).await?;
+    assert!(!alice.node.store().quarantined(id, stream).await?);
+    let chunks = ng_vcs::split_and_encrypt_pack(id, &vcs[&1], b"late")?.1;
+    let blobs = Record::Blobs(SignedBlobBatch::sign(id, stream, chunks, &dev.signing)?);
+    let manifest = Record::Manifest(P2pManifestEnvelope {
+        device_id: dev.device_id,
+        manifest: ng_vcs::create_signed_manifest(
+            id,
+            &vcs[&1],
+            1,
+            None,
+            &ng_vcs::ManifestPayload {
+                repo_name: "late".into(),
+                refs: Default::default(),
+                pack_manifest: vec![],
+            },
+            &dev.signing,
+            stream.author_pubkey_hash,
+        )?,
+    });
+    for late in [message("late")?, blobs, manifest] {
+        assert!(matches!(
+            mallory.node.push_record(&t, late).await,
+            Err(P2pError::StaleEpoch { latest_epoch: 2 })
+        ));
+    }
+    alice.node.shutdown().await?;
+    mallory.node.shutdown().await
+}

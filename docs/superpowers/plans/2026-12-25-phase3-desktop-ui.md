@@ -1,5 +1,7 @@
 # Netground Phase 3 (Dedicated Desktop Software UI — `apps/ng-desktop`) Implementation Plan
 
+> Tamamlandı. Kutular, main dalındaki teslim edilen kapsamı geriye dönük gösterir. Geçmişteki test çalıştırma sırasının kaydı değildir.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build Netground's dedicated native desktop application (`apps/ng-desktop`) using Tauri 2 with zero Node.js dependencies, implementing the 4-zone Discord + GitHub hybrid dark-mode Zero-Trust UI, Chat↔Code bridge, Command Palette (`Ctrl+K`), live MCP `stdio` approval modal via local IPC, and transparent local/BYOK AI Review & Drafting drawer.
@@ -122,25 +124,25 @@ Netground/
   - `pub fn list_commit_history(repo_path: &Path, rev: Option<&str>, limit: usize) -> Result<Vec<CommitSummary>, VcsError>` (walks parent chain cleanly in reverse-chronological order capped at `limit <= 500`)
   - `pub fn resolve_short_commit_hash(repo_path: &Path, prefix: &str) -> Result<ShortHashResolution, VcsError>` (validates hex `4..=40` chars, walks reachable commits from local/remote refs without panicking)
 
-- [ ] **Step 1: Write failing tests in `crates/ng-vcs/tests/browse_ops.rs` covering Review Focus #5**
+- [x] **Step 1: Write failing tests in `crates/ng-vcs/tests/browse_ops.rs` covering Review Focus #5**
 
 Test listing tree files, reading text & binary files, rejecting `../`, `.git/config`, `.netground/repo.bin`, symlink paths, walking multi-commit history, and resolving `#a1b2c3` unique / unknown / invalid short hashes.
 
-- [ ] **Step 2: Run test to verify failure**
+- [x] **Step 2: Run test to verify failure**
 
 Run: `cargo test -p ng-vcs --test browse_ops`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `crates/ng-vcs/src/browse.rs` and export from `lib.rs`**
+- [x] **Step 3: Implement `crates/ng-vcs/src/browse.rs` and export from `lib.rs`**
 
 Reuse `git_bridge` and `worktree` path/rev validators strictly; never shell out to `git`.
 
-- [ ] **Step 4: Run tests and lints**
+- [x] **Step 4: Run tests and lints**
 
 Run: `cargo test -p ng-vcs; cargo clippy -p ng-vcs --no-deps --all-targets -- -D warnings; cargo fmt --check`
 Expected: PASS (0 warnings).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/ng-vcs/
@@ -165,25 +167,25 @@ git commit -m "feat(ng-vcs): add pure-Rust file tree, bounded file reader and co
   - `pub struct DesktopIpcApprovalGate` implementing `ng_core::HumanApprovalGate` — reads `<state_dir>/desktop_approval.json`, posts the approval request with `Authorization: Bearer <token>` over loopback HTTP with bounded timeout (e.g. 120s), and **ALWAYS fails closed (`Ok(false)`)** if the file is missing, `ng-desktop` is closed, the token is rejected, or the request times out!
   - Wire `DesktopIpcApprovalGate` in `crates/ng-cli/src/main.rs` for `ng mcp serve --transport stdio` (replacing static `DenyAllGate` while preserving identical fail-closed behavior whenever `ng-desktop` is not running!).
 
-- [ ] **Step 1: Write failing tests in `crates/ng-mcp/tests/approval_ipc.rs` covering Review Focus #2**
+- [x] **Step 1: Write failing tests in `crates/ng-mcp/tests/approval_ipc.rs` covering Review Focus #2**
 
 Test: (a) missing `desktop_approval.json` -> `DesktopIpcApprovalGate` returns `Ok(false)` (fail-closed); (b) wrong bearer token -> `401`, cross-origin `Origin: https://evil.example` -> `403`, non-loopback `Host` -> `403`; (c) valid bridge + `DesktopIpcApprovalGate`: caller awaits while desktop inspects `list_pending()` and responds `true` -> `Ok(true)`, responds `false` -> `Ok(false)`; (d) dropping bridge deletes `desktop_approval.json` and subsequent calls fail closed (`Ok(false)`).
 
-- [ ] **Step 2: Run test to verify failure**
+- [x] **Step 2: Run test to verify failure**
 
 Run: `cargo test -p ng-mcp --test approval_ipc`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `crates/ng-mcp/src/approval_ipc.rs`, export from `ng-mcp/src/lib.rs`, and wire `DesktopIpcApprovalGate` into `ng-cli/src/main.rs`**
+- [x] **Step 3: Implement `crates/ng-mcp/src/approval_ipc.rs`, export from `ng-mcp/src/lib.rs`, and wire `DesktopIpcApprovalGate` into `ng-cli/src/main.rs`**
 
 Reuse `transport_http`'s loopback `Host`/`Origin` and constant-time BLAKE3 bearer verification helpers (`pub(crate)`) with zero duplication!
 
-- [ ] **Step 4: Run tests and lints**
+- [x] **Step 4: Run tests and lints**
 
 Run: `cargo test -p ng-mcp -p ng-cli; cargo clippy --workspace --all-targets -- -D warnings; cargo fmt --check`
 Expected: PASS (0 warnings).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add crates/ng-mcp/ crates/ng-cli/
@@ -216,23 +218,23 @@ git commit -m "feat(ng-mcp): add loopback DesktopApprovalBridge IPC and wire fai
     - Backup Vault (`list_snapshots`, `create_snapshot`, `export_cold_backup`, `restore_cold_backup`)
     - Security & MCP Hub (`update_repo_policy`, `invite_member`, `revoke_member`, `get_mcp_config`, `list_mcp_grants`, `set_mcp_grant`, `revoke_mcp_grant`, `read_mcp_audit`)
 
-- [ ] **Step 1: Write failing tests in `apps/ng-desktop/tests/desktop_backend.rs` covering Review Focus #3 (honest `get_crypto_proof` — verified on signed manifest/commit, `verified: false` on uncommitted worktree edits) + `#a1b2c3` inline commit card resolution + encrypted `#genel` channel messaging + Command Palette search against live `ng-server`**
+- [x] **Step 1: Write failing tests in `apps/ng-desktop/tests/desktop_backend.rs` covering Review Focus #3 (honest `get_crypto_proof` — verified on signed manifest/commit, `verified: false` on uncommitted worktree edits) + `#a1b2c3` inline commit card resolution + encrypted `#genel` channel messaging + Command Palette search against live `ng-server`**
 
-- [ ] **Step 2: Run test to verify failure**
+- [x] **Step 2: Run test to verify failure**
 
 Run: `cargo test -p ng-desktop --test desktop_backend`
 Expected: FAIL.
 
-- [ ] **Step 3: Scaffold `apps/ng-desktop` (Cargo.toml, build.rs, tauri.conf.json with strict offline CSP, valid PNG/ICO icons, minimal placeholder `ui/index.html`) and implement `src/backend.rs` and `src/lib.rs`**
+- [x] **Step 3: Scaffold `apps/ng-desktop` (Cargo.toml, build.rs, tauri.conf.json with strict offline CSP, valid PNG/ICO icons, minimal placeholder `ui/index.html`) and implement `src/backend.rs` and `src/lib.rs`**
 
 Ensure `DesktopBackend` uses `MemoryVault` cleanly in tests and `OsKeyringVault` in production, and derives `CryptoProofView.verified` strictly from verified `ng-core` manifest/epoch state (returning `verified: false, status_label: "Yerel Değişiklik — İmzalanmadı"` for uncommitted worktree diffs!).
 
-- [ ] **Step 4: Run tests and lints**
+- [x] **Step 4: Run tests and lints**
 
 Run: `cargo test -p ng-desktop; cargo clippy --workspace --all-targets -- -D warnings; cargo fmt --check`
 Expected: PASS (0 warnings).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add Cargo.toml Cargo.lock apps/ng-desktop/
@@ -260,25 +262,25 @@ git commit -m "feat(ng-desktop): scaffold Tauri 2 app and implement DesktopBacke
     - `pub fn build_context_preview(repo_path: &Path, repo_name: &str, selected_paths: &[String], include_diff: bool) -> Result<AiContextPreview, DesktopError>` (validates EVERY path via `ng-vcs` — rejects `.git/`, `.netground/`, `..`, symlinks, and enforces `<= MAX_AI_CONTEXT_BYTES`!)
     - `pub async fn run_assistant(config: &AiEndpointConfig, repo_path: &Path, repo_name: &str, selected_paths: &[String], include_diff: bool, mode: AiTaskMode, prompt: &str) -> Result<AiResponse, DesktopError>` (read-only & drafting ONLY; supports Ollama `/api/chat` and OpenAI-compatible `/v1/chat/completions` with bounded response cap & timeout!)
 
-- [ ] **Step 1: Write failing tests in `apps/ng-desktop/tests/ai_assistant.rs` covering Review Focus #4**
+- [x] **Step 1: Write failing tests in `apps/ng-desktop/tests/ai_assistant.rs` covering Review Focus #4**
 
 Test: (a) `build_context_preview` rejects `.git/config`, `.netground/repo.bin`, `../secret.txt`, and `> 256 KiB` total context BEFORE any HTTP call; (b) loopback mock Ollama `/api/chat` returns a review response and receives ONLY the exact user-selected files; (c) loopback mock OpenAI-compatible `/v1/chat/completions` attaches `Authorization: Bearer <byok>` and returns a `"knk güncelledim"` draft without modifying any file on disk.
 
-- [ ] **Step 2: Run test to verify failure**
+- [x] **Step 2: Run test to verify failure**
 
 Run: `cargo test -p ng-desktop --test ai_assistant`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `apps/ng-desktop/src/ai_assistant.rs` and export from `lib.rs`**
+- [x] **Step 3: Implement `apps/ng-desktop/src/ai_assistant.rs` and export from `lib.rs`**
 
 Enforce HTTP timeout (60s), `redirect::Policy::none()`, bounded response read (`<= 2 MiB`), and clean redaction of `api_key` in `Debug`.
 
-- [ ] **Step 4: Run tests and lints**
+- [x] **Step 4: Run tests and lints**
 
 Run: `cargo test -p ng-desktop; cargo clippy -p ng-desktop --no-deps --all-targets -- -D warnings; cargo fmt --check`
 Expected: PASS (0 warnings).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add apps/ng-desktop/
@@ -305,28 +307,28 @@ git commit -m "feat(ng-desktop): add read-only Review & Drafting AI client with 
 - Consumes: Tauri 2 `window.__TAURI__.core.invoke` & `window.__TAURI__.event.listen` (wired in Task 7).
 - Produces: Complete CSS design system (`#090B0E`, `#0E1014`, `#12151C`, `#161920`, `#262C3A`, semantic accents `#22C55E`/`#3B82F6`/`#F59E0B`/`#EF4444`, sans + monospace typography, `:focus-visible`, `prefers-reduced-motion`), 4-zone responsive desktop layout, pure-SVG icon library (zero emojis), XSS-safe DOM syntax highlighter (`syntax.js`), `Ctrl+K`/`Cmd+K` Command Palette (`command_palette.js`), and clickable `"Doğrulandı (Ed25519 + ML-DSA-65)"` Zero-Trust popover (`security_popover.js`).
 
-- [ ] **Step 1: Write UI security & static integrity checks (Rust test in `apps/ng-desktop/tests/ui_static_audit.rs` verifying Review Focus #1)**
+- [x] **Step 1: Write UI security & static integrity checks (Rust test in `apps/ng-desktop/tests/ui_static_audit.rs` verifying Review Focus #1)**
 
 Create a fast Rust test that inspects `tauri.conf.json` and EVERY `.html` / `.css` / `.js` file under `apps/ng-desktop/ui/`:
 - Asserts `tauri.conf.json` CSP contains `default-src 'self'` and `connect-src 'none'` and omits `unsafe-inline` / `unsafe-eval`.
 - Asserts NO file under `ui/` contains `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval(`, `new Function`, or external `http://` / `https://` script/font URLs!
 - Asserts `index.html` contains all 4 layout zone landmarks (`#workspace-rail`, `#nav-sidebar`, `#main-workspace`, `#context-inspector`) and `#command-palette-modal` and `#approval-modal`.
 
-- [ ] **Step 2: Run test to verify failure**
+- [x] **Step 2: Run test to verify failure**
 
 Run: `cargo test -p ng-desktop --test ui_static_audit`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `index.html`, `styles/{tokens,layout,components}.css`, and core `ui/src/*.js` modules**
+- [x] **Step 3: Implement `index.html`, `styles/{tokens,layout,components}.css`, and core `ui/src/*.js` modules**
 
 Follow all visual & UX rules from the user spec and `ui-ux-pro-max`: crisp 1px borders, low-fatigue dark anthracite surfaces (`#0E1014`, `#161920`), zero emojis in chrome, keyboard-navigable `Ctrl+K` palette, clean inline SVGs, 100% `textContent` / DOM-node rendering!
 
-- [ ] **Step 4: Run static audit test**
+- [x] **Step 4: Run static audit test**
 
 Run: `cargo test -p ng-desktop --test ui_static_audit`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add apps/ng-desktop/
@@ -357,23 +359,23 @@ git commit -m "feat(ng-desktop): build 4-zone dark-mode shell, tokens, Ctrl+K pa
   - **Backup Vault & Security Center (`vault_security_view.js`):** Server snapshots timeline, `.ngbak` export & offline Recovery Kit restore, Recovery Kit creation, Safety Number verification cards, member invite/revoke, and Strict Signing Mode toggle.
   - **AI & MCP Hub (`mcp_ai_view.js`) + Live Approval Modal (`approval_modal.js`):** Claude / Codex / Antigravity config generator & copy button, per-repo agent grants (`read`/`draft`/`write-guarded`), decrypted encrypted audit log table, transparent **Review & Drafting AI Drawer** (shows exact `AiContextPreview` before sending!), and the **Live MCP `WriteGuarded` Approval Modal** (Onayla / Reddet).
 
-- [ ] **Step 1: Extend `apps/ng-desktop/tests/ui_static_audit.rs` to assert all view modules exist, pass the zero-`innerHTML` / zero-`eval` / zero-external-URL security audit, and are imported by `main.js`**
+- [x] **Step 1: Extend `apps/ng-desktop/tests/ui_static_audit.rs` to assert all view modules exist, pass the zero-`innerHTML` / zero-`eval` / zero-external-URL security audit, and are imported by `main.js`**
 
-- [ ] **Step 2: Run test to verify failure**
+- [x] **Step 2: Run test to verify failure**
 
 Run: `cargo test -p ng-desktop --test ui_static_audit`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement all view modules (`sidebar.js`, `code_view.js`, `chat_view.js`, `inspector.js`, `vault_security_view.js`, `mcp_ai_view.js`, `approval_modal.js`, `main.js`)**
+- [x] **Step 3: Implement all view modules (`sidebar.js`, `code_view.js`, `chat_view.js`, `inspector.js`, `vault_security_view.js`, `mcp_ai_view.js`, `approval_modal.js`, `main.js`)**
 
 Ensure every interactive control has keyboard access, visible focus rings, `aria-label` on icon-only buttons, and zero `innerHTML` usage.
 
-- [ ] **Step 4: Run static audit test**
+- [x] **Step 4: Run static audit test**
 
 Run: `cargo test -p ng-desktop --test ui_static_audit`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add apps/ng-desktop/
@@ -394,18 +396,18 @@ git commit -m "feat(ng-desktop): implement Code/Chat views, Chat-Code bridge, In
 - Consumes: `DesktopBackend` (Task 3), `AiAssistant` (Task 4), `DesktopApprovalBridge` (Task 2), `tauri::Manager` / `Emitter`.
 - Produces: Complete compiled native Windows desktop executable `target/debug/ng-desktop.exe` (and verified `tauri::generate_handler![...]` matching every `invoke(...)` command name used in `ui/src/bridge.js` 1:1!), live WebSocket signal forwarding (`netground://repo-signal`) and live approval modal event emission (`netground://approval-requested`).
 
-- [ ] **Step 1: Add command-parity test in `ui_static_audit.rs` verifying EVERY `invoke('...')` command name in `ui/src/bridge.js` matches a registered `#[tauri::command]` in `src/tauri_commands.rs`, plus full MCP IPC live-approval E2E test in `tests/desktop_backend.rs`**
+- [x] **Step 1: Add command-parity test in `ui_static_audit.rs` verifying EVERY `invoke('...')` command name in `ui/src/bridge.js` matches a registered `#[tauri::command]` in `src/tauri_commands.rs`, plus full MCP IPC live-approval E2E test in `tests/desktop_backend.rs`**
 
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 2: Run tests to verify failure**
 
 Run: `cargo test -p ng-desktop`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement `src/tauri_commands.rs` and `src/main.rs`**
+- [x] **Step 3: Implement `src/tauri_commands.rs` and `src/main.rs`**
 
 Register all Tauri commands, start `DesktopApprovalBridge` on startup (emitting `netground://approval-requested` events to the main window whenever an external Claude/Codex/Antigravity MCP agent requests a `WriteGuarded` action!), subscribe to active repos' WebSocket signals (`netground://repo-signal`) for live `"knk güncelledim"` notifications, and clean up `desktop_approval.json` cleanly on app exit!
 
-- [ ] **Step 4: Run full workspace verification & build native `ng-desktop` binary**
+- [x] **Step 4: Run full workspace verification & build native `ng-desktop` binary**
 
 Run:
 ```powershell
@@ -416,7 +418,7 @@ cargo build -p ng-desktop
 ```
 Expected: ALL FOUR commands exit `0` with 0 warnings, and `target/debug/ng-desktop.exe` is built cleanly!
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```powershell
 git add apps/ng-desktop/

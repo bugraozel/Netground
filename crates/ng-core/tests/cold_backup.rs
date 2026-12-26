@@ -3023,3 +3023,74 @@ async fn fresh_baseline_post_reset_push_does_not_leak_legacy_branch_or_tag() {
         scan_git_objects_for_leaks(path, &forbidden);
     }
 }
+
+#[tokio::test]
+async fn server_operations_reject_p2p_before_network_or_mutation() {
+    let profile = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    let path = repo.path();
+    let transport = MockTransport::new(Default::default());
+    let client = NetgroundClient::new(
+        transport.clone(),
+        Arc::new(MemoryVault::default()),
+        Arc::new(AllowAllGate),
+        profile.path(),
+    );
+    client.init_identity(None).await.unwrap();
+    client
+        .init_repo(path, "local", RepoPolicy::default())
+        .await
+        .unwrap();
+    let mut state = load_repo_state(path).unwrap();
+    state.sync_mode = ng_core::RepoSyncMode::P2p;
+    ng_core::save_repo_state(path, &state).unwrap();
+    let archive = profile.path().join("sample.ngbak");
+    transport.reset_calls();
+
+    assert_eq!(client.repo_info(path).unwrap().repo_id, state.repo_id);
+    assert!(client.state_root_fingerprint(path).is_ok());
+    assert!(client.read_feed(path).await.unwrap().is_empty());
+    macro_rules! denied {
+        ($op:expr) => {
+            assert!(
+                matches!($op, Err(CoreError::InvalidArgument(_))),
+                "{}",
+                stringify!($op)
+            )
+        };
+    }
+    denied!(client.fetch(path).await);
+    denied!(client.pull(path).await);
+    denied!(client.preflight_push(path, None).await);
+    denied!(client.push(path, None).await);
+    denied!(client.send_chat_note(path, "hello").await);
+    denied!(client.list_server_snapshots(path).await);
+    denied!(client.create_server_snapshot(path, "test").await);
+    denied!(client.export_cold_backup(path, &archive).await);
+    denied!(client.update_repo_policy(path, RepoPolicy::default()).await);
+    denied!(client.revoke_member(path, [0; 32]).await);
+    denied!(
+        client
+            .invite_member(
+                path,
+                &client.export_member_invite_bundle().unwrap(),
+                Role::Member
+            )
+            .await
+    );
+    denied!(
+        client
+            .init_repo(path, "overwrite", RepoPolicy::default())
+            .await
+    );
+    denied!(client.clone_repo(state.repo_id, path).await);
+    denied!(
+        client
+            .restore_cold_backup_with_gate(&archive, &[], "", path)
+            .await
+    );
+    denied!(restore_cold_backup(&archive, &[], "", path));
+    assert_eq!(transport.call_count(), 0);
+    assert_eq!(load_repo_state(path).unwrap(), state);
+    assert!(!archive.exists());
+}

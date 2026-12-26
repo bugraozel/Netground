@@ -1,0 +1,426 @@
+//! Append-only replication journal. Signed pages retain their original order,
+//! while downloads by logical blob id select the first verified ciphertext.
+use crate::*;
+use ng_crypto::EpochBundle;
+use ng_vcs::EncryptedBlobChunk;
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
+    Row, SqlitePool,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use uuid::Uuid;
+
+pub struct PeerRegistry(pub PathBuf);
+impl PeerRegistry {
+    pub fn load(&self) -> P2pResult<Vec<PeerTicketPayload>> {
+        match std::fs::read(self.0.join("p2p_peers.json")) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub fn save(&self, peers: &[PeerTicketPayload]) -> P2pResult<()> {
+        std::fs::create_dir_all(&self.0)?;
+        let tmp = self.0.join(format!("{}.tmp", Uuid::new_v4()));
+        std::fs::write(&tmp, serde_json::to_vec_pretty(peers)?)?;
+        std::fs::rename(tmp, self.0.join("p2p_peers.json"))?;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct P2pRepoStore {
+    db: SqlitePool,
+    base: PathBuf,
+    gate: Arc<LocalPolicyGate>,
+}
+
+fn invalid(s: &str) -> P2pError {
+    P2pError::Invalid(s.into())
+}
+fn digest(bytes: Vec<u8>) -> P2pResult<Hash> {
+    bytes.try_into().map_err(|_| invalid("invalid digest"))
+}
+fn metadata(bytes: &[u8]) -> P2pResult<Record> {
+    Ok(postcard::from_bytes(bytes)?)
+}
+fn kind(r: &Record) -> &'static str {
+    match r {
+        Record::Epoch(_) => "epoch",
+        Record::Manifest(_) => "manifest",
+        Record::Social(_) => "social",
+        Record::Blobs(_) => "blob",
+        Record::Proof(_) => "proof",
+    }
+}
+fn chain(r: &Record) -> (u64, Option<Hash>, Hash) {
+    match r {
+        Record::Manifest(m) => (
+            m.manifest.seq,
+            m.manifest.prev_state_hash,
+            m.manifest.state_hash(),
+        ),
+        Record::Social(s) => (s.event.seq, s.event.prev_event_hash, s.event.event_hash()),
+        Record::Epoch(e) => (e.epoch, None, epoch_bundle_hash(e)),
+        _ => (0, None, [0; 32]),
+    }
+}
+fn conflict(a: Record, b: Record) -> P2pResult<EquivocationProof> {
+    Ok(match (a, b) {
+        (Record::Epoch(x), Record::Epoch(y)) => EquivocationProof::EpochConflict(x, y),
+        (Record::Manifest(x), Record::Manifest(y)) => EquivocationProof::ManifestConflict(x, y),
+        (Record::Social(x), Record::Social(y)) => EquivocationProof::SocialConflict(x, y),
+        _ => return Err(invalid("incompatible records")),
+    })
+}
+
+impl P2pRepoStore {
+    pub async fn open(dir: &Path, policy: PinningPolicy) -> P2pResult<Self> {
+        std::fs::create_dir_all(dir)?;
+        let opts = SqliteConnectOptions::new()
+            .filename(dir.join("p2p.sqlite"))
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal);
+        let db = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(opts)
+            .await?;
+        sqlx::raw_sql("CREATE TABLE IF NOT EXISTS journal(
+ repo BLOB, idx INTEGER, hash BLOB, kind TEXT, stream BLOB, seq INTEGER, data BLOB, size INTEGER,
+ PRIMARY KEY(repo,idx), UNIQUE(repo,hash));
+ CREATE INDEX IF NOT EXISTS streams ON journal(repo,kind,stream,seq);
+ CREATE TABLE IF NOT EXISTS chunks(repo BLOB,page BLOB, pos INTEGER,logical BLOB,cipher BLOB,PRIMARY KEY(repo,page,pos));
+ CREATE INDEX IF NOT EXISTS logical ON chunks(repo,logical);
+ CREATE TABLE IF NOT EXISTS quarantine(repo BLOB,stream BLOB,PRIMARY KEY(repo,stream));").execute(&db).await?;
+        Ok(Self {
+            db,
+            base: dir.join("p2p-blobs"),
+            gate: Arc::new(LocalPolicyGate::new(policy)),
+        })
+    }
+    fn file(&self, id: Uuid, h: Hash) -> PathBuf {
+        self.base
+            .join(id.to_string())
+            .join(format!("{}.bin", blake3::Hash::from(h).to_hex()))
+    }
+    pub async fn count(&self, id: Uuid) -> P2pResult<u64> {
+        Ok(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM journal WHERE repo=?")
+                .bind(id)
+                .fetch_one(&self.db)
+                .await? as u64,
+        )
+    }
+    pub async fn has(&self, id: Uuid, hash: Hash) -> P2pResult<bool> {
+        Ok(
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM journal WHERE repo=? AND hash=?)")
+                .bind(id)
+                .bind(hash.to_vec())
+                .fetch_one(&self.db)
+                .await?,
+        )
+    }
+    pub async fn record_id(&self, id: Uuid, index: u64) -> P2pResult<(Hash, bool)> {
+        let row = sqlx::query("SELECT hash,kind='blob' FROM journal WHERE repo=? AND idx=?")
+            .bind(id)
+            .bind(index as i64)
+            .fetch_optional(&self.db)
+            .await?
+            .ok_or(P2pError::NotFound)?;
+        Ok((digest(row.try_get(0)?)?, row.try_get(1)?))
+    }
+    async fn read_chunk(&self, id: Uuid, h: Hash) -> P2pResult<EncryptedBlobChunk> {
+        let bytes = tokio::fs::read(self.file(id, h)).await?;
+        let chunk = postcard::from_bytes(&bytes)?;
+        if ciphertext_hash(&chunk) != h {
+            return Err(invalid("damaged blob"));
+        }
+        Ok(chunk)
+    }
+    pub async fn chunk(&self, id: Uuid, logical: Hash) -> P2pResult<EncryptedBlobChunk> {
+        let row = sqlx::query_scalar(
+            "SELECT cipher FROM chunks WHERE repo=? AND logical=? ORDER BY rowid LIMIT 1",
+        )
+        .bind(id)
+        .bind(logical.to_vec())
+        .fetch_optional(&self.db)
+        .await?
+        .ok_or(P2pError::NotFound)?;
+        let c = self.read_chunk(id, digest(row)?).await?;
+        if c.blob_id != logical {
+            return Err(invalid("blob id mismatch"));
+        }
+        Ok(c)
+    }
+    pub async fn record(&self, id: Uuid, index: u64) -> P2pResult<Record> {
+        let row = sqlx::query("SELECT hash,data FROM journal WHERE repo=? AND idx=?")
+            .bind(id)
+            .bind(index as i64)
+            .fetch_optional(&self.db)
+            .await?
+            .ok_or(P2pError::NotFound)?;
+        let mut r = metadata(row.try_get("data")?)?;
+        if let Record::Blobs(page) = &mut r {
+            let hashes = sqlx::query_scalar(
+                "SELECT cipher FROM chunks WHERE repo=? AND page=? ORDER BY pos",
+            )
+            .bind(id)
+            .bind(row.try_get::<Vec<u8>, _>("hash")?)
+            .fetch_all(&self.db)
+            .await?;
+            for h in hashes {
+                page.chunks.push(self.read_chunk(id, digest(h)?).await?)
+            }
+        }
+        if blake3::hash(&postcard::to_stdvec(&r)?)
+            .as_bytes()
+            .as_slice()
+            != row.try_get::<&[u8], _>("hash")?
+        {
+            return Err(invalid("journal hash mismatch"));
+        }
+        Ok(r)
+    }
+    pub async fn epochs(&self, id: Uuid) -> P2pResult<Vec<EpochBundle>> {
+        let rows = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT data FROM journal WHERE repo=? AND kind='epoch' ORDER BY seq",
+        )
+        .bind(id)
+        .fetch_all(&self.db)
+        .await?;
+        decode_epochs(rows)
+    }
+    pub async fn metadata_records(&self, id: Uuid) -> P2pResult<Vec<Record>> {
+        sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT data FROM journal WHERE repo=? AND kind IN ('manifest','social') ORDER BY idx",
+        )
+        .bind(id)
+        .fetch_all(&self.db)
+        .await?
+        .iter()
+        .map(|d| metadata(d))
+        .collect()
+    }
+    pub async fn quarantined(&self, id: Uuid, stream: StreamId) -> P2pResult<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM quarantine WHERE repo=? AND (stream=? OR stream=X''))",
+        )
+        .bind(id)
+        .bind(postcard::to_stdvec(&stream)?)
+        .fetch_one(&self.db)
+        .await?)
+    }
+    pub async fn push(&self, r: Record) -> P2pResult<()> {
+        self.insert(r, false).await
+    }
+    pub(crate) async fn ingest_history(&self, r: Record) -> P2pResult<()> {
+        self.insert(r, true).await
+    }
+
+    async fn insert(&self, mut r: Record, historical: bool) -> P2pResult<()> {
+        let id = r.repo_id();
+        // Serialize admission and quota decisions across connections and processes.
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let rows = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT data FROM journal WHERE repo=? AND kind='epoch' ORDER BY seq",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let epochs = decode_epochs(rows)?;
+        let latest = epochs.last().map(|e| e.epoch);
+        let at = usize::try_from(r.epoch()).map_err(|_| invalid("epoch overflow"))?;
+        let epoch = || epochs.get(at).ok_or(P2pError::NotFound);
+        let live = matches!(
+            r,
+            Record::Blobs(_) | Record::Social(_) | Record::Manifest(_)
+        );
+        if live && !historical && latest.is_some_and(|n| r.epoch() < n) {
+            return Err(P2pError::StaleEpoch {
+                latest_epoch: latest.unwrap(),
+            });
+        }
+        let stream = r
+            .stream()
+            .map(|s| postcard::to_stdvec(&s))
+            .transpose()?
+            .unwrap_or_default();
+        let mut collision = false;
+        if !matches!(r, Record::Proof(_)) {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM quarantine WHERE repo=? AND (stream=? OR stream=X''))",
+            )
+            .bind(id)
+            .bind(&stream)
+            .fetch_one(&mut *tx)
+            .await?;
+            if blocked {
+                return Err(P2pError::Quarantined);
+            }
+        }
+        match &r {
+            Record::Epoch(e) => {
+                if at > epochs.len() {
+                    return Err(invalid("missing previous epoch"));
+                }
+                verify_epoch(e, at.checked_sub(1).and_then(|n| epochs.get(n)))?;
+            }
+            Record::Manifest(m) => verify_manifest(m, epoch()?)?,
+            Record::Social(s) => verify_social(s, epoch()?)?,
+            Record::Blobs(b) => verify_blobs(b, epoch()?)?,
+            Record::Proof(p) => verify_proof(p, &epochs)?,
+        }
+        let (seq, prev, head) = chain(&r);
+        let n = i64::try_from(seq).map_err(|_| invalid("sequence overflow"))?;
+        if matches!(
+            r,
+            Record::Manifest(_) | Record::Social(_) | Record::Epoch(_)
+        ) {
+            let prior=sqlx::query_scalar::<_,Vec<u8>>("SELECT data FROM journal WHERE repo=? AND kind=? AND stream=? AND seq<=? ORDER BY seq DESC LIMIT 1").bind(id).bind(kind(&r)).bind(&stream).bind(n).fetch_optional(&mut *tx).await?;
+            if let Some(bytes) = prior {
+                let old = metadata(&bytes)?;
+                let (old_seq, _, old_head) = chain(&old);
+                if old_seq == seq {
+                    if old_head == head {
+                        return Ok(());
+                    }
+                    let proof = conflict(old, r)?;
+                    verify_proof(&proof, &epochs)?;
+                    r = Record::Proof(proof);
+                    collision = true;
+                } else if live
+                    && (old_seq + 1 != seq || Some(old_head) != prev || r.epoch() < old.epoch())
+                {
+                    return Err(invalid("broken stream"));
+                }
+            } else if live && (seq != 1 || prev.is_some()) {
+                return Err(invalid("missing stream root"));
+            }
+        }
+        let bytes = postcard::to_stdvec(&r)?;
+        let size = bytes.len();
+        // Reserve RPC tags and space to transport two conflicting statements.
+        let cap = match r {
+            Record::Blobs(_) => MAX_BLOB_RPC_BYTES - 1,
+            Record::Proof(_) => MAX_CONTROL_RPC_BYTES - 1,
+            _ => (MAX_CONTROL_RPC_BYTES - 4) / 2,
+        };
+        if size > cap {
+            return Err(invalid("record exceeds frame limit"));
+        }
+        let hash = blake3::hash(&bytes).as_bytes().to_vec();
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM journal WHERE repo=? AND hash=?)")
+                .bind(id)
+                .bind(&hash)
+                .fetch_one(&mut *tx)
+                .await?;
+        if exists {
+            return Ok(());
+        }
+        let root = epochs
+            .first()
+            .or(match &r {
+                Record::Epoch(e) => Some(e),
+                _ => None,
+            })
+            .ok_or(P2pError::NotFound)?;
+        let totals=sqlx::query("SELECT COUNT(DISTINCT repo),SUM(CASE WHEN repo=? THEN size END),COALESCE(SUM(size),0),COUNT(CASE WHEN repo=? THEN 1 END) FROM journal").bind(id).bind(id).fetch_one(&mut *tx).await?;
+        self.gate.check(
+            id,
+            epoch_bundle_hash(root),
+            totals.try_get::<i64, _>(0)? as u64,
+            totals.try_get::<Option<i64>, _>(1)?.map(|v| v as u64),
+            totals.try_get::<i64, _>(2)? as u64,
+            size as u64,
+        )?;
+        match &mut r {
+            Record::Blobs(page) => {
+                tokio::fs::create_dir_all(self.base.join(id.to_string())).await?;
+                for (i, c) in page.chunks.drain(..).enumerate() {
+                    let h = ciphertext_hash(&c);
+                    let path = self.file(id, h);
+                    if path.exists() {
+                        if self.read_chunk(id, h).await? != c {
+                            return Err(invalid("ciphertext already bound to another blob"));
+                        }
+                    } else {
+                        let tmp = path.with_extension(Uuid::new_v4().to_string());
+                        tokio::fs::write(&tmp, postcard::to_stdvec(&c)?).await?;
+                        tokio::fs::rename(tmp, path).await?;
+                    }
+                    sqlx::query("INSERT INTO chunks VALUES(?,?,?,?,?)")
+                        .bind(id)
+                        .bind(&hash)
+                        .bind(i as i64)
+                        .bind(c.blob_id.to_vec())
+                        .bind(h.to_vec())
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
+            Record::Proof(p) => {
+                if p.stream().is_none_or(|s| active(epochs.last(), s)) {
+                    sqlx::query("INSERT OR IGNORE INTO quarantine VALUES(?,?)")
+                        .bind(id)
+                        .bind(&stream)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
+            Record::Epoch(e) => {
+                let blocked =
+                    sqlx::query_scalar::<_, Vec<u8>>("SELECT stream FROM quarantine WHERE repo=?")
+                        .bind(id)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                for bytes in blocked {
+                    if !bytes.is_empty() && !active(Some(e), postcard::from_bytes(&bytes)?) {
+                        sqlx::query("DELETE FROM quarantine WHERE repo=? AND stream=?")
+                            .bind(id)
+                            .bind(bytes)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        sqlx::query("INSERT INTO journal VALUES(?,?,?,?,?,?,?,?)")
+            .bind(id)
+            .bind(totals.try_get::<i64, _>(3)?)
+            .bind(hash)
+            .bind(kind(&r))
+            .bind(stream)
+            .bind(n)
+            .bind(postcard::to_stdvec(&r)?)
+            .bind(size as i64)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        if collision {
+            Err(P2pError::Equivocation)
+        } else {
+            Ok(())
+        }
+    }
+}
+fn active(epoch: Option<&EpochBundle>, s: StreamId) -> bool {
+    epoch.is_some_and(|e| {
+        e.members.iter().any(|m| {
+            m.user_pubkey_hash == s.author_pubkey_hash
+                && m.devices.iter().any(|d| d.device_id == s.device_id)
+        })
+    })
+}
+fn decode_epochs(rows: Vec<Vec<u8>>) -> P2pResult<Vec<EpochBundle>> {
+    rows.iter()
+        .map(|d| match metadata(d)? {
+            Record::Epoch(e) => Ok(e),
+            _ => Err(invalid("invalid epoch row")),
+        })
+        .collect()
+}

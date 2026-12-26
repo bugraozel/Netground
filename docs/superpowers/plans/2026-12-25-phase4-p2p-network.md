@@ -41,6 +41,8 @@
 
 ## Sub-Phase 4A — Peer-to-Peer Core (`crates/ng-p2p`)
 
+> 4A implemented on local branch 2026-12-25-phase4a-p2p through c3f734b. Tests use loopback only. CLI and seed remain in 4B. The journal uses per-record digests and signed blob pages instead of separate RPCs per record kind. Each conflict statement reserves half the control frame to fit both sides of a proof.
+
 ### Task 1 (4A): `ng-p2p` Wire Protocol, `PeerTicket`, Blind PQC Verifier & `PinningPolicy` (`crates/ng-p2p`)
 
 **Files:**
@@ -56,11 +58,11 @@
   - Blind verifier (`verify.rs`): verifies `EpochBundle`, `P2pManifestEnvelope`, `P2pSocialEnvelope`, `SignedBlobBatch`, and `EquivocationProof` against active `Admin | Member` `device_id` keys without `VCS_REK`/`SOCIAL_REK`.
   - `PinningPolicy` (`Allowlist`, `OpenWithQuota`) & `LocalPolicyGate` in `policy.rs` (zero payment/receipt bloat).
 
-- [ ] **Step 1: Write failing tests in `crates/ng-p2p/tests/protocol_and_verify.rs`**
-- [ ] **Step 2: Run `cargo test -p ng-p2p --test protocol_and_verify` (Expected: FAIL)**
-- [ ] **Step 3: Implement `crates/ng-p2p/src/{error,protocol,verify,policy,lib}.rs`**
-- [ ] **Step 4: Run `cargo test -p ng-p2p --test protocol_and_verify` (Expected: PASS)**
-- [ ] **Step 5: Commit (`feat(ng-p2p): add P2P wire protocol, per-device envelopes, blind verifier and pinning policy`)**
+- [x] **Step 1: Write failing tests in `crates/ng-p2p/tests/protocol_and_verify.rs`**
+- [x] **Step 2: Run `cargo test -p ng-p2p --test protocol_and_verify` (Expected: FAIL)**
+- [x] **Step 3: Implement `crates/ng-p2p/src/{error,protocol,verify,policy,lib}.rs`**
+- [x] **Step 4: Run `cargo test -p ng-p2p --test protocol_and_verify` (Expected: PASS)**
+- [x] **Step 5: Commit (`feat(ng-p2p): add P2P wire protocol, per-device envelopes, blind verifier and pinning policy`)**
 
 ---
 
@@ -74,11 +76,11 @@
 **Interfaces:**
 - Produces: `P2pRepoStore` (SQLite WAL + `<data_dir>/p2p-blobs/<repo_id>/<hex_ciphertext_hash>.bin`), `PeerRegistry` (`<data_dir>/p2p_peers.json`), per-device manifest/social chains keyed by `(repo_id, author_pubkey_hash, device_id, seq)`, idempotent `(repo_id, blob_id)` lookup allowing independent random-nonce ciphertexts from valid members without false conflicts, per-device quarantine table + Admin `epoch + 1` revocation resolution, and `PinningPolicy` byte/repo quota accounting.
 
-- [ ] **Step 1: Write failing tests in `crates/ng-p2p/tests/store_ops.rs` (incl. two peers encrypting identical plaintext with different random nonces, same-user two devices vs single-device equivocation, stale epoch, quota)**
-- [ ] **Step 2: Run `cargo test -p ng-p2p --test store_ops` (Expected: FAIL)**
-- [ ] **Step 3: Implement `crates/ng-p2p/src/store.rs`**
-- [ ] **Step 4: Run `cargo test -p ng-p2p --test store_ops` (Expected: PASS)**
-- [ ] **Step 5: Commit (`feat(ng-p2p): implement per-device P2pRepoStore with ciphertext_hash blobs and quarantine`)**
+- [x] **Step 1: Write failing tests in `crates/ng-p2p/tests/store_ops.rs` (incl. two peers encrypting identical plaintext with different random nonces, same-user two devices vs single-device equivocation, stale epoch, quota)**
+- [x] **Step 2: Run `cargo test -p ng-p2p --test store_ops` (Expected: FAIL)**
+- [x] **Step 3: Implement `crates/ng-p2p/src/store.rs`**
+- [x] **Step 4: Run `cargo test -p ng-p2p --test store_ops` (Expected: PASS)**
+- [x] **Step 5: Commit (`feat(ng-p2p): implement per-device P2pRepoStore with ciphertext_hash blobs and quarantine`)**
 
 ---
 
@@ -92,11 +94,11 @@
 **Interfaces:**
 - Produces: `P2pNodeConfig`, `P2pEvent`, `P2pNode` (`start`, `node_id`, `ticket`, `subscribe_events`, `join_repo_topic`, `broadcast_announcement`, `sync_repo_with_peer`, `push_to_peer` with automatic `MAX_BLOBS_PER_PAGE = 8` pagination, `shutdown`).
 
-- [ ] **Step 1: Write failing loopback tests in `crates/ng-p2p/tests/p2p_sync_live.rs` (incl. multi-page `> 2.5 MiB` encrypted blob push/fetch, live gossip delivery, equivocation sync, oversized control frame rejection)**
-- [ ] **Step 2: Run `cargo test -p ng-p2p --test p2p_sync_live` (Expected: FAIL)**
-- [ ] **Step 3: Implement `crates/ng-p2p/src/node.rs`**
-- [ ] **Step 4: Run `cargo test -p ng-p2p --test p2p_sync_live` (Expected: PASS)**
-- [ ] **Step 5: Commit (`feat(ng-p2p): implement iroh 1.7 ML-KEM QUIC P2pNode, gossip and paginated sync`)**
+- [x] **Step 1: Write failing loopback tests in `crates/ng-p2p/tests/p2p_sync_live.rs` (incl. multi-page `> 2.5 MiB` encrypted blob push/fetch, live gossip delivery, equivocation sync, oversized control frame rejection)**
+- [x] **Step 2: Run `cargo test -p ng-p2p --test p2p_sync_live` (Expected: FAIL)**
+- [x] **Step 3: Implement `crates/ng-p2p/src/node.rs`**
+- [x] **Step 4: Run `cargo test -p ng-p2p --test p2p_sync_live` (Expected: PASS)**
+- [x] **Step 5: Commit (`feat(ng-p2p): implement iroh 1.7 ML-KEM QUIC P2pNode, gossip and paginated sync`)**
 
 ---
 
@@ -111,11 +113,11 @@
 - Consumes: `P2pNode`, `P2pRepoStore`, `PeerRegistry`, Phase 3.1 `checkout_ref_safely` + `export_fresh_baseline_bundle` + versioned `repo.bin` v2 + `init_identity_local`.
 - Produces: `P2pClient` (`init_repo`, `clone_repo` enforcing `epoch0_hash`, `push` with auto-sync & `StaleEpoch` re-seal, `fetch`, safe non-destructive `pull` under `refs/remotes/p2p/<short_author>-<short_device>/<branch>`, `send_social_event`, `read_feed`, `invite_member`, `revoke_member`, `update_repo_policy`).
 
-- [ ] **Step 1: Write failing E2E tests in `crates/ng-p2p/tests/e2e_p2p_collab.rs` (Alice ↔ Bob serverless concurrent offline commits + `"knk güncelledim"`, same-file independent encryption non-collision, spoofed `epoch0_hash` clone rejection, Mallory revocation `StaleEpoch` vs Bob offline re-seal, device equivocation quarantine + Admin revoke resolution)**
-- [ ] **Step 2: Run `cargo test -p ng-p2p --test e2e_p2p_collab` (Expected: FAIL)**
-- [ ] **Step 3: Implement `crates/ng-p2p/src/client.rs`**
-- [ ] **Step 4: Run `cargo test -p ng-p2p` (Expected: PASS)**
-- [ ] **Step 5: Commit (`feat(ng-p2p): implement P2pClient for serverless multi-device E2EE collaboration`)**
+- [x] **Step 1: Write failing E2E tests in `crates/ng-p2p/tests/e2e_p2p_collab.rs` (Alice ↔ Bob serverless concurrent offline commits + `"knk güncelledim"`, same-file independent encryption non-collision, spoofed `epoch0_hash` clone rejection, Mallory revocation `StaleEpoch` vs Bob offline re-seal, device equivocation quarantine + Admin revoke resolution)**
+- [x] **Step 2: Run `cargo test -p ng-p2p --test e2e_p2p_collab` (Expected: FAIL)**
+- [x] **Step 3: Implement `crates/ng-p2p/src/client.rs`**
+- [x] **Step 4: Run `cargo test -p ng-p2p` (Expected: PASS)**
+- [x] **Step 5: Commit (`feat(ng-p2p): implement P2pClient for serverless multi-device E2EE collaboration`)**
 
 ---
 
