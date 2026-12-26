@@ -250,7 +250,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   restoreHint.textContent =
     "Sunucu bağlantısı gerekmeden .ngbak arşivi ve Recovery Kit ile tamamen çevrimdışı kurtarın.";
 
-  function makeField(id, labelText, type, placeholder) {
+  function makeField(id, labelText, type, placeholder, folderPicker = false) {
     const f = document.createElement("div");
     f.className = "field";
     const l = document.createElement("label");
@@ -263,7 +263,29 @@ export function renderVaultView(container, activeRepo, state, actions) {
     inp.className = type === "password" ? "input" : "input mono";
     inp.placeholder = placeholder;
     inp.required = true;
-    f.append(l, inp);
+    f.appendChild(l);
+    if (folderPicker) {
+      const row = document.createElement("div");
+      row.className = "path-input-row";
+      row.appendChild(inp);
+      const pickBtn = document.createElement("button");
+      pickBtn.type = "button";
+      pickBtn.className = "btn btn-sm";
+      pickBtn.appendChild(createIcon("folder", { size: 13 }));
+      const pickLabel = document.createElement("span");
+      pickLabel.textContent = "Klasör Seç...";
+      pickBtn.appendChild(pickLabel);
+      pickBtn.addEventListener("click", async () => {
+        const path = await actions.onPickFolder();
+        if (path) {
+          inp.value = path;
+        }
+      });
+      row.appendChild(pickBtn);
+      f.appendChild(row);
+    } else {
+      f.appendChild(inp);
+    }
     return { field: f, input: inp };
   }
 
@@ -290,6 +312,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
     "Hedef Klasör",
     "text",
     "C:\\projeler\\kurtarilan-depo",
+    true,
   );
 
   const restoreBtn = document.createElement("button");

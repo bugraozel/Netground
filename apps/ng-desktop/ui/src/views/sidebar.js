@@ -74,7 +74,11 @@ export function renderWorkspaceRail(container, state, actions) {
   workspacesGroup.className = "rail-workspaces";
 
   const isRepoMode =
-    state.activeMode === "code" || state.activeMode === "chat" || state.activeMode === "vault";
+    state.activeMode === "code" ||
+    state.activeMode === "chat" ||
+    state.activeMode === "vault" ||
+    state.activeMode === "p2p" ||
+    state.activeMode === "time-machine";
 
   workspacesGroup.appendChild(
     makeRailButton({
@@ -147,6 +151,16 @@ export function renderWorkspaceRail(container, state, actions) {
       active: state.activeMode === "mcp",
       badgeCount: Array.isArray(state.pendingApprovals) ? state.pendingApprovals.length : 0,
       onClick: () => actions.onNavigateMode("mcp"),
+    }),
+  );
+
+  utilities.appendChild(
+    makeRailButton({
+      icon: "server",
+      title: state.uiMode === "simple" ? "Arkadaşını Davet Et" : "P2P Ağ ve Seed Merkezi",
+      className: "rail-btn--utility",
+      active: state.activeMode === "p2p",
+      onClick: () => actions.onNavigateMode("p2p"),
     }),
   );
 
@@ -293,21 +307,21 @@ export function renderSidebar(container, state, actions) {
       const items = [
         {
           icon: "code",
-          label: "Kod / Dosyalar",
+          label: state.uiMode === "simple" ? "Dosyalar" : "Kod / Dosyalar",
           active:
             isActiveRepo && state.activeMode === "code" && state.activeCodeTab === "files",
           onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "code", "files"),
         },
         {
           icon: "git-commit",
-          label: "Commit Geçmişi",
+          label: state.uiMode === "simple" ? "Geçmiş" : "Commit Geçmişi",
           active:
             isActiveRepo && state.activeMode === "code" && state.activeCodeTab === "commits",
           onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "code", "commits"),
         },
         {
           icon: "git-compare",
-          label: "Diff / Değişiklikler",
+          label: state.uiMode === "simple" ? "Karşılaştır" : "Diff / Değişiklikler",
           active:
             isActiveRepo && state.activeMode === "code" && state.activeCodeTab === "diff",
           onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "code", "diff"),
@@ -320,9 +334,21 @@ export function renderSidebar(container, state, actions) {
         },
         {
           icon: "archive",
-          label: "Yedekleme Kasası",
+          label: state.uiMode === "simple" ? "Yedekler" : "Yedekleme Kasası",
           active: isActiveRepo && state.activeMode === "vault",
           onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "vault"),
+        },
+        {
+          icon: "clock",
+          label: state.uiMode === "simple" ? "Geri Al" : "Time Machine / Güvenlik Ağı",
+          active: isActiveRepo && state.activeMode === "time-machine",
+          onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "time-machine"),
+        },
+        {
+          icon: "server",
+          label: state.uiMode === "simple" ? "Arkadaşını Davet Et" : "P2P Ağ ve Seed Merkezi",
+          active: isActiveRepo && state.activeMode === "p2p",
+          onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "p2p"),
         },
       ];
 

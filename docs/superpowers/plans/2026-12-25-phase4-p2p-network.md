@@ -196,10 +196,10 @@
   - **Görsel Çakışma Çözücü:** Structured UI panel on `DirtyWorktree` / `NonFastForward` pull errors with 3 clear choices (*"Önce Benimkileri Kaydet"*, *"Farkları Karşılaştır"*, *"Güvenli Geri Al"*).
   - **P2P Ağ & Seed Merkezi (`p2p_view.js`):** Serverless P2P onboarding option, 1-click Copy Node Ticket & Repo Invite Ticket (`epoch0_hash`-pinned), Peer/VPS Seed manager, live sync status, and Zero-Trust `Equivocation` quarantine banner with Admin revoke action.
 
-- [ ] **Step 1: Extend `apps/ng-desktop/tests/ui_static_audit.rs` to audit `p2p_view.js` + `time_machine_view.js` (XSS/CSP/external-URL/emoji checks) and assert 1:1 command & argument parity across ALL 54 canonical commands (`bridge.js` ↔ `tauri_commands.rs` ↔ `main.rs`)**
-- [ ] **Step 2: Run `cargo test -p ng-desktop --test ui_static_audit` (Expected: FAIL)**
-- [ ] **Step 3: Implement Dual-Mode UI, 1-Click MCP Wizard, Native Folder Picker buttons, Time Machine / AI Safety Net, Visual Conflict Resolver, and P2P Seed Hub**
-- [ ] **Step 4: Run full workspace verification & build both native binaries**
+- [x] **Step 1: Extend `apps/ng-desktop/tests/ui_static_audit.rs` to audit `p2p_view.js` + `time_machine_view.js` (XSS/CSP/external-URL/emoji checks) and assert 1:1 command & argument parity across ALL 54 canonical commands (`bridge.js` ↔ `tauri_commands.rs` ↔ `main.rs`)**
+- [x] **Step 2: Run `cargo test -p ng-desktop --test ui_static_audit` (Expected: FAIL)**
+- [x] **Step 3: Implement Dual-Mode UI, 1-Click MCP Wizard, Native Folder Picker buttons, Time Machine / AI Safety Net, Visual Conflict Resolver, and P2P Seed Hub**
+- [x] **Step 4: Run full workspace verification & build both native binaries**
 
 ```powershell
 cargo fmt --check

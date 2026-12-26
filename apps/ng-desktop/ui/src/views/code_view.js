@@ -188,9 +188,21 @@ function buildCodeToolbar(activeRepo, state, actions) {
   tabs.setAttribute("aria-label", "Kod görünümü sekmeleri");
 
   const defs = [
-    { id: "files", label: "Kod / Dosyalar", icon: "file-code" },
-    { id: "commits", label: "Commit Geçmişi", icon: "git-commit" },
-    { id: "diff", label: "Diff / Değişiklikler", icon: "git-compare" },
+    {
+      id: "files",
+      label: state.uiMode === "simple" ? "Dosyalar" : "Kod / Dosyalar",
+      icon: "file-code",
+    },
+    {
+      id: "commits",
+      label: state.uiMode === "simple" ? "Geçmiş" : "Commit Geçmişi",
+      icon: "git-commit",
+    },
+    {
+      id: "diff",
+      label: state.uiMode === "simple" ? "Karşılaştır" : "Diff / Değişiklikler",
+      icon: "git-compare",
+    },
   ];
 
   for (const def of defs) {
@@ -237,7 +249,7 @@ function buildCodeToolbar(activeRepo, state, actions) {
   fetchBtn.disabled = state.syncing;
   fetchBtn.appendChild(createIcon("download", { size: 13 }));
   const fetchLbl = document.createElement("span");
-  fetchLbl.textContent = "Fetch";
+  fetchLbl.textContent = state.uiMode === "simple" ? "Güncellemeleri Al" : "Fetch";
   fetchBtn.appendChild(fetchLbl);
   fetchBtn.addEventListener("click", () => actions.onFetchRepo());
   right.appendChild(fetchBtn);
@@ -248,7 +260,7 @@ function buildCodeToolbar(activeRepo, state, actions) {
   pullBtn.disabled = state.syncing;
   pullBtn.appendChild(createIcon("refresh", { size: 13 }));
   const pullLbl = document.createElement("span");
-  pullLbl.textContent = "Pull";
+  pullLbl.textContent = state.uiMode === "simple" ? "Güncellemeleri Uygula" : "Pull";
   pullBtn.appendChild(pullLbl);
   pullBtn.addEventListener("click", () => actions.onPullRepo());
   right.appendChild(pullBtn);
@@ -259,7 +271,7 @@ function buildCodeToolbar(activeRepo, state, actions) {
   pushBtn.disabled = state.syncing;
   pushBtn.appendChild(createIcon("upload", { size: 13 }));
   const pushLbl = document.createElement("span");
-  pushLbl.textContent = "Commit & Push";
+  pushLbl.textContent = state.uiMode === "simple" ? "Kaydet & Paylaş" : "Commit & Push";
   pushBtn.appendChild(pushLbl);
   pushBtn.addEventListener("click", () => actions.onOpenCommitPushModal());
   right.appendChild(pushBtn);

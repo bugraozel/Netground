@@ -2,6 +2,19 @@
  * Lightweight reactive UI state store for Netground desktop.
  */
 
+const UI_MODE_STORAGE_KEY = "netground.ui-mode";
+
+function readUiMode() {
+  try {
+    return globalThis.localStorage?.getItem(UI_MODE_STORAGE_KEY) === "expert"
+      ? "expert"
+      : "simple";
+  } catch (err) {
+    console.warn("Could not read the saved UI mode.", err);
+    return "simple";
+  }
+}
+
 export const DEFAULT_STATE = Object.freeze({
   runtimeReady: false,
   loading: false,
@@ -17,7 +30,8 @@ export const DEFAULT_STATE = Object.freeze({
 
   // Shell navigation
   activeRepoId: null,
-  activeMode: "code", // "code" | "chat" | "vault" | "security" | "mcp" | "settings"
+  activeMode: "code", // "code" | "chat" | "vault" | "security" | "mcp" | "p2p" | "time-machine" | "settings"
+  uiMode: readUiMode(),
   activeCodeTab: "files", // "files" | "commits" | "diff"
   activeChannel: "genel",
   inspectorOpen: true,
@@ -41,8 +55,16 @@ export const DEFAULT_STATE = Object.freeze({
 
   // Backup Vault, MCP & AI state
   snapshots: [],
+  aiChangeSummary: null,
+  p2pStatus: null,
+  p2pEquivocations: [],
+  p2pLoading: false,
+  p2pError: null,
   mcpClient: "claude",
   mcpConfig: null,
+  mcpInstallBusy: false,
+  mcpInstallResult: null,
+  mcpInstallError: null,
   mcpGrants: [],
   mcpAudit: [],
   aiSelectedPaths: [],
@@ -77,6 +99,9 @@ export function createStore(initialState = {}) {
     messages: Array.isArray(initialState.messages) ? [...initialState.messages] : [],
     members: Array.isArray(initialState.members) ? [...initialState.members] : [],
     snapshots: Array.isArray(initialState.snapshots) ? [...initialState.snapshots] : [],
+    p2pEquivocations: Array.isArray(initialState.p2pEquivocations)
+      ? [...initialState.p2pEquivocations]
+      : [],
     mcpGrants: Array.isArray(initialState.mcpGrants) ? [...initialState.mcpGrants] : [],
     mcpAudit: Array.isArray(initialState.mcpAudit) ? [...initialState.mcpAudit] : [],
     aiSelectedPaths: Array.isArray(initialState.aiSelectedPaths)
@@ -171,6 +196,11 @@ export function createStore(initialState = {}) {
       messages: [],
       members: [],
       snapshots: [],
+      aiChangeSummary: null,
+      p2pStatus: null,
+      p2pEquivocations: [],
+      p2pLoading: false,
+      p2pError: null,
       aiSelectedPaths: [],
       aiPreview: null,
       aiResponse: null,

@@ -233,6 +233,11 @@ const ICON_DEFS = Object.freeze({
     ["circle", { cx: "12", cy: "12", r: "10" }],
     ["polyline", { points: "12 6 12 12 16 14" }],
   ],
+  "history": [
+    ["path", { d: "M3 12a9 9 0 1 0 2.64-6.36L3 8" }],
+    ["path", { d: "M3 3v5h5" }],
+    ["path", { d: "M12 7v5l3 2" }],
+  ],
   "layers": [
     ["polygon", { points: "12 2 2 7 12 12 22 7 12 2" }],
     ["polyline", { points: "2 17 12 22 22 17" }],

@@ -558,19 +558,21 @@ fn function_ctor_check_flags_bare_calls_without_false_positives() {
 fn ui_views_and_entrypoint_exist_and_are_wired() {
     let root = ui_root();
 
-    let required_task6_files = [
+    let required_ui_files = [
         "src/views/sidebar.js",
         "src/views/code_view.js",
         "src/views/chat_view.js",
         "src/views/inspector.js",
         "src/views/vault_security_view.js",
         "src/views/mcp_ai_view.js",
+        "src/views/p2p_view.js",
+        "src/views/time_machine_view.js",
         "src/approval_modal.js",
         "src/main.js",
     ];
-    for rel in required_task6_files {
+    for rel in required_ui_files {
         let path = root.join(rel);
-        assert!(path.is_file(), "missing required Task 6 UI file: {rel}");
+        assert!(path.is_file(), "missing required desktop UI file: {rel}");
     }
 
     let main_js = fs::read_to_string(root.join("src/main.js")).unwrap();
@@ -581,6 +583,8 @@ fn ui_views_and_entrypoint_exist_and_are_wired() {
         "./views/inspector.js",
         "./views/vault_security_view.js",
         "./views/mcp_ai_view.js",
+        "./views/p2p_view.js",
+        "./views/time_machine_view.js",
         "./approval_modal.js",
         "./command_palette.js",
         "./security_popover.js",
@@ -611,6 +615,21 @@ fn ui_views_and_entrypoint_exist_and_are_wired() {
     assert!(
         mcp_ai_js.contains("aiBuildContextPreview") && mcp_ai_js.contains("aiRunAssistant"),
         "mcp_ai_view.js must enforce pre-send context preview before running AI assistant"
+    );
+
+    let p2p_js = fs::read_to_string(root.join("src/views/p2p_view.js")).unwrap();
+    assert!(
+        p2p_js.contains("getRepoP2pTicket")
+            && main_js.contains("getP2pStatus")
+            && main_js.contains("listP2pEquivocations"),
+        "P2P UI must show live status, pinned tickets, and equivocations"
+    );
+
+    let time_machine_js = fs::read_to_string(root.join("src/views/time_machine_view.js")).unwrap();
+    assert!(
+        time_machine_js.contains("getAiChangeSummary")
+            && time_machine_js.contains("restoreTimeMachineCommit"),
+        "time_machine_view.js must summarize AI changes and use the explicit restore command"
     );
 
     // Ensure no JS file applies inline styles dynamically either.
