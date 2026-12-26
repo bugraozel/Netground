@@ -76,6 +76,17 @@ async fn per_device_chain_revocation_and_quota() -> P2pResult<()> {
             )?))
             .await?;
     }
+    let mut c = store.chunk(id, key.compute_blob_id(b"same")).await?;
+    c.blob_id = [3; 32];
+    assert!(store
+        .push(Record::Blobs(SignedBlobBatch::sign(
+            id,
+            stream(&a),
+            vec![c],
+            &a.signing
+        )?))
+        .await
+        .is_err());
     assert_eq!(
         store.chunk(id, key.compute_blob_id(b"same")).await?.blob_id,
         key.compute_blob_id(b"same")

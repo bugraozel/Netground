@@ -302,13 +302,13 @@ impl P2pRepoStore {
         }
         let bytes = postcard::to_stdvec(&r)?;
         let size = bytes.len();
-        if size
-            > if matches!(r, Record::Blobs(_)) {
-                MAX_BLOB_RPC_BYTES
-            } else {
-                MAX_CONTROL_RPC_BYTES
-            }
-        {
+        // Reserve RPC tags and space to transport two conflicting statements.
+        let cap = match r {
+            Record::Blobs(_) => MAX_BLOB_RPC_BYTES - 1,
+            Record::Proof(_) => MAX_CONTROL_RPC_BYTES - 1,
+            _ => (MAX_CONTROL_RPC_BYTES - 4) / 2,
+        };
+        if size > cap {
             return Err(invalid("record exceeds frame limit"));
         }
         let hash = blake3::hash(&bytes).as_bytes().to_vec();
@@ -343,7 +343,11 @@ impl P2pRepoStore {
                 for (i, c) in page.chunks.drain(..).enumerate() {
                     let h = ciphertext_hash(&c);
                     let path = self.file(id, h);
-                    if !path.exists() {
+                    if path.exists() {
+                        if self.read_chunk(id, h).await? != c {
+                            return Err(invalid("ciphertext already bound to another blob"));
+                        }
+                    } else {
                         let tmp = path.with_extension(Uuid::new_v4().to_string());
                         tokio::fs::write(&tmp, postcard::to_stdvec(&c)?).await?;
                         tokio::fs::rename(tmp, path).await?;

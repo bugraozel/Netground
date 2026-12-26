@@ -111,6 +111,8 @@ pub struct SignedBlobBatch {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// Owned wire values are processed one at a time, without a second heap allocation.
+#[allow(clippy::large_enum_variant)]
 pub enum EquivocationProof {
     EpochConflict(EpochBundle, EpochBundle),
     ManifestConflict(P2pManifestEnvelope, P2pManifestEnvelope),
@@ -141,6 +143,8 @@ impl EquivocationProof {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// Owned wire values are processed one at a time, without a second heap allocation.
+#[allow(clippy::large_enum_variant)]
 pub enum Record {
     Epoch(EpochBundle),
     Blobs(SignedBlobBatch),
