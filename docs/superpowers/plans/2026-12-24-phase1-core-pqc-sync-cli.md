@@ -4,17 +4,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build the working, end-to-end tested Phase 1 MVP of Netground in Rust: Hybrid Post-Quantum E2EE cryptography, Git-compatible encrypted sync, `"knk güncelledim"` encrypted team feed, single-binary Zero-Knowledge server, `.ngbak` cold backups, and the 
-g` CLI.
+**Goal:** Build the working, end-to-end tested Phase 1 MVP of Netground in Rust: Hybrid Post-Quantum E2EE cryptography, Git-compatible encrypted sync, `"knk güncelledim"` encrypted team feed, single-binary Zero-Knowledge server, `.ngbak` cold backups, and the `ng` CLI.
 
-**Architecture:** A Cargo workspace of 7 focused crates (
-g-crypto`, 
-g-vcs`, 
-g-social`, 
-g-sync`, 
-g-core`, 
-g-server`, 
-g-cli`) sharing a strict zero-knowledge boundary where all encryption, PQC signing, and Git object packing happen client-side. Code (`VCS_REK_e`) and team social feed (`SOCIAL_REK_e`) use separated epoch key chains so repo admins control historical access per invite, while `SyncTransport` abstracts server transport for future Phase 4 P2P backup nodes.
+**Architecture:** A Cargo workspace of 7 focused crates (`ng-crypto`, `ng-vcs`, `ng-social`, `ng-sync`, `ng-core`, `ng-server`, `ng-cli`) sharing a strict zero-knowledge boundary where all encryption, PQC signing, and Git object packing happen client-side. Code (`VCS_REK_e`) and team social feed (`SOCIAL_REK_e`) use separated epoch key chains so repo admins control historical access per invite, while `SyncTransport` abstracts server transport for future Phase 4 P2P backup nodes.
 
 **Tech Stack:** Rust (2021 edition), `ml-kem` (FIPS 203 ML-KEM-768), `ml-dsa` (FIPS 204 ML-DSA-65), `x25519-dalek`, `ed25519-dalek`, `chacha20poly1305` (XChaCha20-Poly1305), `blake3`, `argon2`, `gix` (gitoxide), `axum`, `sqlx` (SQLite), `keyring`, `clap`, `tokio`, `postcard`/`serde`.
 
@@ -22,10 +14,8 @@ g-cli`) sharing a strict zero-knowledge boundary where all encryption, PQC signi
 
 **Scope Decomposition Note:** Per the spec's 4-phase roadmap, this plan delivers **Phase 1** as a complete, working, independently testable system. Subsequent phases will each get their own plan built directly on these locked crate interfaces:
 - **Plan 2 (Phase 2):** `crates/ng-mcp` (local stdio/localhost MCP server, 4-tier policy engine, Claude/Codex/Antigravity auto-config, local audit log).
-- **Plan 3 (Phase 3):** `apps/ng-desktop` (Tauri 2 dedicated desktop app embedding 
-g-core`, 5 core views, live approval modal, Review & Drafting AI panel).
-- **Plan 4 (Phase 4):** 
-g-vault` P2P backup node (`SyncTransport` implementation over `iroh`/QUIC), traffic padding, multi-device key sync, hardening.
+- **Plan 3 (Phase 3):** `apps/ng-desktop` (Tauri 2 dedicated desktop app embedding `ng-core`, 5 core views, live approval modal, Review & Drafting AI panel).
+- **Plan 4 (Phase 4):** `ng-vault` P2P backup node (`SyncTransport` implementation over `iroh`/QUIC), traffic padding, multi-device key sync, hardening.
 
 ## Global Constraints
 
@@ -33,24 +23,20 @@ g-vault` P2P backup node (`SyncTransport` implementation over `iroh`/QUIC), traf
 - Hybrid Post-Quantum Cryptography everywhere: `X25519 + ML-KEM-768` (combined via `BLAKE3` KDF context `"netground-v1-hybrid-kem"`) and `Ed25519 + ML-DSA-65` (BOTH signatures MUST verify).
 - Symmetric AEAD: `XChaCha20-Poly1305` with 192-bit random nonces and mandatory AAD binding `(protocol_version, repo_id, epoch, object_type)`.
 - Keyed deduplication only: `blob_id = BLAKE3_keyed(dedup_mac_key, plaintext_chunk)` — never raw plaintext hashing.
-- Server Zero-Knowledge boundary: 
-g-server` NEVER receives or persists plaintext repo names, descriptions, real user names, file paths, source code, commit messages, branch/tag names, or `"knk güncelledim"` messages.
+- Server Zero-Knowledge boundary: `ng-server` NEVER receives or persists plaintext repo names, descriptions, real user names, file paths, source code, commit messages, branch/tag names, or `"knk güncelledim"` messages.
 - Separated repo key chains: `VCS_REK_e` (code + manifest) and `SOCIAL_REK_e` (pings + reviews) rotate independently on epoch increment; repo `Admin` controls `SocialHistoryPolicy` (`FromJoin` default / `Full`) and `CodeHistoryPolicy` (`Full` default / `FreshBaseline`).
 - `UserRootIdentity` inside the Argon2id-encrypted Recovery Kit holds BOTH Hybrid Signing and Hybrid Recovery KEM keys; epoch keys wrap to active device KEMs AND active member Root Recovery KEMs.
 - Server authorization uses opaque `pubkey_hash` + `Role::{Admin, Member, ReadOnly}` updated strictly via admin-signed transitions and CAS (`expected_seq`).
 - Honest V1 anti-rollback: clients locally pin `(epoch, seq, state_hash)` and expose a short `state_root_fingerprint` for out-of-band comparison.
-- Strict Signing Mode hook (`strict_human_presence: bool`) must be wired into 
-g-core` now so Phase 2/3 can plug desktop/Windows Hello approval into the exact same `HumanApprovalGate` trait.
+- Strict Signing Mode hook (`strict_human_presence: bool`) must be wired into `ng-core` now so Phase 2/3 can plug desktop/Windows Hello approval into the exact same `HumanApprovalGate` trait.
 
 ## Review Focus
 
 1. **Cross-context ciphertext/AAD replay:** Server moves a valid encrypted blob or manifest from `repo_A`/`epoch 0` into `repo_B`/`epoch 1`; AEAD decryption must return `CryptoError::AuthenticationFailed` and never mutate local state. *(Tested in Task 2)*
 2. **Malicious server rollback & concurrent push race:** Server serves an older `(epoch, seq, state_hash)` than locally pinned, or two teammates push against the same `seq`; rollback must return `SyncError::RollbackDetected` and concurrent push must return `SyncError::ConflictRequiresFetch` without losing commits. *(Tested in Task 6 & Task 7)*
-3. **Revoked member post-eviction isolation:** After `Admin` revokes a member (`epoch -> epoch + 1`), 
-g-server` rejects the revoked member's CAS push and WebSocket subscription (`403 Forbidden`), AND the revoked member cannot decrypt `epoch + 1` code or social ciphertexts even if obtained directly. *(Tested in Task 3 & Task 7)*
+3. **Revoked member post-eviction isolation:** After `Admin` revokes a member (`epoch -> epoch + 1`), `ng-server` rejects the revoked member's CAS push and WebSocket subscription (`403 Forbidden`), AND the revoked member cannot decrypt `epoch + 1` code or social ciphertexts even if obtained directly. *(Tested in Task 3 & Task 7)*
 4. **Corrupted / wrong-passphrase `.ngbak` cold restore & server-less recovery:** Restoring a bit-flipped `.ngbak` archive, using the wrong Recovery Kit passphrase, or using a non-member's Recovery Kit fails cleanly before writing local state; any active member's valid Recovery Kit restores full repo + feed offline with no server. *(Tested in Task 8)*
-5. **End-to-end Zero-Knowledge leak regression:** Scanning every byte of 
-g-server`'s SQLite database and blob store after a full 2-developer workflow (init, secret code commit, `"knk güncelledim"` ping, branch name, filename, push, fetch) finds zero occurrences of any plaintext string. *(Tested in Task 9)*
+5. **End-to-end Zero-Knowledge leak regression:** Scanning every byte of `ng-server`'s SQLite database and blob store after a full 2-developer workflow (init, secret code commit, `"knk güncelledim"` ping, branch name, filename, push, fetch) finds zero occurrences of any plaintext string. *(Tested in Task 9)*
 
 ---
 
@@ -122,8 +108,7 @@ Netground/
 │   └── ng-cli/
 │       ├── Cargo.toml
 │       ├── src/
-│       │   ├── main.rs                             # clap CLI entrypoint (
-g`)
+│       │   ├── main.rs                             # clap CLI entrypoint (`ng`)
 │       │   ├── commands.rs                         # Command handlers delegating to NetgroundClient
 │       │   └── tty_gate.rs                         # Interactive TTY HumanApprovalGate for Strict Mode
 │       └── tests/
@@ -178,8 +163,7 @@ git commit -m "chore: bootstrap Netground Rust workspace and design docs"
 
 ---
 
-### Task 1: Hybrid PQC Primitives, Identities, Safety Numbers & Recovery Kit (
-g-crypto`)
+### Task 1: Hybrid PQC Primitives, Identities, Safety Numbers & Recovery Kit (`ng-crypto`)
 
 **Files:**
 - Modify: `crates/ng-crypto/src/lib.rs`
@@ -268,8 +252,7 @@ git commit -m "feat(ng-crypto): add hybrid ML-KEM-768/ML-DSA-65 identities and r
 
 ---
 
-### Task 2: AEAD Envelope, Separated `VCS_REK`/`SOCIAL_REK` Epoch Keys & Keyed Deduplication (
-g-crypto`)
+### Task 2: AEAD Envelope, Separated `VCS_REK`/`SOCIAL_REK` Epoch Keys & Keyed Deduplication (`ng-crypto`)
 
 **Files:**
 - Create: `crates/ng-crypto/src/envelope.rs`
@@ -351,8 +334,7 @@ git commit -m "feat(ng-crypto): add AEAD envelopes, separated epoch keys and key
 
 ---
 
-### Task 3: Signed Epoch Transitions, Repo Roles & Owner-Controlled History Keybags (
-g-crypto`)
+### Task 3: Signed Epoch Transitions, Repo Roles & Owner-Controlled History Keybags (`ng-crypto`)
 
 **Files:**
 - Create: `crates/ng-crypto/src/membership.rs`
@@ -442,8 +424,7 @@ Expected: FAIL (`membership` module missing).
 - [x] **Step 3: Implement `membership.rs`**
 
 - Wrap `VcsEpochKey` and `SocialEpochKey` for every member's active `DevicePublicBundle.kem` AND `UserPublicBundle.recovery_kem`.
-- When `policy.code_history == CodeHistoryPolicy::Full`, encrypt `prev_vcs_history` under `VCS_REK_{e+1}` as `encrypted_vcs_history_bag`; when `CodeHistoryPolicy::FreshBaseline`, leave `encrypted_vcs_history_bag = None` (signaling 
-g-core` to push a fresh baseline bundle under `VCS_REK_{e+1}`).
+- When `policy.code_history == CodeHistoryPolicy::Full`, encrypt `prev_vcs_history` under `VCS_REK_{e+1}` as `encrypted_vcs_history_bag`; when `CodeHistoryPolicy::FreshBaseline`, leave `encrypted_vcs_history_bag = None` (signaling `ng-core` to push a fresh baseline bundle under `VCS_REK_{e+1}`).
 - For `encrypted_social_history_bag`: encrypt `prev_social_history` with a fresh random `social_hist_key`, and wrap `social_hist_key` only for recipients matching `grant_social_history_to` (or all members when `policy.social_history == SocialHistoryPolicy::Full`).
 - `verify_epoch_bundle`: verify `author_pubkey_hash` is an `Admin` in `prev` (or self-signed for `epoch == 0`), verify `prev_transition_hash == hash(prev)` and `epoch == prev.epoch + 1`, and verify Hybrid PQC signature over canonical `postcard` bytes excluding `signature`.
 
@@ -461,8 +442,7 @@ git commit -m "feat(ng-crypto): add signed epoch transitions, revocation and pol
 
 ---
 
-### Task 4: Git-Compatible Encrypted Object Store & Manifest (
-g-vcs`)
+### Task 4: Git-Compatible Encrypted Object Store & Manifest (`ng-vcs`)
 
 **Files:**
 - Modify: `crates/ng-vcs/src/lib.rs`
@@ -472,8 +452,7 @@ g-vcs`)
 - Create: `crates/ng-vcs/tests/vcs_roundtrip.rs`
 
 **Interfaces:**
-- Consumes: `VcsEpochKey`, `AadContext`, `ObjectType`, `EncryptedEnvelope`, `HybridSigningKeypair`, `HybridVerifyingKey`, `HybridSignature` from 
-g-crypto`; `gix`.
+- Consumes: `VcsEpochKey`, `AadContext`, `ObjectType`, `EncryptedEnvelope`, `HybridSigningKeypair`, `HybridVerifyingKey`, `HybridSignature` from `ng-crypto`; `gix`.
 - Produces:
   - `pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;` (1 MiB)
   - `pub struct EncryptedBlobChunk { pub blob_id: [u8; 32], pub epoch: u64, pub envelope: EncryptedEnvelope }`
@@ -526,8 +505,7 @@ git commit -m "feat(ng-vcs): add gitoxide encrypted object packing and signed ma
 
 ---
 
-### Task 5: E2EE `"knk güncelledim"` Social Commit & Review Event Log (
-g-social`)
+### Task 5: E2EE `"knk güncelledim"` Social Commit & Review Event Log (`ng-social`)
 
 **Files:**
 - Modify: `crates/ng-social/src/lib.rs`
@@ -535,8 +513,7 @@ g-social`)
 - Create: `crates/ng-social/tests/social_feed.rs`
 
 **Interfaces:**
-- Consumes: `SocialEpochKey`, `AadContext`, `ObjectType`, `EncryptedEnvelope`, `HybridSigningKeypair`, `HybridVerifyingKey`, `HybridSignature` from 
-g-crypto`.
+- Consumes: `SocialEpochKey`, `AadContext`, `ObjectType`, `EncryptedEnvelope`, `HybridSigningKeypair`, `HybridVerifyingKey`, `HybridSignature` from `ng-crypto`.
 - Produces:
   - `pub enum ReviewStatus { CommentOnly, Lgtm, ChangesRequested }`
   - `pub enum SocialEventKind { CommitPing { message: String, commit_oid: String, changed_files_count: u32, mentions: Vec<String> }, ChatNote { message: String, mentions: Vec<String> }, ReviewComment { commit_oid: String, file_path: String, start_line: u32, end_line: u32, body: String, status: ReviewStatus } }`
@@ -583,8 +560,7 @@ git commit -m "feat(ng-social): add E2EE social commit ping and review event cha
 
 ---
 
-### Task 6: `SyncTransport` Trait, Local Anti-Rollback Pinning & HTTP/WS Client (
-g-sync`)
+### Task 6: `SyncTransport` Trait, Local Anti-Rollback Pinning & HTTP/WS Client (`ng-sync`)
 
 **Files:**
 - Modify: `crates/ng-sync/src/lib.rs`
@@ -594,10 +570,7 @@ g-sync`)
 - Create: `crates/ng-sync/tests/anti_rollback.rs`
 
 **Interfaces:**
-- Consumes: `EpochBundle`, `HybridSigningKeypair` (
-g-crypto`), `EncryptedBlobChunk`, `SignedManifest` (
-g-vcs`), `SignedSocialEvent` (
-g-social`).
+- Consumes: `EpochBundle`, `HybridSigningKeypair` (`ng-crypto`), `EncryptedBlobChunk`, `SignedManifest` (`ng-vcs`), `SignedSocialEvent` (`ng-social`).
 - Produces:
   - `pub enum SyncError { RollbackDetected { pinned_seq: u64, received_seq: u64 }, EquivocationDetected { seq: u64, pinned_hash: [u8; 32], received_hash: [u8; 32] }, ConflictRequiresFetch { server_seq: u64 }, Unauthorized, Forbidden, NotFound, Network(String), Protocol(String) }`
   - `pub struct LocalStatePin { pub repo_id: Uuid, pub manifest_epoch: u64, pub manifest_seq: u64, pub manifest_hash: [u8; 32], pub social_seq: u64, pub social_hash: Option<[u8; 32]> }` with `verify_and_advance_manifest(&mut self, manifest: &SignedManifest) -> Result<(), SyncError>`
@@ -639,8 +612,7 @@ Expected: FAIL.
 - [x] **Step 3: Implement `transport.rs`, `pin.rs`, and `http_ws.rs`**
 
 - `pin.rs`: Reject `manifest.seq < self.manifest_seq` (`RollbackDetected`), reject `manifest.seq == self.manifest_seq && hash != self.manifest_hash` (`EquivocationDetected`), and for `manifest.seq == self.manifest_seq + 1` require `manifest.prev_state_hash == Some(self.manifest_hash)`.
-- `http_ws.rs`: Implement `reqwest` JSON/binary endpoints matching Task 7's 
-g-server` routes (`/v1/auth/register`, `/v1/auth/challenge`, `/v1/auth/verify`, `/v1/repos/...`, `/v1/ws/:repo_id`) with bearer token from challenge-response and HTTP `409` mapped to `SyncError::ConflictRequiresFetch`, `403` mapped to `SyncError::Forbidden`.
+- `http_ws.rs`: Implement `reqwest` JSON/binary endpoints matching Task 7's `ng-server` routes (`/v1/auth/register`, `/v1/auth/challenge`, `/v1/auth/verify`, `/v1/repos/...`, `/v1/ws/:repo_id`) with bearer token from challenge-response and HTTP `409` mapped to `SyncError::ConflictRequiresFetch`, `403` mapped to `SyncError::Forbidden`.
 
 - [x] **Step 4: Run tests to verify pass**
 
@@ -656,8 +628,7 @@ git commit -m "feat(ng-sync): add SyncTransport trait, anti-rollback pinning and
 
 ---
 
-### Task 7: Single-Binary Zero-Knowledge Server (
-g-server`)
+### Task 7: Single-Binary Zero-Knowledge Server (`ng-server`)
 
 **Files:**
 - Modify: `crates/ng-server/src/lib.rs`, `crates/ng-server/src/main.rs`
@@ -669,16 +640,11 @@ g-server`)
 - Create: `crates/ng-server/tests/server_cas_auth.rs`
 
 **Interfaces:**
-- Consumes: `EpochBundle`, `verify_epoch_bundle`, `HybridVerifyingKey`, `HybridSignature` (
-g-crypto`), `SignedManifest` (
-g-vcs`), `SignedSocialEvent` (
-g-social`), `HttpWsTransport` (
-g-sync` in integration tests).
+- Consumes: `EpochBundle`, `verify_epoch_bundle`, `HybridVerifyingKey`, `HybridSignature` (`ng-crypto`), `SignedManifest` (`ng-vcs`), `SignedSocialEvent` (`ng-social`), `HttpWsTransport` (`ng-sync` in integration tests).
 - Produces:
   - `pub struct ServerConfig { pub bind_addr: SocketAddr, pub db_url: String, pub blob_dir: PathBuf, pub registration_invite_code: Option<String> }`
   - `pub async fn build_router(config: ServerConfig) -> Result<axum::Router, ServerError>`
-  - Single executable 
-etground-server` with zero-knowledge SQLite tables (`identities`, `repos`, `repo_members`, `epochs`, `manifests`, `social_events`, `snapshots`).
+  - Single executable `netground-server` with zero-knowledge SQLite tables (`identities`, `repos`, `repo_members`, `epochs`, `manifests`, `social_events`, `snapshots`).
 
 - [x] **Step 1: Write failing integration tests covering Review Focus #2 (CAS push race) & Review Focus #3 (revoked member rejected on push & WebSocket)**
 
@@ -723,8 +689,7 @@ git commit -m "feat(ng-server): implement single-binary zero-knowledge server wi
 
 ---
 
-### Task 8: Unified Core Orchestrator, Vault, Strict Mode Hook & `.ngbak` Cold Backup (
-g-core`)
+### Task 8: Unified Core Orchestrator, Vault, Strict Mode Hook & `.ngbak` Cold Backup (`ng-core`)
 
 **Files:**
 - Modify: `crates/ng-core/src/lib.rs`
@@ -735,11 +700,7 @@ g-core`)
 - Create: `crates/ng-core/tests/cold_backup.rs`
 
 **Interfaces:**
-- Consumes: All interfaces from 
-g-crypto`, 
-g-vcs`, 
-g-social`, 
-g-sync`.
+- Consumes: All interfaces from `ng-crypto`, `ng-vcs`, `ng-social`, `ng-sync`.
 - Produces:
   - `pub trait SecretVault: Send + Sync` (`store_device_identity`, `load_device_identity`, `store_root_public`, `load_root_public`) with `OsKeyringVault` (`keyring`) and `MemoryVault` (tests).
   - `pub enum ApprovalAction { Push { repo_name: String, message: Option<String> }, SendPing { repo_name: String, preview: String }, RestoreBackup { repo_name: String }, AdminEpochChange { repo_name: String, summary: String } }`
@@ -783,11 +744,7 @@ Expected: FAIL.
 - [x] **Step 3: Implement `vault.rs`, `approval.rs`, `store.rs`, `backup.rs`, and `lib.rs`**
 
 - `backup.rs`: `.ngbak` binary format = magic `b"NGBAK001"` + `postcard`-encoded `ColdBackupArchive { epochs, latest_manifest, social_events, chunks, archive_signature }` signed with the exporter's Hybrid PQC key; `restore_cold_backup` verifies signature + epoch chain + decrypts via the caller's `RecoveryKit` Root Recovery KEM into a staging temp directory and atomically moves into `dest_dir` only after full verification passes.
-- `lib.rs`: Wire `NetgroundClient` end-to-end across 
-g-crypto`, 
-g-vcs`, 
-g-social`, and 
-g-sync`.
+- `lib.rs`: Wire `NetgroundClient` end-to-end across `ng-crypto`, `ng-vcs`, `ng-social`, and `ng-sync`.
 
 - [x] **Step 4: Run tests to verify pass**
 
@@ -803,8 +760,7 @@ git commit -m "feat(ng-core): add unified client, vault, strict-mode gate and .n
 
 ---
 
-### Task 9: Developer CLI (
-g-cli`) & Full Two-Developer Zero-Knowledge Leak Audit
+### Task 9: Developer CLI (`ng-cli`) & Full Two-Developer Zero-Knowledge Leak Audit
 
 **Files:**
 - Modify: `crates/ng-cli/src/main.rs`
@@ -813,42 +769,21 @@ g-cli`) & Full Two-Developer Zero-Knowledge Leak Audit
 - Create: `crates/ng-cli/tests/e2e_zero_knowledge.rs`
 
 **Interfaces:**
-- Consumes: `NetgroundClient`, `OsKeyringVault`, `HumanApprovalGate`, `ApprovalAction` (
-g-core`), `HttpWsTransport` (
-g-sync`), `build_router` (
-g-server` in e2e tests).
-- Produces: Executable 
-g` CLI supporting:
-  - 
-g identity init --server <url> [--invite-code <code>]`
-  - 
-g identity export-bundle --out <path>` / 
-g identity export-recovery --out <path>`
-  - 
-g repo init <name> [--social-history from-join|full] [--code-history full|fresh-baseline] [--strict]`
-  - 
-g repo policy [--social-history from-join|full] [--code-history full|fresh-baseline] [--strict on|off]`
-  - 
-g invite <member-bundle-path> --role admin|member|read-only`
-  - 
-g verify <member-bundle-path>` (prints Safety Number)
-  - 
-g clone <repo-id> <dir>`
-  - 
-g push [-m "knk güncelledim haberin olsun"]`
-  - 
-g fetch` / 
-g pull`
-  - 
-g ping <message> [--commit <oid>]`
-  - 
-g feed`
-  - 
-g member revoke <pubkey-hash>`
-  - 
-g backup snapshot [--label <text>]` / 
-g backup export --out <file.ngbak>` / 
-g backup restore <file.ngbak> --recovery <kit> --to <dir>`
+- Consumes: `NetgroundClient`, `OsKeyringVault`, `HumanApprovalGate`, `ApprovalAction` (`ng-core`), `HttpWsTransport` (`ng-sync`), `build_router` (`ng-server` in e2e tests).
+- Produces: Executable `ng` CLI supporting:
+  - `ng identity init --server <url> [--invite-code <code>]`
+  - `ng identity export-bundle --out <path>` / `ng identity export-recovery --out <path>`
+  - `ng repo init <name> [--social-history from-join|full] [--code-history full|fresh-baseline] [--strict]`
+  - `ng repo policy [--social-history from-join|full] [--code-history full|fresh-baseline] [--strict on|off]`
+  - `ng invite <member-bundle-path> --role admin|member|read-only`
+  - `ng verify <member-bundle-path>` (prints Safety Number)
+  - `ng clone <repo-id> <dir>`
+  - `ng push [-m "knk güncelledim haberin olsun"]`
+  - `ng fetch` / `ng pull`
+  - `ng ping <message> [--commit <oid>]`
+  - `ng feed`
+  - `ng member revoke <pubkey-hash>`
+  - `ng backup snapshot [--label <text>]` / `ng backup export --out <file.ngbak>` / `ng backup restore <file.ngbak> --recovery <kit> --to <dir>`
 
 - [x] **Step 1: Write failing full E2E test including Review Focus #5 (Zero-Knowledge server leak scan)**
 
@@ -877,8 +812,7 @@ Expected: FAIL.
 
 - [x] **Step 3: Implement `main.rs`, `commands.rs`, and `tty_gate.rs`**
 
-Wire `clap` subcommands cleanly to `NetgroundClient`, display friendly formatted output for 
-g feed` (showing author, relative timestamp, short commit OID, `"knk güncelledim"` message, and `state_root_fingerprint`), and implement `TtyApprovalGate` prompting explicitly on stdin when `strict_human_presence` is enabled.
+Wire `clap` subcommands cleanly to `NetgroundClient`, display friendly formatted output for `ng feed` (showing author, relative timestamp, short commit OID, `"knk güncelledim"` message, and `state_root_fingerprint`), and implement `TtyApprovalGate` prompting explicitly on stdin when `strict_human_presence` is enabled.
 
 - [x] **Step 4: Run full workspace test suite**
 

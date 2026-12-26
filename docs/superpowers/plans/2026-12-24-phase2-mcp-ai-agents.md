@@ -4,71 +4,34 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build the local-only, policy-gated Netground MCP server (
-g-mcp`) and CLI integration so **Claude, Codex, Antigravity**, and any standard MCP client can inspect decrypted local repos/diffs/`"knk güncelledim"` team feeds and execute human-approved PQC-signed pushes, pings, and backups without breaking Zero-Knowledge server encryption.
+**Goal:** Build the local-only, policy-gated Netground MCP server (`ng-mcp`) and CLI integration so **Claude, Codex, Antigravity**, and any standard MCP client can inspect decrypted local repos/diffs/`"knk güncelledim"` team feeds and execute human-approved PQC-signed pushes, pings, and backups without breaking Zero-Knowledge server encryption.
 
-**Architecture:** Adds pure-Rust status/diff/commit helpers to 
-g-vcs`, introduces a new workspace crate `crates/ng-mcp` implementing a 4-tier per-agent/per-repo policy engine (`Read`, `Draft`, `WriteGuarded`, forbidden `Admin`), an AEAD-encrypted local audit log, a pure-Rust MCP JSON-RPC 2.0 router over `stdio` and loopback-only (`127.0.0.1`) bearer-authenticated HTTP/SSE, and wires 
-g mcp serve|config|policy|audit` into 
-g-cli`. All write actions pass through 
-g_core::HumanApprovalGate` (which Phase 3 
-g-desktop` will plug its live modal into).
+**Architecture:** Adds pure-Rust status/diff/commit helpers to `ng-vcs`, introduces a new workspace crate `crates/ng-mcp` implementing a 4-tier per-agent/per-repo policy engine (`Read`, `Draft`, `WriteGuarded`, forbidden `Admin`), an AEAD-encrypted local audit log, a pure-Rust MCP JSON-RPC 2.0 router over `stdio` and loopback-only (`127.0.0.1`) bearer-authenticated HTTP/SSE, and wires `ng mcp serve|config|policy|audit` into `ng-cli`. All write actions pass through `ng_core::HumanApprovalGate` (which Phase 3 `ng-desktop` will plug its live modal into).
 
-**Tech Stack:** Rust (2021 edition), existing workspace crates (
-g-crypto`, 
-g-vcs`, 
-g-social`, 
-g-sync`, 
-g-core`, 
-g-cli`), `axum` (loopback HTTP/SSE), `serde_json` (JSON-RPC 2.0), `tokio`, `gix` (pure-Rust worktree diff & commit), `blake3`, `clap`.
+**Tech Stack:** Rust (2021 edition), existing workspace crates (`ng-crypto`, `ng-vcs`, `ng-social`, `ng-sync`, `ng-core`, `ng-cli`), `axum` (loopback HTTP/SSE), `serde_json` (JSON-RPC 2.0), `tokio`, `gix` (pure-Rust worktree diff & commit), `blake3`, `clap`.
 
 **Spec:** [docs/superpowers/specs/2026-12-24-netground-design.md](../../specs/2026-12-24-netground-design.md) (§7.1–7.3, §9 Phase 2)
 
 ## Global Constraints
 
 - Pure-Rust workspace targeting Windows (primary), Linux, and macOS with zero C-library build requirements (`cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check`, `cargo test --workspace` all green).
-- Zero-Knowledge server boundary remains intact: 
-g-mcp` decrypts locally on the developer's machine and NEVER sends plaintext to 
-g-server`.
-- Local-only binding: 
-g-mcp` runs exclusively over `stdio` (default) or loopback-only (`127.0.0.1` / `::1`) HTTP/SSE with a cryptographically random 256-bit per-session bearer token and strict anti-DNS-rebinding `Host`/`Origin` validation; binding to non-loopback addresses MUST fail at startup.
+- Zero-Knowledge server boundary remains intact: `ng-mcp` decrypts locally on the developer's machine and NEVER sends plaintext to `ng-server`.
+- Local-only binding: `ng-mcp` runs exclusively over `stdio` (default) or loopback-only (`127.0.0.1` / `::1`) HTTP/SSE with a cryptographically random 256-bit per-session bearer token and strict anti-DNS-rebinding `Host`/`Origin` validation; binding to non-loopback addresses MUST fail at startup.
 - Four-tier policy model (`Read`, `Draft`, `WriteGuarded`, `Admin`):
   - Default policy is deny-by-default for unlisted repos; explicitly granted repos default to `Read`.
-  - `WriteGuarded` tools (
-etground_commit_and_push`, 
-etground_send_ping`, 
-etground_backup_create`) ALWAYS require live `HumanApprovalGate` approval BEFORE signing or network I/O — even if `repo.policy.strict_human_presence == false`.
+  - `WriteGuarded` tools (`netground_commit_and_push`, `netground_send_ping`, `netground_backup_create`) ALWAYS require live `HumanApprovalGate` approval BEFORE signing or network I/O — even if `repo.policy.strict_human_presence == false`.
   - `Admin` operations (member invite/revoke, key rotation, recovery kit export) are NEVER exposed as MCP tools and `AgentTier::Admin` is hard-rejected if present in any policy config.
-- Every MCP tool and resource invocation (allowed, approved, denied, or blocked by policy) MUST be recorded in an AEAD-encrypted local audit log (`<state_dir>/mcp_audit.log`) using 
-g-crypto` CMT-4 `seal_envelope`.
+- Every MCP tool and resource invocation (allowed, approved, denied, or blocked by policy) MUST be recorded in an AEAD-encrypted local audit log (`<state_dir>/mcp_audit.log`) using `ng-crypto` CMT-4 `seal_envelope`.
 - Exact V1 MCP surface (spec §7.2–7.3):
-  - Tools (10): 
-etground_repo_list` (`Read`), 
-etground_repo_status` (`Read`), 
-etground_repo_diff` (`Read`), 
-etground_team_feed` (`Read`), 
-etground_fetch_updates` (`Read`), 
-etground_backup_list` (`Read`), 
-etground_draft_commit` (`Draft` — local Git commit only, zero network egress), 
-etground_commit_and_push` (`WriteGuarded`), 
-etground_send_ping` (`WriteGuarded`), 
-etground_backup_create` (`WriteGuarded`).
-  - Resources (3): 
-etground://repos`, 
-etground://repo/{repo_id}/feed`, 
-etground://repo/{repo_id}/status`.
-- Auto-config helpers support `claude`, `codex`, `antigravity`, and `generic` MCP clients via 
-g mcp config --client <kind> [--write]` without embedding any private keys or passphrases.
+  - Tools (10): `netground_repo_list` (`Read`), `netground_repo_status` (`Read`), `netground_repo_diff` (`Read`), `netground_team_feed` (`Read`), `netground_fetch_updates` (`Read`), `netground_backup_list` (`Read`), `netground_draft_commit` (`Draft` — local Git commit only, zero network egress), `netground_commit_and_push` (`WriteGuarded`), `netground_send_ping` (`WriteGuarded`), `netground_backup_create` (`WriteGuarded`).
+  - Resources (3): `netground://repos`, `netground://repo/{repo_id}/feed`, `netground://repo/{repo_id}/status`.
+- Auto-config helpers support `claude`, `codex`, `antigravity`, and `generic` MCP clients via `ng mcp config --client <kind> [--write]` without embedding any private keys or passphrases.
 - Automated tests MUST use `MemoryVault` and isolated temp directories (never touching the user's Windows Credential Manager or real Claude/Codex/Antigravity user config files).
 
 ## Review Focus
 
 1. **Unlisted repo isolation & `Admin` escalation rejection:** Requesting any tool/resource on a repo not granted to the calling `agent_id`, or loading a hand-edited `mcp_policy.json` containing `"admin"`, MUST fail closed with `McpError::AccessDenied` / `McpError::InvalidPolicy` and log a `BlockedByPolicy` audit entry. *(Tested in Tasks 2 & 3)*
-2. **`WriteGuarded` approval enforcement independent of repo Strict Mode:** Calling 
-etground_commit_and_push`, 
-etground_send_ping`, or 
-etground_backup_create` on a repo with `strict_human_presence = false` MUST STILL invoke `HumanApprovalGate` and abort before committing, signing, or contacting 
-g-server` when denied. *(Tested in Tasks 3 & 6)*
+2. **`WriteGuarded` approval enforcement independent of repo Strict Mode:** Calling `netground_commit_and_push`, `netground_send_ping`, or `netground_backup_create` on a repo with `strict_human_presence = false` MUST STILL invoke `HumanApprovalGate` and abort before committing, signing, or contacting `ng-server` when denied. *(Tested in Tasks 3 & 6)*
 3. **Loopback HTTP MCP network hardening:** Attempting to bind HTTP MCP to `0.0.0.0`, sending a missing/wrong bearer token, or sending a cross-origin `Origin: https://evil.example` / non-loopback `Host` header MUST be rejected (`startup error`, `401`, or `403`). *(Tested in Task 4)*
 4. **Stdio framing resilience & stdout purity:** Malformed JSON, oversized frames (`> 2 MiB`), and unknown MCP methods MUST produce clean JSON-RPC 2.0 error responses without terminating the server loop, and zero non-protocol log output may touch stdout. *(Tested in Task 4)*
 5. **Encrypted audit log confidentiality & tamper detection:** Scanning raw bytes of `<state_dir>/mcp_audit.log` after agent calls containing secret repo names and `"knk güncelledim"` previews MUST find zero plaintext occurrences, and bit-flipping any stored record MUST return `McpError::AuditIntegrityFailed` on read. *(Tested in Tasks 2 & 6)*
@@ -105,8 +68,7 @@ Netground/
 │   └── ng-cli/
 │       ├── Cargo.toml                              # Add ng-mcp dependency
 │       ├── src/
-│       │   └── commands.rs                         # Add 
-g mcp serve|config|policy|audit` subcommands
+│       │   └── commands.rs                         # Add `ng mcp serve|config|policy|audit` subcommands
 │       └── tests/
 │           └── e2e_mcp_agents.rs                   # Live MCP client <-> ng-mcp <-> ng-server E2E & zero-knowledge test
 ```
@@ -115,8 +77,7 @@ g mcp serve|config|policy|audit` subcommands
 
 ## Tasks
 
-### Task 1: Pure-Rust Worktree Status, Bounded Unified Diff & Safe Commit Builder (
-g-vcs`)
+### Task 1: Pure-Rust Worktree Status, Bounded Unified Diff & Safe Commit Builder (`ng-vcs`)
 
 **Files:**
 - Create: `crates/ng-vcs/src/worktree.rs`
@@ -173,8 +134,7 @@ git commit -m "feat(ng-vcs): add pure-Rust worktree status, bounded diff and com
 
 ---
 
-### Task 2: 
-g-mcp` Workspace Crate, 4-Tier Policy Engine & CMT-4 Encrypted Local Audit Log
+### Task 2: `ng-mcp` Workspace Crate, 4-Tier Policy Engine & CMT-4 Encrypted Local Audit Log
 
 **Files:**
 - Modify: `Cargo.toml` (add `"crates/ng-mcp"` to `members` and `[workspace.dependencies]`)
@@ -185,9 +145,7 @@ g-mcp` Workspace Crate, 4-Tier Policy Engine & CMT-4 Encrypted Local Audit Log
 - Create: `crates/ng-mcp/tests/policy_and_audit.rs`
 
 **Interfaces:**
-- Consumes: `seal_envelope`, `open_envelope`, `AadContext`, `ObjectType`, `DeviceIdentity`, `PROTOCOL_VERSION` (
-g-crypto`); `CoreError`, `SecretVault` (
-g-core`).
+- Consumes: `seal_envelope`, `open_envelope`, `AadContext`, `ObjectType`, `DeviceIdentity`, `PROTOCOL_VERSION` (`ng-crypto`); `CoreError`, `SecretVault` (`ng-core`).
 - Produces:
   - `pub enum McpError { AccessDenied(String), ApprovalDenied, InvalidPolicy(String), AuditIntegrityFailed(String), Protocol(String), RepoNotFound(String), Core(#[from] CoreError), Vcs(#[from] VcsError), Io(#[from] std::io::Error) }`
   - `pub enum AgentTier { Read, Draft, WriteGuarded }` *(Note: `Admin` is intentionally NOT representable as a grantable variant; deserializing `"admin"` returns `McpError::InvalidPolicy`!)*
@@ -197,8 +155,7 @@ g-core`).
   - `pub struct McpPolicyStore` backed by `<state_dir>/mcp_policy.json` with `load(&self)`, `grant_repo(&self, agent_id: &str, repo_id: Uuid, tier: AgentTier)`, `revoke_repo(&self, agent_id: &str, repo_id: Uuid)`, `list_grants(&self, agent_id: Option<&str>)`, `authorize(&self, agent_id: &str, repo_id: Uuid, required: RequiredTier) -> Result<AgentTier, McpError>` (always rejects `RequiredTier::Admin` and unlisted repos!)
   - `pub enum AuditDecision { Allowed, Approved, DeniedByHuman, BlockedByPolicy, Failed }`
   - `pub struct AuditEntry { pub seq: u64, pub timestamp_unix: i64, pub agent_id: String, pub repo_id: Option<Uuid>, pub action: String, pub required_tier: String, pub decision: AuditDecision, pub detail: String }`
-  - `pub struct EncryptedAuditLog` backed by `<state_dir>/mcp_audit.log` using a key derived from the local device signing/KEM secret via `BLAKE3` (`derive_audit_key(device: &DeviceIdentity) -> Zeroizing<[u8; 32]>`) and CMT-4 `seal_envelope` with `AadContext { protocol_version: PROTOCOL_VERSION, repo_id: Uuid::nil(), epoch: seq, object_type: ObjectType::SocialEvent }` (or dedicated `ObjectType` — wait: reuse `ObjectType::ColdBackup` or add `ObjectType::AuditLog = 6` in 
-g-crypto`! Adding `ObjectType::AuditLog = 6` cleanly prevents cross-type replay with repo objects!). Methods: `append(&self, entry: AuditEntry) -> Result<(), McpError>` and `read_all(&self) -> Result<Vec<AuditEntry>, McpError>` (verifying monotonic `seq = 1..=N` and every CMT-4 envelope tag!).
+  - `pub struct EncryptedAuditLog` backed by `<state_dir>/mcp_audit.log` using a key derived from the local device signing/KEM secret via `BLAKE3` (`derive_audit_key(device: &DeviceIdentity) -> Zeroizing<[u8; 32]>`) and CMT-4 `seal_envelope` with `AadContext { protocol_version: PROTOCOL_VERSION, repo_id: Uuid::nil(), epoch: seq, object_type: ObjectType::SocialEvent }` (or dedicated `ObjectType` — wait: reuse `ObjectType::ColdBackup` or add `ObjectType::AuditLog = 6` in `ng-crypto`! Adding `ObjectType::AuditLog = 6` cleanly prevents cross-type replay with repo objects!). Methods: `append(&self, entry: AuditEntry) -> Result<(), McpError>` and `read_all(&self) -> Result<Vec<AuditEntry>, McpError>` (verifying monotonic `seq = 1..=N` and every CMT-4 envelope tag!).
 
 - [x] **Step 1: Write failing tests covering Review Focus #1 (unlisted repo + `"admin"` config rejection) and Review Focus #5 (encrypted audit log zero-plaintext & bit-flip tamper detection)**
 
@@ -226,8 +183,7 @@ fn audit_log_encrypts_entries_and_detects_tampering() {
 Run: `cargo test -p ng-mcp --test policy_and_audit`
 Expected: FAIL.
 
-- [x] **Step 3: Add `ObjectType::AuditLog = 6` in 
-g-crypto/src/envelope.rs` (keeping all existing discriminants `1..=5` intact) and implement `crates/ng-mcp` (`policy.rs`, `audit.rs`, `lib.rs`)**
+- [x] **Step 3: Add `ObjectType::AuditLog = 6` in `ng-crypto/src/envelope.rs` (keeping all existing discriminants `1..=5` intact) and implement `crates/ng-mcp` (`policy.rs`, `audit.rs`, `lib.rs`)**
 
 - `policy.rs`: Atomic JSON writes (`create_new` temp + rename), strict `deny_unknown_fields` + custom tier deserialization rejecting `"admin"` with a clear `InvalidPolicy` error.
 - `audit.rs`: Length-prefixed binary stream of `postcard`-encoded `EncryptedEnvelope`s (`u32 LE len || envelope_bytes`), deriving the 32-byte audit key from `DeviceIdentity` secret bytes via `blake3::derive_key("netground-v1-local-audit-log", &secret_bytes)`, verifying sequential `epoch == seq` (`1..=N`) on `read_all()`.
@@ -246,8 +202,7 @@ git commit -m "feat(ng-mcp): add 4-tier agent policy engine and CMT-4 encrypted 
 
 ---
 
-### Task 3: MCP Tool & Resource Router with Mandatory `HumanApprovalGate` (
-g-mcp`)
+### Task 3: MCP Tool & Resource Router with Mandatory `HumanApprovalGate` (`ng-mcp`)
 
 **Files:**
 - Create: `crates/ng-mcp/src/router.rs`
@@ -255,18 +210,14 @@ g-mcp`)
 - Create: `crates/ng-mcp/tests/router_tools.rs`
 
 **Interfaces:**
-- Consumes: `NetgroundClient`, `HumanApprovalGate`, `ApprovalAction`, `RepoInfo` (
-g-core`); `inspect_repo_status`, `compute_repo_diff`, `create_worktree_commit` (
-g-vcs`); `McpPolicyStore`, `EncryptedAuditLog`, `AgentTier`, `RequiredTier`, `AuditDecision` (`policy.rs`, `audit.rs`).
+- Consumes: `NetgroundClient`, `HumanApprovalGate`, `ApprovalAction`, `RepoInfo` (`ng-core`); `inspect_repo_status`, `compute_repo_diff`, `create_worktree_commit` (`ng-vcs`); `McpPolicyStore`, `EncryptedAuditLog`, `AgentTier`, `RequiredTier`, `AuditDecision` (`policy.rs`, `audit.rs`).
 - Produces:
   - `pub struct McpToolDescriptor { pub name: &'static str, pub description: &'static str, pub input_schema: serde_json::Value }`
   - `pub struct McpResourceDescriptor { pub uri: String, pub name: String, pub description: String, pub mime_type: &'static str }`
   - `pub struct McpRouter<T: SyncTransport>` with:
     - `pub fn list_tools(&self) -> Vec<McpToolDescriptor>` (all 10 V1 tools with strict JSON Schema)
     - `pub fn list_resources(&self, agent_id: &str) -> Result<Vec<McpResourceDescriptor>, McpError>` (filtered strictly to repos granted to `agent_id`!)
-    - `pub fn list_resource_templates(&self) -> Vec<McpResourceTemplate>` (
-etground://repo/{repo_id}/feed`, 
-etground://repo/{repo_id}/status`)
+    - `pub fn list_resource_templates(&self) -> Vec<McpResourceTemplate>` (`netground://repo/{repo_id}/feed`, `netground://repo/{repo_id}/status`)
     - `pub async fn call_tool(&self, agent_id: &str, name: &str, args: serde_json::Value) -> Result<serde_json::Value, McpError>`
     - `pub async fn read_resource(&self, agent_id: &str, uri: &str) -> Result<serde_json::Value, McpError>`
 
@@ -294,13 +245,8 @@ Expected: FAIL.
 - [x] **Step 3: Implement `crates/ng-mcp/src/router.rs`**
 
 - Enforce policy & audit on EVERY tool/resource call (using a small helper so no branch can bypass audit logging!).
-- For `WriteGuarded` tools (
-etground_commit_and_push`, 
-etground_send_ping`, 
-etground_backup_create`), invoke `self.approval_gate.request_approval(&action).await?` unconditionally BEFORE calling `create_worktree_commit`, `client.push`, `client.send_ping`, or `client.create_server_snapshot`! (To avoid double-prompting when `repo.policy.strict_human_presence == true` inside `NetgroundClient`, construct the MCP-internal `NetgroundClient` with `AllowAllGate` while `McpRouter` owns the authoritative `HumanApprovalGate` for all MCP calls, OR track per-call approval cleanly — document this clearly so human approval is requested exactly once per guarded MCP action and NEVER skipped!)
-- Add `ApprovalAction::CreateBackup { repo_name: String, label: Option<String> }` (or reuse/extend `ApprovalAction` in 
-g-core/src/approval.rs` cleanly — check exhaustive `match` in 
-g-cli/src/tty_gate.rs` and update it too!).
+- For `WriteGuarded` tools (`netground_commit_and_push`, `netground_send_ping`, `netground_backup_create`), invoke `self.approval_gate.request_approval(&action).await?` unconditionally BEFORE calling `create_worktree_commit`, `client.push`, `client.send_ping`, or `client.create_server_snapshot`! (To avoid double-prompting when `repo.policy.strict_human_presence == true` inside `NetgroundClient`, construct the MCP-internal `NetgroundClient` with `AllowAllGate` while `McpRouter` owns the authoritative `HumanApprovalGate` for all MCP calls, OR track per-call approval cleanly — document this clearly so human approval is requested exactly once per guarded MCP action and NEVER skipped!)
+- Add `ApprovalAction::CreateBackup { repo_name: String, label: Option<String> }` (or reuse/extend `ApprovalAction` in `ng-core/src/approval.rs` cleanly — check exhaustive `match` in `ng-cli/src/tty_gate.rs` and update it too!).
 
 - [x] **Step 4: Run tests and lints**
 
@@ -316,8 +262,7 @@ git commit -m "feat(ng-mcp): implement MCP tool and resource router with mandato
 
 ---
 
-### Task 4: JSON-RPC 2.0 MCP Protocol, `stdio` Transport & Loopback-Only HTTP/SSE Transport (
-g-mcp`)
+### Task 4: JSON-RPC 2.0 MCP Protocol, `stdio` Transport & Loopback-Only HTTP/SSE Transport (`ng-mcp`)
 
 **Files:**
 - Create: `crates/ng-mcp/src/protocol.rs`
@@ -331,8 +276,7 @@ g-mcp`)
 - Produces:
   - `pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";`
   - `pub const MAX_JSONRPC_FRAME_BYTES: usize = 2 * 1024 * 1024;` (2 MiB)
-  - `pub async fn handle_jsonrpc_message<T: SyncTransport>(router: &McpRouter<T>, agent_id: &str, raw_line: &str) -> Option<String>` (returns `None` for notifications like 
-otifications/initialized`, valid JSON-RPC 2.0 response/error for all requests including parse error `-32700`, invalid request `-32600`, method not found `-32601`, invalid params `-32602`, access/approval denied `-32001`/`-32002`)
+  - `pub async fn handle_jsonrpc_message<T: SyncTransport>(router: &McpRouter<T>, agent_id: &str, raw_line: &str) -> Option<String>` (returns `None` for notifications like `notifications/initialized`, valid JSON-RPC 2.0 response/error for all requests including parse error `-32700`, invalid request `-32600`, method not found `-32601`, invalid params `-32602`, access/approval denied `-32001`/`-32002`)
   - `pub async fn serve_stdio<T, R, W>(router: Arc<McpRouter<T>>, agent_id: String, reader: R, writer: W) -> Result<(), McpError>` (injectable `AsyncBufRead` + `AsyncWrite` for deterministic tests; caps every line at `MAX_JSONRPC_FRAME_BYTES`; never writes logs to writer)
   - `pub struct HttpMcpConfig { pub bind_addr: SocketAddr, pub agent_id: String }`
   - `pub struct RunningHttpMcp { pub addr: SocketAddr, pub bearer_token: Zeroizing<String>, pub router: axum::Router }`
@@ -366,8 +310,7 @@ Expected: FAIL.
 
 - [x] **Step 3: Implement `protocol.rs`, `transport_stdio.rs`, and `transport_http.rs`**
 
-- `protocol.rs`: Support MCP methods `initialize`, 
-otifications/initialized`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read` returning spec-compliant MCP envelopes (`content: [{ type: "text", text: ... }]`, `isError` on tool-level access/approval denials or structured JSON-RPC error).
+- `protocol.rs`: Support MCP methods `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read` returning spec-compliant MCP envelopes (`content: [{ type: "text", text: ... }]`, `isError` on tool-level access/approval denials or structured JSON-RPC error).
 - `transport_stdio.rs`: Bounded line reader (`take(MAX_JSONRPC_FRAME_BYTES + 1)` draining to `\n` if oversized so one huge line yields a clean `-32600` error and does NOT OOM or desync subsequent lines!).
 - `transport_http.rs`: Generate 32-byte CSPRNG hex bearer token (`Zeroizing`), compare BLAKE3 hashes in constant time (`blake3::Hash::eq`), reject non-loopback `bind_addr`, non-loopback `Host`, and any non-loopback `Origin` (`http://127.0.0.1...`, `http://localhost...`, `http://[::1]...` allowed; anything else `403`), and set Axum `DefaultBodyLimit::max(MAX_JSONRPC_FRAME_BYTES)`.
 
@@ -385,8 +328,7 @@ git commit -m "feat(ng-mcp): add JSON-RPC 2.0 MCP protocol, stdio and loopback-o
 
 ---
 
-### Task 5: Auto-Config Generator for Claude, Codex, Antigravity & Generic Clients (
-g-mcp`)
+### Task 5: Auto-Config Generator for Claude, Codex, Antigravity & Generic Clients (`ng-mcp`)
 
 **Files:**
 - Create: `crates/ng-mcp/src/client_config.rs`
@@ -435,63 +377,40 @@ git commit -m "feat(ng-mcp): add Claude, Codex, Antigravity and generic MCP conf
 
 ---
 
-### Task 6: 
-g mcp` CLI Subcommands & Live End-to-End Agent Integration Suite (
-g-cli`)
+### Task 6: `ng mcp` CLI Subcommands & Live End-to-End Agent Integration Suite (`ng-cli`)
 
 **Files:**
-- Modify: `crates/ng-cli/Cargo.toml` (add 
-g-mcp = { workspace = true }`)
+- Modify: `crates/ng-cli/Cargo.toml` (add `ng-mcp = { workspace = true }`)
 - Modify: `crates/ng-cli/src/commands.rs`
 - Create: `crates/ng-cli/tests/e2e_mcp_agents.rs`
 
 **Interfaces:**
-- Consumes: `McpPolicyStore`, `EncryptedAuditLog`, `McpRouter`, `serve_stdio`, `build_http_mcp_router`, `generate_client_config`, `merge_json_mcp_config`, `AgentTier`, `McpClientKind` (
-g-mcp`); `NetgroundClient`, `HttpWsTransport`, `build_router` (
-g-server` in dev-deps).
-- Produces: New 
-g mcp` subcommands:
-  - 
-g mcp serve [--transport stdio|http] [--port <u16>] [--agent <name>]` (note: in `http` mode binds strictly `127.0.0.1:<port>` and prints the one-time session bearer token + URL to `stderr` only, never `stdout`!)
-  - 
-g mcp config --client claude|codex|antigravity|generic [--out <path>]` (prints snippet by default; only writes to `--out` when explicitly supplied, merging safely if JSON exists)
-  - 
-g mcp policy grant --agent <name> --repo <repo-id-or-path> --tier read|draft|write-guarded`
-  - 
-g mcp policy revoke --agent <name> --repo <repo-id-or-path>`
-  - 
-g mcp policy list [--agent <name>]`
-  - 
-g mcp audit [--limit <usize>]` (decrypts and prints sanitized audit records)
+- Consumes: `McpPolicyStore`, `EncryptedAuditLog`, `McpRouter`, `serve_stdio`, `build_http_mcp_router`, `generate_client_config`, `merge_json_mcp_config`, `AgentTier`, `McpClientKind` (`ng-mcp`); `NetgroundClient`, `HttpWsTransport`, `build_router` (`ng-server` in dev-deps).
+- Produces: New `ng mcp` subcommands:
+  - `ng mcp serve [--transport stdio|http] [--port <u16>] [--agent <name>]` (note: in `http` mode binds strictly `127.0.0.1:<port>` and prints the one-time session bearer token + URL to `stderr` only, never `stdout`!)
+  - `ng mcp config --client claude|codex|antigravity|generic [--out <path>]` (prints snippet by default; only writes to `--out` when explicitly supplied, merging safely if JSON exists)
+  - `ng mcp policy grant --agent <name> --repo <repo-id-or-path> --tier read|draft|write-guarded`
+  - `ng mcp policy revoke --agent <name> --repo <repo-id-or-path>`
+  - `ng mcp policy list [--agent <name>]`
+  - `ng mcp audit [--limit <usize>]` (decrypts and prints sanitized audit records)
 
-- [x] **Step 1: Write failing E2E test in `crates/ng-cli/tests/e2e_mcp_agents.rs` covering Review Focus #2 & #5 against a live 
-g-server`**
+- [x] **Step 1: Write failing E2E test in `crates/ng-cli/tests/e2e_mcp_agents.rs` covering Review Focus #2 & #5 against a live `ng-server`**
 
 ```rust
 #[tokio::test]
 async fn mcp_agent_reads_diff_and_feed_and_pushes_only_with_human_approval_while_server_and_audit_stay_encrypted() {
     // 1. Launch live ng-server (temp SQLite + blobs), Alice & Bob initialize identities, Alice creates repo "AjanProjesi" (strict_human_presence = false) and invites Bob
     // 2. Alice commits `app.rs` and pushes with ping "knk api katmanini aciyorum"
-    // 3. Alice runs 
-g mcp policy grant --agent claude --repo <id> --tier write-guarded`
+    // 3. Alice runs `ng mcp policy grant --agent claude --repo <id> --tier write-guarded`
     // 4. Drive real JSON-RPC MCP session over `serve_stdio` (and verify a loopback HTTP `/mcp` call too):
     //    - `initialize` -> `tools/list` (10 tools present)
-    //    - 
-etground_repo_diff` & 
-etground_team_feed` -> Claude sees decrypted diff and "knk api katmanini aciyorum"
-    //    - Edit `app.rs`, call 
-etground_commit_and_push` with DenyAllGate -> rejected (ApprovalDenied), server seq unchanged!
-    //    - Call 
-etground_commit_and_push` with AllowAllGate + ping "knk claude ile testi ekledim" -> succeeds!
-    // 5. Bob runs 
-g pull` & 
-g feed` -> receives Claude's human-approved PQC-signed commit and ping!
-    // 6. Verify 
-g mcp audit` prints sanitized Allowed/DeniedByHuman/Approved entries AND raw `mcp_audit.log` bytes on disk contain ZERO plaintext ("AjanProjesi", "knk claude ile testi ekledim")
-    // 7. Verify 
-g-server` SQLite + blobs contain ZERO plaintext!
-    // 8. Verify 
-g mcp config --client claude|codex|antigravity` outputs clean valid configs!
+    //    - `netground_repo_diff` & `netground_team_feed` -> Claude sees decrypted diff and "knk api katmanini aciyorum"
+    //    - Edit `app.rs`, call `netground_commit_and_push` with DenyAllGate -> rejected (ApprovalDenied), server seq unchanged!
+    //    - Call `netground_commit_and_push` with AllowAllGate + ping "knk claude ile testi ekledim" -> succeeds!
+    // 5. Bob runs `ng pull` & `ng feed` -> receives Claude's human-approved PQC-signed commit and ping!
+    // 6. Verify `ng mcp audit` prints sanitized Allowed/DeniedByHuman/Approved entries AND raw `mcp_audit.log` bytes on disk contain ZERO plaintext ("AjanProjesi", "knk claude ile testi ekledim")
+    // 7. Verify `ng-server` SQLite + blobs contain ZERO plaintext!
+    // 8. Verify `ng mcp config --client claude|codex|antigravity` outputs clean valid configs!
 }
 ```
 
@@ -500,13 +419,9 @@ g mcp config --client claude|codex|antigravity` outputs clean valid configs!
 Run: `cargo test -p ng-cli --test e2e_mcp_agents`
 Expected: FAIL.
 
-- [x] **Step 3: Implement 
-g mcp` subcommands in `crates/ng-cli/src/commands.rs`**
+- [x] **Step 3: Implement `ng mcp` subcommands in `crates/ng-cli/src/commands.rs`**
 
-Wire all `McpCommand` variants cleanly to 
-g-mcp`, passing all untrusted fields printed by 
-g mcp policy list` and 
-g mcp audit` through `sanitize_terminal_text`!
+Wire all `McpCommand` variants cleanly to `ng-mcp`, passing all untrusted fields printed by `ng mcp policy list` and `ng mcp audit` through `sanitize_terminal_text`!
 
 - [x] **Step 4: Run full workspace verification suite**
 

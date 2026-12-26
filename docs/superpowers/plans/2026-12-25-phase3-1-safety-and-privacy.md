@@ -6,19 +6,9 @@
 
 **Goal:** Harden Netground's post-quantum end-to-end encrypted software development platform before Phase 4 P2P by eliminating 4 critical safety, privacy, migration, and transport gaps: safe non-destructive `pull`/`checkout` with dirty-worktree protection & rollback, true history-free orphan `FreshBaseline`, versioned `.netground/repo.bin` (`v1` legacy fallback + `v2` magic header), and default HTTPS enforcement for non-loopback servers.
 
-**Architecture:** Hardens 
-g-vcs` (safe fast-forward/rollback checkout + orphan baseline snapshot builder), 
-g-core` (versioned `repo.bin` codec with `RepoSyncMode`, safe `pull` refusing destructive overwrites, orphan `FreshBaseline` pack export), 
-g-sync`/
-g-cli`/
-g-desktop` (remote HTTPS enforcement with explicit local/dev opt-in, plus clear conflict/dirty-worktree UX in CLI and desktop).
+**Architecture:** Hardens `ng-vcs` (safe fast-forward/rollback checkout + orphan baseline snapshot builder), `ng-core` (versioned `repo.bin` codec with `RepoSyncMode`, safe `pull` refusing destructive overwrites, orphan `FreshBaseline` pack export), `ng-sync`/`ng-cli`/`ng-desktop` (remote HTTPS enforcement with explicit local/dev opt-in, plus clear conflict/dirty-worktree UX in CLI and desktop).
 
-**Tech Stack:** Rust (2021 edition), `gix`, `postcard`, 
-g-crypto`, 
-g-vcs`, 
-g-sync`, 
-g-core`, 
-g-cli`, `apps/ng-desktop` (Tauri 2, zero Node.js).
+**Tech Stack:** Rust (2021 edition), `gix`, `postcard`, `ng-crypto`, `ng-vcs`, `ng-sync`, `ng-core`, `ng-cli`, `apps/ng-desktop` (Tauri 2, zero Node.js).
 
 **Spec:** [docs/superpowers/specs/2026-12-24-netground-design.md](../specs/2026-12-24-netground-design.md) (§9.2 Faz 3.1) and [docs/superpowers/specs/2026-12-25-netground-p2p-phase4-design.md](../specs/2026-12-25-netground-p2p-phase4-design.md) (§3.1, §3.2)
 
@@ -37,10 +27,7 @@ g-cli`, `apps/ng-desktop` (Tauri 2, zero Node.js).
 2. **Divergent local commit & mid-checkout rollback on `pull`:** When local `HEAD` is NOT an ancestor of the incoming remote target commit (diverged history), `pull` must refuse fast-forward and keep local `HEAD` and files intact (while still updating remote tracking refs/objects safely); and if a write fails mid-checkout (e.g., symlink/permission collision), previously written files must roll back cleanly. *(Tested in Task 1)*
 3. **`FreshBaseline` zero-history-leak verification:** Create a repo with 3 commits containing a secret phrase in commit #1 (`"TOP_SECRET_V1"`), remove it in commit #3, rotate to `epoch 1` with `CodeHistoryPolicy::FreshBaseline`, and clone as a newly invited member — assert the new member's cloned `.git` object store has **1 commit (0 parents)** and ZERO occurrences of `"TOP_SECRET_V1"` or old commit OIDs anywhere in the decrypted pack or `.git` objects. *(Tested in Task 2)*
 4. **Legacy `v1` `.netground/repo.bin` migration under `postcard`:** Serialize a genuine legacy `LocalRepoStateV1` byte payload (no magic header, no `sync_mode` field) to `.netground/repo.bin`, load it via `load_repo_state`, verify `sync_mode == RepoSyncMode::Server` and all epochs/pins/social events match bit-for-bit, save back, and verify magic header `b"NGRS\x02"` roundtrips cleanly. *(Tested in Task 3)*
-5. **Non-loopback `http://` rejection across 
-g-sync`, 
-g-cli`, and 
-g-desktop`:** `http://127.0.0.1:8443`, `http://localhost:8443`, and `http://[::1]:8443` continue to work out of the box, while `http://example.com:8443` or `http://192.168.1.50:8443` is rejected by default with a clear HTTPS-required error unless explicit opt-in is enabled. *(Tested in Task 4)*
+5. **Non-loopback `http://` rejection across `ng-sync`, `ng-cli`, and `ng-desktop`:** `http://127.0.0.1:8443`, `http://localhost:8443`, and `http://[::1]:8443` continue to work out of the box, while `http://example.com:8443` or `http://192.168.1.50:8443` is rejected by default with a clear HTTPS-required error unless explicit opt-in is enabled. *(Tested in Task 4)*
 
 ---
 
@@ -60,8 +47,7 @@ g-desktop`:** `http://127.0.0.1:8443`, `http://localhost:8443`, and `http://[::1
 - Modify: `apps/ng-desktop/ui/src/main.js` (surface structured pull conflict / dirty-worktree banner cleanly)
 
 **Interfaces:**
-- Consumes: 
-g_vcs::inspect_repo_status`, `gix` commit ancestry walk.
+- Consumes: `ng_vcs::inspect_repo_status`, `gix` commit ancestry walk.
 - Produces:
   - `pub struct SafeCheckoutOptions { pub require_fast_forward: bool, pub allow_unborn_head: bool }`
   - `pub struct SafeCheckoutOutcome { pub previous_head: Option<String>, pub new_head: String, pub updated_files: usize, pub removed_files: usize }`
@@ -91,15 +77,9 @@ Test:
 Run: `cargo test -p ng-vcs --test safe_checkout`
 Expected: FAIL.
 
-- [x] **Step 3: Implement `checkout_ref_safely`, update `pull_into_state` / `fetch_into_state` in 
-g-core`, and surface clear Turkish dirty/diverged messages in 
-g-desktop`**
+- [x] **Step 3: Implement `checkout_ref_safely`, update `pull_into_state` / `fetch_into_state` in `ng-core`, and surface clear Turkish dirty/diverged messages in `ng-desktop`**
 
-Ensure all existing 
-g-vcs`, 
-g-core`, 
-g-cli`, and 
-g-desktop` tests continue to pass!
+Ensure all existing `ng-vcs`, `ng-core`, `ng-cli`, and `ng-desktop` tests continue to pass!
 
 - [x] **Step 4: Run tests**
 
@@ -129,8 +109,7 @@ git commit -m "fix(vcs,core,desktop): enforce safe non-destructive pull with dir
   - `pub fn export_fresh_baseline_bundle(repo_path: &Path, branch_ref: &str, commit_message: &str) -> Result<(Vec<u8>, BTreeMap<String, String>, HashSet<String>), VcsError>`
     - Reads ONLY the active `HEAD` commit's tree (or default branch's tree — ZERO parent commits, ZERO old tags, ZERO other historical branches).
     - Builds a single **parentless orphan `gix::objs::Commit`** pointing to that exact tree with neutral baseline metadata (`author/committer = "Netground Baseline <baseline@netground.local>"`, `message = "Fresh baseline snapshot"` — never copying prior commit messages or author history!).
-    - Exports ONLY that single orphan commit + its reachable tree & blob objects into a bundle and returns `(bundle_bytes, { branch_ref -> orphan_oid }, exported_oids)` WITHOUT mutating the Admin's own local Git history (Admin keeps their full local history intact, while the encrypted pack under 
-ext_vcs_key` contains zero prior commits!).
+    - Exports ONLY that single orphan commit + its reachable tree & blob objects into a bundle and returns `(bundle_bytes, { branch_ref -> orphan_oid }, exported_oids)` WITHOUT mutating the Admin's own local Git history (Admin keeps their full local history intact, while the encrypted pack under `next_vcs_key` contains zero prior commits!).
   - Update `NetgroundClient::push_fresh_baseline_pack` in `crates/ng-core/src/lib.rs` to call `export_fresh_baseline_bundle` instead of `export_git_objects_bundle(path, &HashSet::new())`!
 
 - [x] **Step 1: Write failing test in `crates/ng-core/tests/cold_backup.rs` (Review Focus #3)**
@@ -145,9 +124,7 @@ Create a repo with 3 commits: commit 1 adds `secret.txt` containing `"TOP_SECRET
 Run: `cargo test -p ng-core --test cold_backup fresh_baseline_hides_prior_git_history`
 Expected: FAIL (currently leaks old commits and `"TOP_SECRET_PRE_BASELINE_PAYLOAD"`).
 
-- [x] **Step 3: Implement `export_fresh_baseline_bundle` in 
-g-vcs` and wire it into `push_fresh_baseline_pack` in 
-g-core`**
+- [x] **Step 3: Implement `export_fresh_baseline_bundle` in `ng-vcs` and wire it into `push_fresh_baseline_pack` in `ng-core`**
 
 - [x] **Step 4: Run tests**
 
@@ -171,8 +148,7 @@ git commit -m "fix(vcs,core): export parentless orphan snapshot on FreshBaseline
 - Create: `crates/ng-core/tests/repo_bin_migration.rs`
 
 **Interfaces:**
-- Consumes: `postcard`, 
-g_crypto::{UserRootIdentity, DeviceIdentity}`, `SecretVault`, `LocalStore`.
+- Consumes: `postcard`, `ng_crypto::{UserRootIdentity, DeviceIdentity}`, `SecretVault`, `LocalStore`.
 - Produces:
   - `#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)] pub enum RepoSyncMode { #[default] Server, P2p }`
   - Versioned `repo.bin` binary envelope in `crates/ng-core/src/store.rs`:
@@ -213,10 +189,7 @@ git commit -m "feat(ng-core): versioned repo.bin v1/v2 migration, RepoSyncMode a
 
 ---
 
-### Task 4: Default Remote HTTPS Enforcement Across 
-g-sync`, 
-g-cli`, and 
-g-desktop`
+### Task 4: Default Remote HTTPS Enforcement Across `ng-sync`, `ng-cli`, and `ng-desktop`
 
 **Files:**
 - Modify: `crates/ng-sync/src/http_ws.rs`
@@ -235,10 +208,7 @@ g-desktop`
     - Allows `https://` for any valid host.
     - Allows `http://` ONLY when the host is loopback (`127.0.0.1`, `localhost`, `[::1]`, or `127.x.x.x` IPv4 loopback) OR when `allow_insecure_http == true`.
     - Returns a clear `SyncError::InvalidUrl` message requiring `https://` for remote servers.
-  - Wire `validate_server_url` into `HttpWsTransport::try_new` (keeping `HttpWsTransport::new` validating/safe or adding `try_new` used by 
-g-cli` & 
-g-desktop`), 
-g-cli` (`--allow-insecure-http` explicit flag on `identity init` / config), and `DesktopBackend::normalize_server_url` / `apps/ng-desktop/src/main.rs::read_configured_server_url` (eliminating the duplicated loose URL parser!).
+  - Wire `validate_server_url` into `HttpWsTransport::try_new` (keeping `HttpWsTransport::new` validating/safe or adding `try_new` used by `ng-cli` & `ng-desktop`), `ng-cli` (`--allow-insecure-http` explicit flag on `identity init` / config), and `DesktopBackend::normalize_server_url` / `apps/ng-desktop/src/main.rs::read_configured_server_url` (eliminating the duplicated loose URL parser!).
 
 - [x] **Step 1: Write failing tests for `validate_server_url` (Review Focus #5)**
 
@@ -254,10 +224,7 @@ Assert:
 Run: `cargo test -p ng-sync validate_server_url`
 Expected: FAIL.
 
-- [x] **Step 3: Implement `validate_server_url` and wire into 
-g-sync`, 
-g-cli`, and 
-g-desktop`**
+- [x] **Step 3: Implement `validate_server_url` and wire into `ng-sync`, `ng-cli`, and `ng-desktop`**
 
 - [x] **Step 4: Run full workspace verification & native desktop build**
 
