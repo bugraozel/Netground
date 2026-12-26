@@ -25,13 +25,25 @@ Masaüstünde aynı sunucuyu seçin. MCP istemcisi terminalin PATH ayarını dev
 
 Sunucu başlangıç dizininde netground-server.db ve netground-blobs klasörünü kullanır. Dış erişim için HTTPS sağlayın. Yerel çalışma verilerini Git ile paylaşmayın.
 
-## P2P çekirdeğini deneme
+## P2P ve Seed
 
-Faz 4A, Rust kütüphanesi olarak kullanılabilir. CLI komutları Faz 4B, masaüstü bağlantısı Faz 4C kapsamındadır. Aşağıdaki testler geçici dizin, bellek içi anahtar kasası ve aynı bilgisayarda çalışan bağımsız düğümler kullanır. Sunucu veya dış relay gerekmez.
+Faz 4B ile P2P, `ng` ve `ng-seed` üzerinden kullanılabilir. Masaüstü bağlantısı Faz 4C kapsamındadır. Yeni bir profilde `ng identity init --p2p` çalıştırın, ardından `ng repo init --p2p ornek --path <proje>` ile depoyu oluşturun.
+
+1. `ng p2p status --path <proje>` çıktısından `repo_id` ve `epoch0_hash` değerlerini alın.
+2. Seed’i `ng-seed --data-dir <seed-verisi> --bind-port 9443 --allow-repo <repo_id>:<epoch0_hash>` ile başlatın. Seed varsayılan olarak izin listesi ve kota uygular.
+3. Seed’in yazdırdığı bileti `ng p2p peer add <seed-bileti> --path <proje>` ile ekleyin. `ng push --path <proje>` yerel kaydı oluşturur, `ng p2p sync --path <proje>` kayıtları eşler.
+4. Diğer geliştirici kendi profilinde `ng identity export-bundle --out <davet.json>` ile açık kimlik paketini çıkarır. `ng invite <davet.json> --role member --path <proje>` ile üyeliği ekleyip yeniden eşitleyin.
+5. `ng p2p peer list --path <proje>` çıktısından Seed düğümünün kimliğini alın. `ng p2p ticket --peer <düğüm-kimliği> --path <proje>` ile klonlama bileti üretin. Davetli geliştirici `ng clone --p2p <bilet> <hedef>` ile klonlayabilir.
+
+`ng backup export --path <proje> --out <dosya.ngbak>` P2P depolarında imzalı v2 arşivi oluşturur. `ng backup restore <dosya.ngbak> --to <hedef>` yerel kimlikle çevrimdışı geri yükler. Kurtarma kiti kullanmak için `--recovery <kit>` ekleyin. Sunucu kipindeki v1 arşivleri aynı geri yükleme komutunu ve kurtarma kitini kullanır.
+
+Aşağıdaki testler geçici dizin, bellek içi anahtar kasası ve aynı bilgisayarda çalışan bağımsız düğümler kullanır.
 
 ```powershell
 cargo test -p ng-p2p --locked --test e2e_p2p_collab
 cargo test -p ng-p2p --locked --test p2p_sync_live
+cargo test -p ng-seed --locked
+cargo test -p ng-cli --locked --test e2e_p2p_cli
 ```
 
 [İstemci örneğinde](crates/ng-p2p/tests/e2e_p2p_collab.rs) bir kullanıcı proje oluşturur, diğerini davet eder ve imzalı değişiklikleri paylaşır. [Ağ örneği](crates/ng-p2p/tests/p2p_sync_live.rs) sayfalı aktarımı ve canlı bildirimleri gösterir.
@@ -40,7 +52,6 @@ cargo test -p ng-p2p --locked --test p2p_sync_live
 - `P2pClient::push` ve `send_social_event` eş adresi verilmediğinde yerel günlüğe yazar. Eş verildiğinde önce uzak kayıtları alır ve eksik kayıtları gönderir. Çevrimdışı Git commit’leri ilk çevrimiçi gönderimde güncel anahtarla mühürlenir.
 - `fetch` değişiklikleri cihaz başına `refs/remotes/p2p/` altında tutar. `pull` açıkça seçilen dalı yalnızca güvenli ilerleme mümkünse uygular. Ayrışmış dalları elle birleştirin.
 - `FreshBaseline` yeni bir kök commit oluşturur. Eski yerel çalışma dizini korunur. Önceki geçmişi yeniden paylaşmamak için yeni kök üzerinden çalışmaya devam edin.
-- Sunucu kipinin yedek biçimi P2P günlüklerini kapsamaz. P2P için çok yazarlı yedekleme Faz 4B kapsamındadır.
 
 ## Geliştirme
 
@@ -54,4 +65,4 @@ Windows iş akışı doğrulamadan sonra üç çalıştırılabilir dosyayı der
 
 ## Lisans
 
-[Apache-2.0](LICENSE-APACHE) çekirdek kütüphaneleri ve CLI için geçerlidir. apps/ng-desktop ve crates/ng-server için [FSL-1.1-ALv2](LICENSE-FSL.md) geçerlidir ([şablon](https://github.com/getsentry/fsl.software/blob/main/FSL-1.1-ALv2.template.md)).
+[Apache-2.0](LICENSE-APACHE) çekirdek kütüphaneleri ve CLI için geçerlidir. Masaüstü, sunucu ve Seed için [FSL-1.1-ALv2](LICENSE-FSL.md) geçerlidir.
