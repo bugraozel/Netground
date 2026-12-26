@@ -243,19 +243,25 @@ Netground yalnızca ileri düzey Git/kriptografi mühendisleri için değil; **h
 
 ---
 
-## 9. Ürün Konumlandırması (Free / Pro) ve Aşamalı Uygulama Yol Haritası
+## 9. Ürün Konumlandırması, Lisanslama (Apache-2.0 + FSL-1.1), Gelir Modeli ve Aşamalı Yol Haritası
 
-### 9.1 Ürün Konumlandırması: Kuantum Sonrası Uçtan Uca Şifrelemeli Yazılım Geliştirme Platformu
+### 9.1 Ürün Konumlandırması, Hibrit Lisanslama ve Gelir Modeli
 Netground, kaynak kodu, commit geçmişini, kod inceleme / değişiklik isteklerini (Change Request / PR akışı), ekip sohbetlerini ve yedekleri **baştan sona kuantum sonrası uçtan uca şifrelemeyle (PQ-E2EE)** koruyan tam teşekküllü, yeni nesil bir **yazılım geliştirme platformudur**. Geliştiriciler merkezi buluta düz metin emanet etmeden yerel masaüstü uygulaması (`ng-desktop`) ve CLI (`ng`) üzerinden doğrudan P2P, kendi sunucularında (self-host) veya yönetilen kör bulut tohum düğümleriyle çalışır; isteyen geliştiriciler yerel MCP köprüsüyle Claude/Codex/Antigravity ajanlarını da güvenli onay kapılarıyla bağlayabilir.
 
-**Altın Kural (Open-Core / Zero-Trust Güven Modeli):** Platformun çekirdek güvenliği, hibrit PQC kriptografisi (`ML-KEM-768 + ML-DSA-65 + CMT-4`), doğrudan P2P eşitleme, self-host çalışma ve yerel MCP güvenliği **her zaman ücretsizdir**. Pro / Team katmanı yalnızca yönetilen 7/24 kör bulut altyapısı, büyük proje/LFS depolama kotası ve kurumsal ekip/denetim özellikleri içindir:
+**Hibrit Lisanslama Stratejisi (Sıfır Arka-Kapı Şüphesi + Ticari Klon Koruması):**
+- **Kripto, Protokol & CLI Çekirdeği (`Apache-2.0` — Gerçek OSI Açık Kaynak):** `ng-crypto`, `ng-vcs`, `ng-social`, `ng-sync`, `ng-core`, `ng-p2p`, `ng-mcp`, `ng-cli`. Güvenlik araştırmacıları ve kurumsal hukuk ekipleri kriptografiyi ve protokolü sınırsızca denetleyebilir.
+- **Masaüstü Uygulaması, Sunucu/Seed & Pro Katmanı (`FSL-1.1-Apache-2.0` — Source-Available):** `apps/ng-desktop`, `ng-server`, `ng-seed` ve Faz 5 **Pro / Managed / Enterprise** modülleri. Kodun **tamamı okunabilir ve derlenebilir** (masaüstünde arka kapı şüphesi sıfır), bireysel ve ekip self-host kullanımı tamamen serbesttir; ancak üçüncü tarafların bu kodu **rakip ticari ürün / bulut hizmeti (SaaS)** olarak satması hukuken yasaktır (2 yıl sonra eski sürümler otomatik `Apache-2.0`'a dönüşür).
 
-| Katman | Kapsam |
+**Altın Kural & 4 Gelir Kanalı:** Çekirdek kriptografi, PQC güvenliği, doğrudan P2P eşitleme, self-host çalışma ve yerel MCP güvenliği **her zaman ücretsizdir**. Gelir; operasyon yükünü kaldıran yönetilen 7/24 bulut altyapısı, büyük dosya depolama ve kurumsal uyumluluk/ekip özellikleri üzerinden üretilir:
+
+| Katman | Kapsam & Gelir Kanalı |
 | :--- | :--- |
-| **Ücretsiz (Community / Self-Host)** | Tam Hibrit PQC (`ML-KEM-768 + ML-DSA-65 + CMT-4`), sınırsız yerel depo, dal/commit/kod inceleme ve şifreli ekip kanalları, doğrudan **P2P** eşitleme, kendi VPS'inde self-host `ng-server` / `ng-seed`, `ng-cli`, `ng-desktop`, yerel MCP (`Claude` / `Codex` / `Antigravity` + canlı insan onayı), çevrimdışı `.ngbak` ve Kurtarma Kiti. |
-| **Pro / Team (Faz 5 — Kapalı Beta Sonrası)** | **Yönetilen 7/24 Kör Bulut Seed & Şifreli Yedekleme** (VPS kurmadan tek tıkla 7/24 ayakta şifreli barındırma, yüksek depolama ve büyük proje / Git LFS akışlı aktarım), **çoklu organizasyon / ekip ve cihaz politikaları**, dışa aktarılabilir PQC-imzalı **erişim & MCP denetim raporları** ve öncelikli destek. Self-host Pro kurumlar için sıfır-telemetri, PQC imzalı çevrimdışı `license.nglic` desteği. |
+| **Ücretsiz (Community / Self-Host)** | Tam Hibrit PQC (`ML-KEM-768 + ML-DSA-65 + CMT-4`), sınırsız yerel depo, dal/commit/kod inceleme ve şifreli ekip kanalları, doğrudan **P2P** eşitleme, kendi VPS'inde self-host `ng-server` / `ng-seed`, `ng-cli`, `ng-desktop` (Basit + Uzman modu), yerel MCP (`Claude` / `Codex` / `Antigravity` + canlı insan onayı), çevrimdışı `.ngbak` ve Kurtarma Kiti; küçük bulut deneme kotası (ör. 1 GB / 2–3 kişi). |
+| **Pro & Team — Netground Cloud *(Faz 5 — Ana MRR)*** | **Yönetilen 7/24 Kör Bulut Seed & Şifreli Zaman Makinesi** (VPS kurmadan tek tıkla 7/24 ayakta şifreli eşitleme, 50–100+ GB kota, 1 yıl otomatik snapshot geçmişi, yüksek hızlı şifreli relay), **ekip organizasyonları**, merkezi güvenlik politikaları ve öncelikli destek. |
+| **Self-Host Enterprise (`license.nglic`) *(Faz 5)*** | Kendi sunucusunda kalan finans/savunma/sağlık/AI kurumları için sıfır-telemetri, PQC imzalı çevrimdışı `license.nglic`: çoklu organizasyon, zorunlu `strict_human_presence` & cihaz politikaları, ISO27001/SOC2/KVKK için imzalı dışa aktarılabilir **MCP & erişim denetim raporları**, çoklu `ng-seed` HA kümesi + S3/R2 otomatik soğuk yedekleme. |
+| **Ek Paketler *(Faz 5+)*** | Büyük projeler (Unreal/Unity/AI modelleri) için kullanım bazlı **şifreli Git LFS & ek depolama paketleri**; yeni başlayanlar için isteğe bağlı (BYOK/Ollama hep ücretsiz kalarak) tek-tık yönetilen gizli AI kredi paketi. |
 
-*(Not: Faz 3.1–4C tamamlanıp kapalı beta olgunlaşana kadar koda hiçbir lisans kilidi, ödeme duvarı veya token/staking katmanı eklenmez.)*
+*(Not: Faz 4A–4C tamamlanıp kapalı beta olgunlaşana kadar koda hiçbir lisans kilidi, ödeme duvarı veya token/staking katmanı eklenmez.)*
 
 ### 9.2 Aşamalı Platform Yol Haritası
 
@@ -268,14 +274,14 @@ Netground, kaynak kodu, commit geçmişini, kod inceleme / değişiklik istekler
 - **Faz 3 — Özel Masaüstü Yazılım Arayüzü (`ng-desktop`) *(TAMAMLANDI)*:**
   - Sıfır-Node Tauri 2 masaüstü uygulaması (`connect-src 'none'` CSP), 4 bölgeli Discord+GitHub karanlık Zero-Trust kabuğu, Kod↔Sohbet köprüsü, canlı MCP onay IPC'si ve salt-okunur/taslak AI paneli.
 
-- **Faz 3.1 — Güvenlik, Git Veri Bütünlüğü ve Geçmiş Gizliliği *(SIRADAKİ)*:**
+- **Faz 3.1 — Güvenlik, Git Veri Bütünlüğü ve Geçmiş Gizliliği *(TAMAMLANDI — `6155407`)*:**
   - **Güvenli `pull` / `checkout`:** Kirli çalışma dizini (uncommitted changes) kontrolü, yalnızca temiz fast-forward checkout, silinen dosyaların güvenli temizliği, sapma/çakışma tespiti, hata durumunda atomik geri alma ve `ng-desktop` çakışma bildirimi.
   - **Gerçek `FreshBaseline`:** Eski Git commit/ref/tag geçmişini yeniden paketlemeden yalnızca aktif çalışma ağacından ebeveynsiz temiz **orphan baseline commit** üretimi.
   - **Sürümlü `.netground/repo.bin`:** `postcard` `v1` okuma geriye dönük uyumu + `NGRS` magic-header'lı `v2` yazma (kırılmadan `RepoSyncMode` taşıma) + eski `v1` göç testleri.
   - **Uzak Bağlantıda Zorunlu HTTPS:** Loopback (`127.0.0.1` / `localhost` / `[::1]`) dışındaki uzak sunucularda `https://` varsayılan zorunlu (`--allow-insecure-http` yalnızca açık geliştirici opt-in bayrağıyla).
   - *Plan:* [2026-12-25-phase3-1-safety-and-privacy.md](../plans/2026-12-25-phase3-1-safety-and-privacy.md)
 
-- **Faz 4A — Merkeziyetsiz PQC P2P Çekirdeği (`ng-p2p`, `iroh 1.7`):**
+- **Faz 4A — Merkeziyetsiz PQC P2P Çekirdeği (`ng-p2p`, `iroh 1.7`) *(SIRADAKİ)*:**
   - ML-KEM QUIC (`iroh 1.7`) + `iroh-gossip`, akışlı/sayfalı şifreli blob aktarımı (1 MiB üstü zarf/imza sorunsuz), `ciphertext_hash` içerik adresleme (rastgele nonce çakışmasız), `(author_pubkey_hash, device_id)` çoklu-cihaz sıralaması, `epoch0_hash` klon güven çapası, çevrimdışı üye iptali (`StaleEpoch`) ve karantina/çözüm akışı.
 
 - **Faz 4B — Çevrimdışı Kör VPS Tohum Düğümü (`ng-seed`) ve Çok-Yazarlı `.ngbak` v2:**

@@ -10,8 +10,9 @@
 
 Netground, **kuantum sonrası uçtan uca şifrelemeli (PQ-E2EE) tam teşekküllü bir yazılım geliştirme platformudur**: kaynak kod, dal/commit geçmişi, kod inceleme ve değişiklik istekleri, şifreli ekip kanalları, doğrulanabilir soğuk yedekler, yerel MCP ajan köprüsü ve merkeziyetsiz P2P / self-host eşitleme tek çatı altında sıfır-bilgi (Zero-Knowledge) kuralıyla çalışır.
 
+- **Hibrit Lisanslama (`Apache-2.0` + `FSL-1.1-Apache-2.0`):** `ng-p2p` çekirdek protokol kütüphanesi `Apache-2.0` (tam açık kaynak, bağımsız denetime açık); `ng-seed` VPS tohum düğümü ve `apps/ng-desktop` masaüstü uygulaması `FSL-1.1-Apache-2.0` (kodun tamamı görünür ve self-host serbest, ancak rakip ticari SaaS/klon satışı yasak; 2 yıl sonra `Apache-2.0`).
 - **Ücretsiz (Community / Self-Host — Faz 1–4C'nin tamamı):** Tam Hibrit PQC güvenliği, sınırsız yerel depo, dal/commit/inceleme ve şifreli ekip kanalları, doğrudan **P2P** eşitleme, self-host `ng-server` ve `ng-seed`, `ng-cli`, `ng-desktop`, yerel MCP (`Claude` / `Codex` / `Antigravity` + canlı insan onayı), çevrimdışı `.ngbak` ve Kurtarma Kiti.
-- **Pro / Team (Faz 5 — Kapalı Beta Sonrası):** Yönetilen 7/24 Kör Bulut Seed & şifreli yedekleme, çoklu organizasyon/ekip/cihaz yönetimi, imzalı dışa aktarılabilir erişim/MCP denetim raporları, büyük projeler için akışlı pack / şifreli Git LFS kotası ve self-host Pro kurumlar için sıfır-telemetri PQC imzalı `license.nglic`.
+- **Pro / Team / Enterprise (Faz 5 — Kapalı Beta Sonrası):** Netground Cloud **Yönetilen 7/24 Kör Bulut Seed & Şifreli Zaman Makinesi** (ana MRR), büyük projeler için akışlı pack / şifreli Git LFS depolama paketleri, self-host Enterprise kurumlar için sıfır-telemetri PQC imzalı `license.nglic` (çoklu organizasyon, zorunlu politika, imzalı MCP/erişim denetim raporları, çoklu `ng-seed` HA + S3/R2 yedekleme).
 - **YAGNI Kuralı:** Faz 4A–4C içinde **hiçbir token, staking, ödeme, DRM veya kullanılmayan `StorageReceipt` kodu yer almaz**. Yalnızca `ng-seed`'in gerçek ihtiyacı olan `PinningPolicy` (izin listesi + repo/toplam bayt kotası) uygulanır.
 
 ### Alt Fazlara Bölünmüş Platform Teslimatı

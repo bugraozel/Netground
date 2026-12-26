@@ -2,7 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Prerequisite:** Complete [Phase 3.1 Safety, Privacy & Migration Plan](./2026-12-25-phase3-1-safety-and-privacy.md) first (safe non-destructive `pull`/`checkout`, true orphan `FreshBaseline`, versioned `repo.bin` v1/v2 with `RepoSyncMode`, and remote HTTPS enforcement).
+**Prerequisite:** [Phase 3.1 Safety, Privacy & Migration Plan](./2026-12-25-phase3-1-safety-and-privacy.md) — **COMPLETE on `main` (`6155407`)** (safe non-destructive `pull`/`checkout` + `restore_worktree_to_commit`, true orphan `FreshBaseline`, versioned `repo.bin` v1/v2 with `RepoSyncMode`, `init_identity_local`, `load_or_create_p2p_node_seed`, and remote HTTPS enforcement).
+
+**Licensing Boundary:** Core P2P crate `crates/ng-p2p` uses `Apache-2.0`; product binaries `crates/ng-seed` and `apps/ng-desktop` follow `FSL-1.1-Apache-2.0` (source-available, self-host free, anti-SaaS-clone; Pro/Managed Cloud & `license.nglic` belong strictly to Phase 5 after closed beta).
 
 **Goal:** Deliver the decentralized P2P layer of Netground's post-quantum end-to-end encrypted software development platform in three clean sub-phases — **4A** (peer-to-peer `ng-p2p` over `iroh 1.7` ML-KEM QUIC), **4B** (blind VPS `ng-seed` daemon + multi-author `.ngbak` v2 + CLI P2P commands), and **4C** (`ng-desktop` serverless P2P onboarding, multi-author branch/diff & Network/Seed/Quarantine Hub UI) — with zero blockchain/token/license bloat and zero breaking changes to Server mode.
 
