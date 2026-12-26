@@ -56,98 +56,94 @@ function decisionBadgeClass(decision) {
   return "badge badge-danger";
 }
 
-function buildAutoInstallCard(state, clientSelect, binaryInput, actions) {
-  const card = document.createElement("section");
-  card.className = "card";
-  const head = document.createElement("div");
-  head.className = "card-header";
-  const title = document.createElement("h2");
-  title.className = "card-title";
-  title.appendChild(createIcon("cpu", { size: 16 }));
-  const titleText = document.createElement("span");
-  titleText.textContent = "Tek Tıkla MCP Bağlantısı";
-  title.appendChild(titleText);
-  head.appendChild(title);
+function buildClientCards(activeRepo, state, actions, reviewPermissions) {
+  const cards = document.createElement("section");
+  cards.className = "stack";
+  const note = document.createElement("p");
+  note.className = "text-sm text-secondary";
+  const supported = Boolean(state.serverUrl) && activeRepo?.sync_mode !== "P2p";
+  note.textContent = supported
+    ? "AI uygulamanızı bağlayın. Projeye erişim için izinleri ayrıca seçin."
+    : "AI istemci bağlantısı için bir Sunucu profili gerekir. Cihazlar arası projeler şu anda desteklenmiyor.";
+  cards.appendChild(note);
 
-  const body = document.createElement("div");
-  body.className = "card-body stack";
-  const description = document.createElement("p");
-  description.className = "text-sm text-secondary";
-  description.textContent =
-    "Claude, Codex veya Antigravity yapılandırmasını yedekleyip Netground MCP bağlantısını kurun ve yerel bağlantı testini çalıştırın.";
-  body.appendChild(description);
-
-  const install = document.createElement("button");
-  install.type = "button";
-  install.className = "btn btn-primary";
-  install.disabled = state.mcpInstallBusy || clientSelect.value === "generic";
-  install.appendChild(createIcon("shield-check", { size: 14 }));
-  const installLabel = document.createElement("span");
-  installLabel.textContent = state.mcpInstallBusy
-    ? "Bağlantı kuruluyor..."
-    : "Claude / Codex / Antigravity'yi Otomatik Bağla";
-  install.appendChild(installLabel);
-  install.addEventListener("click", () =>
-    actions.onInstallMcpClient(clientSelect.value, binaryInput.value.trim() || null),
-  );
-  clientSelect.addEventListener("change", () => {
-    install.disabled = state.mcpInstallBusy || clientSelect.value === "generic";
-  });
-  body.appendChild(install);
-
-  if (state.mcpInstallError) {
-    const error = document.createElement("div");
-    error.className = "status-banner status-banner--error";
-    error.setAttribute("role", "alert");
-    error.textContent = state.mcpInstallError;
-    body.appendChild(error);
-  }
-  if (state.mcpInstallResult) {
-    const result = state.mcpInstallResult;
-    const connected = result.stdio_ready === true && result.ipc_ready === true;
+  for (const [client, name] of [
+    ["claude", "Claude"], ["codex", "Codex"], ["antigravity", "Antigravity"],
+  ]) {
+    const card = document.createElement("section");
+    card.className = "card";
+    const body = document.createElement("div");
+    body.className = "card-body stack";
+    const title = document.createElement("h2");
+    title.className = "card-title";
+    title.textContent = name;
     const status = document.createElement("div");
-    status.className = connected
-      ? "status-banner status-banner--success"
-      : "status-banner status-banner--warning";
+    status.className = "text-sm";
     status.setAttribute("role", "status");
-    status.appendChild(createIcon(connected ? "check-circle" : "alert-triangle", { size: 15 }));
-    const statusText = document.createElement("span");
-    statusText.textContent = connected
-      ? "Bağlandı; MCP ve onay köprüsü yerel testten geçti."
-      : `Yapılandırma yazıldı; test sonucu stdio=${result.stdio_ready}, onay köprüsü=${result.ipc_ready}.`;
-    status.appendChild(statusText);
-    body.appendChild(status);
-
-    const configPath = document.createElement("div");
-    configPath.className = "text-xs text-muted mono";
-    configPath.textContent = `Yapılandırma: ${result.config_path}`;
-    body.appendChild(configPath);
-    if (result.backup_path) {
-      const backup = document.createElement("div");
-      backup.className = "text-xs text-muted mono";
-      backup.textContent = `Yedek: ${result.backup_path}`;
-      body.appendChild(backup);
+    const result = state.mcpConnectionResults[client];
+    if (result?.disconnected) {
+      status.textContent = "Netground kaydı kaldırıldı. Açık istemciyi yeniden başlatın.";
+    } else if (result) {
+      status.textContent = result.stdio_ready && result.ipc_ready
+        ? "Yapılandırma yazıldı. Yerel araç ve onay bağlantısı testten geçti. İstemciyi açarak bağlantıyı kontrol edin."
+        : "Yapılandırma yazıldı. Yerel bağlantı testinin bir bölümü tamamlanamadı.";
+    } else {
+      status.textContent = "Bu oturumda bağlantı kontrol edilmedi.";
     }
+    const buttons = document.createElement("div");
+    buttons.className = "row-wrap";
+    for (const [label, handler, disabled] of [
+      ["Bağlan", () => actions.onReviewMcpConnection(client, name, mcpBinPathDraft.trim() || null), !supported || state.mcpInstallBusy],
+      ["İzinleri incele", () => reviewPermissions(client), false],
+      ["Bağlantıyı kes", () => actions.onReviewMcpConnection(client, name, mcpBinPathDraft.trim() || null, true), state.mcpInstallBusy],
+    ]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn btn-sm";
+      button.textContent = label;
+      button.disabled = disabled;
+      button.addEventListener("click", handler);
+      buttons.appendChild(button);
+    }
+    body.append(title, status, buttons);
+    if (result) {
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = "Bağlantı ayrıntıları";
+      details.appendChild(summary);
+      const rows = result.disconnected ? [] : [
+        result.stdio_ready ? "Yerel araç çalışıyor." : "Yerel araç yanıt vermedi.",
+        result.ipc_ready ? "Onay bağlantısı çalışıyor." : "Onay bağlantısı yanıt vermedi.",
+        result.config_path,
+      ];
+      if (result.backup_path) rows.push(result.backup_path);
+      for (const text of rows) {
+        const row = document.createElement("p");
+        row.textContent = text;
+        details.appendChild(row);
+      }
+      body.appendChild(details);
+    }
+    card.appendChild(body);
+    cards.appendChild(card);
   }
-
-  card.append(head, body);
-  return card;
+  return cards;
 }
 
-function buildHubTab(state, actions) {
+function buildHubTab(activeRepo, state, actions) {
   const wrap = document.createElement("div");
   wrap.className = "stack";
 
   // Card 1: MCP Client Config Generator
-  const cfgCard = document.createElement("div");
+  const cfgCard = document.createElement("details");
   cfgCard.className = "card";
-  const cfgHead = document.createElement("div");
+  const cfgHead = document.createElement("summary");
   cfgHead.className = "card-header";
   const cfgTitle = document.createElement("h2");
   cfgTitle.className = "card-title";
   cfgTitle.appendChild(createIcon("terminal", { size: 16 }));
   const ct = document.createElement("span");
-  ct.textContent = "MCP İstemci Yapılandırması (Sırsız)";
+  ct.textContent = "Elle bağlantı ve araç yolu";
   cfgTitle.appendChild(ct);
   cfgHead.appendChild(cfgTitle);
 
@@ -239,8 +235,7 @@ function buildHubTab(state, actions) {
   }
 
   cfgCard.append(cfgHead, cfgBody);
-  wrap.appendChild(cfgCard);
-  wrap.appendChild(buildAutoInstallCard(state, clientSelect, binInput, actions));
+
 
   // Card 2: Per-Repo Agent Grants
   const grantCard = document.createElement("div");
@@ -251,7 +246,7 @@ function buildHubTab(state, actions) {
   grantTitle.className = "card-title";
   grantTitle.appendChild(createIcon("shield", { size: 16 }));
   const gt = document.createElement("span");
-  gt.textContent = "Depo Bazlı Ajan İzinleri (Deny-by-Default)";
+  gt.textContent = "Proje erişim izinleri";
   grantTitle.appendChild(gt);
 
   const refreshBtn = document.createElement("button");
@@ -311,14 +306,16 @@ function buildHubTab(state, actions) {
   const tLbl = document.createElement("label");
   tLbl.className = "field-label";
   tLbl.htmlFor = "mcp-tier-select";
-  tLbl.textContent = "Yetki Seviyesi";
+  tLbl.textContent = "Erişim düzeyi";
   const tierSelect = document.createElement("select");
   tierSelect.id = "mcp-tier-select";
   tierSelect.className = "select";
+  tierSelect.required = true;
   for (const [val, txt] of [
-    ["read", "read (Salt Okunur)"],
-    ["draft", "draft (Taslak / Not)"],
-    ["write-guarded", "write-guarded (İnsan Onaylı Yazma)"],
+    ["", "Erişim düzeyi seçin"],
+    ["read", "Yalnızca okuma"],
+    ["draft", "Taslak ve not"],
+    ["write-guarded", "Onayla değişiklik yapma"],
   ]) {
     const opt = document.createElement("option");
     opt.value = val;
@@ -346,7 +343,7 @@ function buildHubTab(state, actions) {
     event.preventDefault();
     const agentId = agentInput.value.trim();
     const repoId = repoSelect.value;
-    if (!agentId || !repoId) {
+    if (!agentId || !repoId || !tierSelect.value) {
       return;
     }
     addGrantBtn.disabled = true;
@@ -427,7 +424,19 @@ function buildHubTab(state, actions) {
   }
 
   grantCard.append(grantHead, grantBody);
-  wrap.appendChild(grantCard);
+  const permissions = document.createElement("details");
+  const permissionsLabel = document.createElement("summary");
+  permissionsLabel.textContent = "Proje erişim izinleri";
+  permissions.append(permissionsLabel, grantCard);
+  wrap.append(
+    buildClientCards(activeRepo, state, actions, (client) => {
+      permissions.open = true;
+      agentInput.value = client;
+      agentInput.focus();
+    }),
+    permissions,
+    cfgCard,
+  );
   return wrap;
 }
 
@@ -1132,9 +1141,9 @@ export function renderMcpAiView(container, activeRepo, state, actions) {
   tabs.setAttribute("aria-label", "MCP ve AI sekmeleri");
 
   for (const [id, label, icon] of [
-    ["hub", "MCP Kurulum ve İzinler", "cpu"],
-    ["audit", "Denetim Günlüğü (E2EE)", "eye"],
-    ["ai", "AI İnceleme Çekmecesi", "sparkles"],
+    ["hub", "Bağlantılar ve izinler", "cpu"],
+    ["audit", "Denetim günlüğü", "eye"],
+    ["ai", "AI inceleme", "sparkles"],
   ]) {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -1160,7 +1169,7 @@ export function renderMcpAiView(container, activeRepo, state, actions) {
     banner.className = "status-banner status-banner--warning";
     banner.appendChild(createIcon("shield-alert", { size: 16 }));
     const txt = document.createElement("span");
-    txt.textContent = `${state.pendingApprovals.length} canlı MCP WriteGuarded onay isteği bekliyor.`;
+    txt.textContent = `${state.pendingApprovals.length} işlem onayı bekliyor.`;
     banner.appendChild(txt);
     wrap.appendChild(banner);
   }
@@ -1170,7 +1179,7 @@ export function renderMcpAiView(container, activeRepo, state, actions) {
   } else if (activeSubTab === "ai") {
     wrap.appendChild(buildAiDrawerTab(activeRepo, state, actions));
   } else {
-    wrap.appendChild(buildHubTab(state, actions));
+    wrap.appendChild(buildHubTab(activeRepo, state, actions));
   }
 
   container.replaceChildren(tabs, wrap);

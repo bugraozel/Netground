@@ -336,6 +336,15 @@ impl DesktopBackend {
         load_server_config(&self.data_dir).map(|opt| opt.map(|(url, _)| url))
     }
 
+    pub fn supports_stdio_mcp(&self, repo_id: Option<Uuid>) -> Result<bool, DesktopBackendError> {
+        if let Some(repo_id) = repo_id {
+            if is_p2p(&self.resolve_repo_path(repo_id)?)? {
+                return Ok(false);
+            }
+        }
+        Ok(self.server_url()?.is_some())
+    }
+
     /// Validate, normalize, and atomically persist `server_url` to `<data_dir>/config.json`.
     pub fn set_server_url(&self, server_url: &str) -> Result<String, DesktopBackendError> {
         let (normalized, persist_allow) = resolve_server_url_for_write(&self.data_dir, server_url)?;
@@ -659,7 +668,7 @@ impl DesktopBackend {
         } else {
             self.build_authenticated_client()
                 .await?
-                .preflight_push(&path, None)
+                .preflight_local_save(&path)
                 .await?;
         }
         let (oid, _) = create_worktree_commit(&path, message, author, email, None)?;

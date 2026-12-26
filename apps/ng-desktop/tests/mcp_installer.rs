@@ -1,7 +1,8 @@
-use std::{fs, path::Path};
+use std::{fs, path::Path, time::Duration};
 
-use ng_desktop::mcp_installer::{install_mcp_config, probe_approval_bridge};
-use ng_mcp::{DesktopApprovalBridge, McpClientKind};
+use ng_core::{ApprovalAction, HumanApprovalGate};
+use ng_desktop::mcp_installer::{disconnect_mcp_config, install_mcp_config, probe_approval_bridge};
+use ng_mcp::{DesktopApprovalBridge, DesktopIpcApprovalGate, McpClientKind};
 use serde_json::{json, Value};
 
 #[test]
@@ -48,6 +49,32 @@ fn installs_json_and_toml_with_exact_backups_and_no_duplicate_entry() {
 }
 
 #[test]
+fn disconnect_preserves_unrelated_edits_and_refuses_changed_entry() {
+    let root = tempfile::tempdir().unwrap();
+    let command = root.path().join("ng");
+    for client in [McpClientKind::Claude, McpClientKind::Codex] {
+        let path = root.path().join(client.agent_id());
+        install_mcp_config(client, &path, &command, root.path()).unwrap();
+        let installed = fs::read_to_string(&path).unwrap();
+        let unrelated = if client == McpClientKind::Codex {
+            format!("model = 'keep'\n{installed}")
+        } else {
+            installed.replacen('{', "{\"theme\":\"keep\",", 1)
+        };
+        let changed = unrelated.replace("--data-dir", "--other-dir");
+        fs::write(&path, &changed).unwrap();
+        assert!(disconnect_mcp_config(client, &path, &command, root.path()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+        fs::write(&path, &unrelated).unwrap();
+        let backup = disconnect_mcp_config(client, &path, &command, root.path()).unwrap();
+        assert_eq!(fs::read_to_string(backup).unwrap(), unrelated);
+        let remaining = fs::read_to_string(path).unwrap();
+        assert!(remaining.contains("keep"));
+        assert!(!remaining.contains("netground"));
+    }
+}
+
+#[test]
 fn rejects_malformed_configs_without_replacing_or_backing_them_up() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("config.toml");
@@ -66,4 +93,26 @@ async fn approval_probe_checks_running_bridge_without_queuing_approvals() {
     assert!(bridge.list_pending().is_empty());
     bridge.teardown();
     assert!(!probe_approval_bridge(root.path()).await);
+}
+
+#[tokio::test]
+async fn expired_approval_cannot_be_granted_later() {
+    let root = tempfile::tempdir().unwrap();
+    let bridge =
+        DesktopApprovalBridge::start_with_timeout(root.path(), Duration::from_secs(1)).unwrap();
+    let mut events = bridge.subscribe();
+    let gate = DesktopIpcApprovalGate::with_timeout(root.path(), "codex", Duration::from_secs(5));
+    let task = tokio::spawn(async move {
+        gate.request_approval(&ApprovalAction::SaveLocal {
+            repo_name: "fixture".into(),
+        })
+        .await
+    });
+    let request = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!task.await.unwrap().unwrap());
+    assert!(bridge.list_pending().is_empty());
+    assert!(bridge.respond(request.request_id, true).is_err());
 }

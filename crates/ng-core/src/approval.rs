@@ -13,6 +13,9 @@ pub enum ApprovalAction {
         repo_name: String,
         message: Option<String>,
     },
+    SaveLocal {
+        repo_name: String,
+    },
     SendPing {
         repo_name: String,
         preview: String,

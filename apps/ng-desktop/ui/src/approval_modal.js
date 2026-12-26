@@ -10,63 +10,28 @@ import { resolveApproval } from "./bridge.js";
 import { createIcon } from "./icons.js";
 import { formatUnixTime } from "./security_popover.js";
 
-/**
- * Format an externally-tagged Rust `ApprovalAction` JSON object safely for display.
- *
- * @param {object | string | null | undefined} action
- * @returns {{ kindLabel: string, repoName: string, detail: string }}
- */
+/** Describe the scope the operation actually supplied to the approval gate. */
 export function formatApprovalAction(action) {
-  if (!action || typeof action !== "object") {
-    return {
-      kindLabel: "Bilinmeyen İşlem",
-      repoName: "—",
-      detail: action ? String(action) : "",
-    };
+  const summaries = {
+    SaveLocal: ["Değişiklikleri bu cihazda kaydet", "Projedeki yerel değişiklikler sürüm geçmişine eklenir."],
+    Push: ["Ekiple değişiklik paylaş", "Yetkili ekip üyeleri kaydedilmiş proje geçmişini ve varsa bildirimi alabilir."],
+    SendPing: ["Ekibe bildirim gönder", "Yetkili ekip üyeleri mesajı alabilir."],
+    RestoreBackup: ["Yedekten proje geri yükle", "Arşivdeki proje verileri seçilen yerel klasöre yazılır."],
+    CreateBackup: ["Proje yedeği oluştur", "Proje verileri daha sonra kurtarmak üzere saklanır."],
+    AdminEpochChange: ["Proje güvenlik ayarlarını değiştir", "Değişiklik ekip üyelerinin proje erişimini etkileyebilir."],
+  };
+  for (const [kind, [kindLabel, impact]] of Object.entries(summaries)) {
+    const data = action?.[kind];
+    if (!data || typeof data !== "object") continue;
+    const detail = data.message ?? data.preview ?? data.label ?? data.summary;
+    return { kindLabel, impact, repoName: String(data.repo_name ?? "—"), detail: String(detail ?? "") };
   }
-
-  if (action.Push && typeof action.Push === "object") {
-    return {
-      kindLabel: "İmzalı Push (WriteGuarded)",
-      repoName: String(action.Push.repo_name ?? "—"),
-      detail: action.Push.message ? String(action.Push.message) : "Ping mesajı yok",
-    };
-  }
-  if (action.SendPing && typeof action.SendPing === "object") {
-    return {
-      kindLabel: "Şifreli Ping Gönder (WriteGuarded)",
-      repoName: String(action.SendPing.repo_name ?? "—"),
-      detail: String(action.SendPing.preview ?? ""),
-    };
-  }
-  if (action.RestoreBackup && typeof action.RestoreBackup === "object") {
-    return {
-      kindLabel: "Soğuk Yedek Kurtarma (WriteGuarded)",
-      repoName: String(action.RestoreBackup.repo_name ?? "—"),
-      detail: "Yerel dizine .ngbak kurtarma işlemi",
-    };
-  }
-  if (action.CreateBackup && typeof action.CreateBackup === "object") {
-    return {
-      kindLabel: "Yedek Oluşturma (WriteGuarded)",
-      repoName: String(action.CreateBackup.repo_name ?? "—"),
-      detail: action.CreateBackup.label
-        ? String(action.CreateBackup.label)
-        : "Etiketsiz yedek",
-    };
-  }
-  if (action.AdminEpochChange && typeof action.AdminEpochChange === "object") {
-    return {
-      kindLabel: "Yönetici Epoch Değişikliği",
-      repoName: String(action.AdminEpochChange.repo_name ?? "—"),
-      detail: String(action.AdminEpochChange.summary ?? ""),
-    };
-  }
-
   return {
-    kindLabel: "Korumalı MCP İşlemi",
+    kindLabel: "Kapsamı gösterilemeyen işlem",
+    impact: "Bu isteğin ayrıntıları doğrulanamadı.",
     repoName: "—",
-    detail: JSON.stringify(action),
+    detail: "",
+    unknown: true,
   };
 }
 
@@ -98,6 +63,7 @@ export function initApprovalModal({
   let currentRequestId = null;
   let lastTriggerEl = null;
   let resolving = false;
+  let canApprove = false;
 
   const dialog = document.createElement("div");
   dialog.className = "modal-dialog approval-dialog";
@@ -109,7 +75,7 @@ export function initApprovalModal({
   title.className = "modal-title text-amber";
   title.appendChild(createIcon("shield-alert", { size: 18 }));
   const titleText = document.createElement("span");
-  titleText.textContent = "Canlı MCP Onay İsteği";
+  titleText.textContent = "İşlem için onay gerekli";
   title.appendChild(titleText);
 
   const queuePill = document.createElement("span");
@@ -122,7 +88,7 @@ export function initApprovalModal({
   const warnText = document.createElement("div");
   warnText.className = "text-sm text-secondary";
   warnText.textContent =
-    "Bir MCP ajanı insan onayı gerektiren (WriteGuarded) bir işlem başlattı. Ayrıntıları doğrulamadan onaylamayın.";
+    "İsteği göndereni, projeyi ve işlemin etkisini kontrol edin.";
 
   const actionCard = document.createElement("div");
   actionCard.className = "approval-action-card";
@@ -133,7 +99,7 @@ export function initApprovalModal({
   const metaList = document.createElement("div");
   metaList.className = "kv-list";
 
-  function createKv(label) {
+  function createKv(label, list = metaList) {
     const row = document.createElement("div");
     row.className = "kv-row";
     const k = document.createElement("span");
@@ -142,18 +108,25 @@ export function initApprovalModal({
     const v = document.createElement("span");
     v.className = "kv-val mono";
     row.append(k, v);
-    metaList.appendChild(row);
+    list.appendChild(row);
     return v;
   }
 
-  const agentVal = createKv("Ajan Kimliği");
-  const repoVal = createKv("Depo");
-  const timeVal = createKv("Zaman");
-  const reqIdVal = createKv("İstek ID");
+  const agentVal = createKv("İsteği gönderen");
+  const repoVal = createKv("Proje");
+  const technical = document.createElement("details");
+  const technicalLabel = document.createElement("summary");
+  technicalLabel.textContent = "İstek ayrıntıları";
+  const technicalList = document.createElement("div");
+  technicalList.className = "kv-list";
+  const timeVal = createKv("Zaman", technicalList);
+  const reqIdVal = createKv("İstek kimliği", technicalList);
+  technical.append(technicalLabel, technicalList);
+  const impactEl = document.createElement("p");
   const detailEl = document.createElement("div");
   detailEl.className = "commit-card-body";
 
-  actionCard.append(actionKindEl, metaList, detailEl);
+  actionCard.append(actionKindEl, metaList, impactEl, detailEl, technical);
 
   const errorBox = document.createElement("div");
   errorBox.className = "status-banner status-banner--error";
@@ -191,7 +164,7 @@ export function initApprovalModal({
   approveBtn.className = "btn btn-success";
   approveBtn.appendChild(createIcon("check-circle", { size: 15 }));
   const appLbl = document.createElement("span");
-  appLbl.textContent = "Onayla";
+  appLbl.textContent = "Bir kez izin ver";
   approveBtn.appendChild(appLbl);
 
   footer.append(refreshBtn, denyBtn, approveBtn);
@@ -201,7 +174,7 @@ export function initApprovalModal({
   function setBusy(busy) {
     resolving = busy;
     denyBtn.disabled = busy;
-    approveBtn.disabled = busy;
+    approveBtn.disabled = busy || !canApprove;
     refreshBtn.disabled = busy;
   }
 
@@ -225,7 +198,7 @@ export function initApprovalModal({
   });
 
   async function submitDecision(approved) {
-    if (!currentRequestId || resolving) {
+    if (!currentRequestId || resolving || (approved && !canApprove)) {
       return;
     }
     const targetId = currentRequestId;
@@ -252,7 +225,7 @@ export function initApprovalModal({
 
   function onDialogKeydown(event) {
     if (event.key === "Tab") {
-      const focusables = [refreshBtn, denyBtn, approveBtn].filter(
+      const focusables = [technicalLabel, refreshBtn, denyBtn, approveBtn].filter(
         (el) => !el.hidden && !el.disabled,
       );
       if (focusables.length === 0) {
@@ -306,6 +279,9 @@ export function initApprovalModal({
 
     queuePill.textContent = queue.length > 1 ? `1 / ${queue.length}` : "1 / 1";
     actionKindEl.textContent = formatted.kindLabel;
+    impactEl.textContent = formatted.impact;
+    canApprove = !formatted.unknown;
+    approveBtn.disabled = resolving || !canApprove;
     agentVal.textContent = String(head.agent_id ?? "—");
     repoVal.textContent = formatted.repoName;
     timeVal.textContent = formatUnixTime(head.created_at_unix);
@@ -315,6 +291,7 @@ export function initApprovalModal({
 
     container.hidden = false;
     if (isNewOpen || isNewRequest) {
+      technical.open = false;
       errorBox.hidden = true;
       refreshBtn.hidden = true;
       denyBtn.focus();

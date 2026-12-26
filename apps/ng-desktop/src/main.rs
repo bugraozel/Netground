@@ -408,6 +408,8 @@ fn main() {
             tauri_commands::pick_folder_dialog,
             tauri_commands::create_project_from_template,
             tauri_commands::detect_and_install_mcp_client,
+            tauri_commands::preview_mcp_config,
+            tauri_commands::disconnect_mcp_client,
             tauri_commands::restore_time_machine_commit,
             tauri_commands::get_ai_change_summary,
         ])

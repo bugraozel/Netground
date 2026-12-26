@@ -371,7 +371,12 @@ impl P2pClient {
         T: Send + 'static,
     {
         let _guard = self.writes.lock().await;
-        let state = self.authorize_local_write(path, message).await?;
+        let state = self
+            .authorize_local_write(path, |repo_name| ApprovalAction::Push {
+                repo_name,
+                message,
+            })
+            .await?;
         let prepared = tokio::task::spawn_blocking(prepare)
             .await
             .map_err(|error| invalid(&format!("worktree operation failed: {error}")))??;
@@ -382,24 +387,19 @@ impl P2pClient {
     /// Check current local membership and policy without uploading the worktree.
     pub async fn preflight_local_write(&self, path: &Path) -> P2pResult<()> {
         let _guard = self.writes.lock().await;
-        self.authorize_local_write(path, None).await?;
+        self.authorize_local_write(path, |repo_name| ApprovalAction::SaveLocal { repo_name })
+            .await?;
         Ok(())
     }
 
     async fn authorize_local_write(
         &self,
         path: &Path,
-        message: Option<String>,
+        action: impl FnOnce(String) -> ApprovalAction + Send,
     ) -> P2pResult<LocalRepoState> {
         let state = self.refresh(path, None).await?;
-        self.authorize(
-            &state,
-            ApprovalAction::Push {
-                repo_name: state.repo_name.clone(),
-                message,
-            },
-        )
-        .await?;
+        self.authorize(&state, action(state.repo_name.clone()))
+            .await?;
         Ok(state)
     }
 

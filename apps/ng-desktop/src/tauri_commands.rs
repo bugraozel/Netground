@@ -946,19 +946,56 @@ pub async fn create_project_from_template(
 }
 
 #[tauri::command]
+pub async fn preview_mcp_config(
+    client: McpClientKind,
+) -> Result<crate::mcp_installer::McpConfigPreview, String> {
+    run_blocking(move || crate::mcp_installer::preview_mcp_config(client).map_err(err_str)).await
+}
+
+#[tauri::command]
 pub async fn detect_and_install_mcp_client(
     state: State<'_, AppState>,
     client: McpClientKind,
     ng_binary_path: Option<String>,
+    repo_id: Option<Uuid>,
+    reviewed_path: String,
 ) -> Result<crate::mcp_installer::McpInstallResult, String> {
     let backend = state.backend()?;
+    if !backend.supports_stdio_mcp(repo_id).map_err(err_str)? {
+        return Err("AI istemci bağlantısı için bir Sunucu profili gerekir. Cihazlar arası projeler şu anda desteklenmiyor.".into());
+    }
     let binary = ng_binary_path
         .as_deref()
         .filter(|raw| !raw.trim().is_empty())
         .map(Path::new);
-    crate::mcp_installer::detect_and_install_mcp_client(client, binary, backend.data_dir())
-        .await
+    crate::mcp_installer::detect_and_install_mcp_client(
+        client,
+        binary,
+        backend.data_dir(),
+        Path::new(&reviewed_path),
+    )
+    .await
+    .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn disconnect_mcp_client(
+    state: State<'_, AppState>,
+    client: McpClientKind,
+    ng_binary_path: Option<String>,
+    reviewed_path: String,
+) -> Result<std::path::PathBuf, String> {
+    let backend = state.backend()?;
+    run_blocking(move || {
+        crate::mcp_installer::disconnect_mcp_client(
+            client,
+            ng_binary_path.as_deref().map(Path::new),
+            backend.data_dir(),
+            Path::new(&reviewed_path),
+        )
         .map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]

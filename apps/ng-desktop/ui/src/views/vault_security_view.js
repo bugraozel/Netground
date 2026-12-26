@@ -39,23 +39,6 @@ export function renderVaultView(container, activeRepo, state, actions) {
   const wrap = document.createElement("div");
   wrap.className = "panel-scroll";
 
-  if (!activeRepo) {
-    const empty = document.createElement("div");
-    empty.className = "empty-state";
-    empty.appendChild(createIcon("archive", { size: 28 }));
-    const title = document.createElement("div");
-    title.className = "empty-state-title";
-    title.textContent = "Yedekleme Kasası için bir depo seçin";
-    const desc = document.createElement("div");
-    desc.className = "empty-state-desc";
-    desc.textContent =
-      "Sol menüden bir depo seçerek sunucu snapshot zaman çizelgesini ve .ngbak soğuk yedeklerini yönetin.";
-    empty.append(title, desc);
-    wrap.appendChild(empty);
-    container.replaceChildren(wrap);
-    return;
-  }
-
   // Card 1: Server Snapshots Timeline
   const snapCard = document.createElement("div");
   snapCard.className = "card";
@@ -66,7 +49,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   snapTitle.className = "card-title";
   snapTitle.appendChild(createIcon("clock", { size: 16 }));
   const stText = document.createElement("span");
-  stText.textContent = `Sunucu Snapshot Zaman Çizelgesi (${state.snapshots.length})`;
+  stText.textContent = `Sunucudaki yedekler (${state.snapshots.length})`;
   snapTitle.appendChild(stText);
 
   const refreshBtn = document.createElement("button");
@@ -97,7 +80,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   createBtn.className = "btn btn-primary";
   createBtn.appendChild(createIcon("plus", { size: 14 }));
   const cLbl = document.createElement("span");
-  cLbl.textContent = "Snapshot Oluştur";
+  cLbl.textContent = "Sunucuda yedek oluştur";
   createBtn.appendChild(cLbl);
 
   createForm.append(labelInput, createBtn);
@@ -166,7 +149,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   }
 
   snapCard.append(snapHead, snapBody);
-  wrap.appendChild(snapCard);
+  if (activeRepo?.sync_mode === "Server") wrap.appendChild(snapCard);
 
   // Two-column grid: Export .ngbak + Offline Restore
   const grid = document.createElement("div");
@@ -181,7 +164,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   exportTitle.className = "card-title";
   exportTitle.appendChild(createIcon("archive", { size: 16 }));
   const et = document.createElement("span");
-  et.textContent = "Soğuk Yedek Dışa Aktar (.ngbak)";
+  et.textContent = "Yedeği bu cihaza kaydet";
   exportTitle.appendChild(et);
   exportHead.appendChild(exportTitle);
 
@@ -190,7 +173,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   const exportHint = document.createElement("div");
   exportHint.className = "text-xs text-muted";
   exportHint.textContent =
-    "Tüm şifreli paketler, epoch zinciri ve sosyal akış PQC imzalı tek bir .ngbak dosyasında toplanır.";
+    "Bu cihazın erişebildiği ve doğrulayabildiği proje verileri şifreli bir .ngbak dosyasına yazılır. Kurtarma kitinizi ayrı saklayın.";
 
   const outField = document.createElement("div");
   outField.className = "field";
@@ -202,7 +185,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   outInput.id = "vault-export-path";
   outInput.type = "text";
   outInput.className = "input mono";
-  outInput.placeholder = `${activeRepo.repo_name}.ngbak`;
+  outInput.placeholder = `${activeRepo?.repo_name ?? "proje"}.ngbak`;
   outInput.required = true;
   outField.append(outLabel, outInput);
 
@@ -211,16 +194,24 @@ export function renderVaultView(container, activeRepo, state, actions) {
   exportBtn.className = "btn btn-primary";
   exportBtn.appendChild(createIcon("download", { size: 14 }));
   const expLbl = document.createElement("span");
-  expLbl.textContent = ".ngbak Olarak Dışa Aktar";
+  expLbl.textContent = "Yedek dosyası oluştur";
   exportBtn.appendChild(expLbl);
 
-  exportBody.append(exportHint, outField, exportBtn);
+  exportBody.appendChild(exportHint);
+  if (activeRepo?.has_uncommitted_changes) {
+    const localChanges = document.createElement("p");
+    localChanges.className = "status-banner status-banner--warning";
+    localChanges.textContent = "Bu cihazda kaydedilmemiş değişiklikler var. Bu değişiklikler proje yedeğine dahil edilmez.";
+    exportBody.appendChild(localChanges);
+  }
+  exportBody.append(outField, exportBtn);
   exportBody.addEventListener("submit", async (event) => {
     event.preventDefault();
     const outFile = outInput.value.trim();
     if (!outFile) {
       return;
     }
+    if (!window.confirm("Şifreli proje yedeği belirttiğiniz konuma yazılsın mı?")) return;
     exportBtn.disabled = true;
     try {
       await actions.onExportColdBackup(outFile);
@@ -239,7 +230,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   restoreTitle.className = "card-title";
   restoreTitle.appendChild(createIcon("upload", { size: 16 }));
   const rt = document.createElement("span");
-  rt.textContent = "Çevrimdışı Kurtarma (.ngbak)";
+  rt.textContent = "Yedekten geri yükle";
   restoreTitle.appendChild(rt);
   restoreHead.appendChild(restoreTitle);
 
@@ -248,7 +239,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   const restoreHint = document.createElement("div");
   restoreHint.className = "text-xs text-muted";
   restoreHint.textContent =
-    "Sunucu bağlantısı gerekmeden .ngbak arşivi ve Recovery Kit ile tamamen çevrimdışı kurtarın.";
+    "Bir yedek dosyası ve kurtarma kiti seçin. Dosyalar seçtiğiniz boş klasöre yazılır.";
 
   function makeField(id, labelText, type, placeholder, folderPicker = false) {
     const f = document.createElement("div");
@@ -260,6 +251,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
     const inp = document.createElement("input");
     inp.id = id;
     inp.type = type;
+    if (type === "password") inp.autocomplete = "off";
     inp.className = type === "password" ? "input" : "input mono";
     inp.placeholder = placeholder;
     inp.required = true;
@@ -297,13 +289,13 @@ export function renderVaultView(container, activeRepo, state, actions) {
   );
   const kitField = makeField(
     "vault-restore-kit",
-    "Recovery Kit Yolu",
+    "Kurtarma kiti dosyası",
     "text",
     "C:\\yedek\\recovery-kit.json",
   );
   const passField = makeField(
     "vault-restore-pass",
-    "Recovery Kit Parolası",
+    "Kurtarma kiti parolası",
     "password",
     "Parolanızı girin",
   );
@@ -320,7 +312,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   restoreBtn.className = "btn btn-success";
   restoreBtn.appendChild(createIcon("shield-check", { size: 14 }));
   const resLbl = document.createElement("span");
-  resLbl.textContent = "Çevrimdışı Kurtar";
+  resLbl.textContent = "Geri yükle";
   restoreBtn.appendChild(resLbl);
 
   restoreBody.append(
@@ -333,6 +325,10 @@ export function renderVaultView(container, activeRepo, state, actions) {
   );
   restoreBody.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (!window.confirm("Yedekteki proje seçtiğiniz boş klasöre geri yüklensin mi?")) {
+      passField.input.value = "";
+      return;
+    }
     restoreBtn.disabled = true;
     try {
       await actions.onRestoreColdBackup({
@@ -341,14 +337,15 @@ export function renderVaultView(container, activeRepo, state, actions) {
         passphrase: passField.input.value,
         destDir: destField.input.value.trim(),
       });
-      passField.input.value = "";
     } finally {
+      passField.input.value = "";
       restoreBtn.disabled = false;
     }
   });
   restoreCard.append(restoreHead, restoreBody);
 
-  grid.append(exportCard, restoreCard);
+  if (activeRepo) grid.appendChild(exportCard);
+  grid.appendChild(restoreCard);
   wrap.appendChild(grid);
   container.replaceChildren(wrap);
 }
@@ -378,7 +375,7 @@ export function renderSecurityView(container, activeRepo, state, actions) {
   idTitle.className = "card-title";
   idTitle.appendChild(createIcon("key", { size: 16, className: "text-green" }));
   const idT = document.createElement("span");
-  idT.textContent = "Kimlik ve PQC Anahtar Özeti";
+  idT.textContent = "Kimlik doğrulama ayrıntıları";
   idTitle.appendChild(idT);
   idHead.appendChild(idTitle);
 
@@ -421,7 +418,10 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     idBody.appendChild(copyRow);
   }
   idCard.append(idHead, idBody);
-  wrap.appendChild(idCard);
+  const identityDetails = document.createElement("details");
+  const identityLabel = document.createElement("summary");
+  identityLabel.textContent = "Kimlik ve güvenlik kanıtları";
+  identityDetails.append(identityLabel, idCard);
 
   // Two-col grid: Invite Bundle Export + Recovery Kit Creation
   const topGrid = document.createElement("div");
@@ -740,7 +740,11 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     });
     inviteCard.append(invHead, invBody);
 
-    repoGrid.append(policyCard, inviteCard);
+    const projectSettings = document.createElement("details");
+    const projectLabel = document.createElement("summary");
+    projectLabel.textContent = "Geçmiş ve imzalama ayarları";
+    projectSettings.append(projectLabel, policyCard);
+    repoGrid.append(inviteCard, projectSettings);
     wrap.appendChild(repoGrid);
 
     // Members & Safety Numbers Verification Cards
@@ -866,5 +870,6 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     wrap.appendChild(membersCard);
   }
 
+  wrap.appendChild(identityDetails);
   container.replaceChildren(wrap);
 }

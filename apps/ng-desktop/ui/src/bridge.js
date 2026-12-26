@@ -77,6 +77,8 @@ export const COMMANDS = Object.freeze({
   PICK_FOLDER_DIALOG: "pick_folder_dialog",
   CREATE_PROJECT_FROM_TEMPLATE: "create_project_from_template",
   DETECT_AND_INSTALL_MCP_CLIENT: "detect_and_install_mcp_client",
+  PREVIEW_MCP_CONFIG: "preview_mcp_config",
+  DISCONNECT_MCP_CLIENT: "disconnect_mcp_client",
   RESTORE_TIME_MACHINE_COMMIT: "restore_time_machine_commit",
   GET_AI_CHANGE_SUMMARY: "get_ai_change_summary",
 });
@@ -419,8 +421,18 @@ export function createProjectFromTemplate(path, template) {
   return invokeCommand(COMMANDS.CREATE_PROJECT_FROM_TEMPLATE, { path, template });
 }
 
-export function detectAndInstallMcpClient(client, ngBinaryPath = null) {
-  return invokeCommand(COMMANDS.DETECT_AND_INSTALL_MCP_CLIENT, { client, ngBinaryPath });
+export function detectAndInstallMcpClient(client, ngBinaryPath, repoId, reviewedPath) {
+  return invokeCommand(COMMANDS.DETECT_AND_INSTALL_MCP_CLIENT, {
+    client, ngBinaryPath, repoId, reviewedPath,
+  });
+}
+
+export function previewMcpConfig(client) {
+  return invokeCommand(COMMANDS.PREVIEW_MCP_CONFIG, { client });
+}
+
+export function disconnectMcpClient(client, ngBinaryPath, reviewedPath) {
+  return invokeCommand(COMMANDS.DISCONNECT_MCP_CLIENT, { client, ngBinaryPath, reviewedPath });
 }
 
 export function restoreTimeMachineCommit(repoId, commitOid) {

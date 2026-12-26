@@ -663,6 +663,25 @@ impl<T: SyncTransport> NetgroundClient<T> {
         path: &Path,
         ping_message: Option<&str>,
     ) -> Result<Option<u64>, CoreError> {
+        self.preflight_write(path, |repo_name| ApprovalAction::Push {
+            repo_name,
+            message: ping_message.map(str::to_owned),
+        })
+        .await
+    }
+
+    /// Check membership and strict approval before recording changes locally.
+    pub async fn preflight_local_save(&self, path: &Path) -> Result<(), CoreError> {
+        self.preflight_write(path, |repo_name| ApprovalAction::SaveLocal { repo_name })
+            .await?;
+        Ok(())
+    }
+
+    async fn preflight_write(
+        &self,
+        path: &Path,
+        action: impl FnOnce(String) -> ApprovalAction + Send,
+    ) -> Result<Option<u64>, CoreError> {
         let state = load_server_state(path)?;
         let cached_policy = state.current_policy()?;
         let (root_public, _device) = self.load_identity_keys()?;
@@ -691,10 +710,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
             enforce_strict_mode(
                 &effective_policy,
                 self.approval_gate.as_ref(),
-                ApprovalAction::Push {
-                    repo_name: state.repo_name,
-                    message: ping_message.map(str::to_owned),
-                },
+                action(state.repo_name),
             )
             .await?;
             return Ok(Some(synced_epoch));

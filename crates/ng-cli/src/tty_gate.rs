@@ -103,6 +103,10 @@ pub fn format_approval_action(action: &ApprovalAction) -> String {
             let preview = sanitize_terminal_text(preview);
             format!("send ping to repository '{repo_name}': \"{preview}\"")
         }
+        ApprovalAction::SaveLocal { repo_name } => {
+            let repo_name = sanitize_terminal_text(repo_name);
+            format!("save changes locally in repository '{repo_name}'")
+        }
         ApprovalAction::RestoreBackup { repo_name } => {
             let repo_name = sanitize_terminal_text(repo_name);
             format!("restore cold backup for repository '{repo_name}'")

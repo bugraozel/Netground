@@ -15,6 +15,8 @@ import {
   createProjectFromTemplate,
   createSnapshot,
   detectAndInstallMcpClient,
+  disconnectMcpClient,
+  previewMcpConfig,
   exportColdBackup,
   exportInviteBundle,
   exportRecoveryKit,
@@ -1054,6 +1056,12 @@ function renderOnboardingView(container, state) {
     card.append(recovery, buildProjectPicker(state, actions, { onServer: openServerProjectModal }));
   }
 
+  const restore = document.createElement("button");
+  restore.type = "button";
+  restore.className = "btn";
+  restore.textContent = "Yedekten proje aç";
+  restore.addEventListener("click", () => actions.onNavigateMode("vault"));
+  card.appendChild(restore);
   wrap.appendChild(card);
   container.replaceChildren(wrap);
 }
@@ -1070,7 +1078,7 @@ function renderSettingsView(container, state) {
   title.className = "card-title";
   title.appendChild(createIcon("settings", { size: 16 }));
   const t = document.createElement("span");
-  t.textContent = "Ayarlar ve Sunucu Bağlantısı";
+  t.textContent = "Bu cihazdaki ayarlar";
   title.appendChild(t);
   head.appendChild(title);
 
@@ -1145,7 +1153,10 @@ function renderSettingsView(container, state) {
     }
   });
 
-  body.appendChild(form);
+  const connection = document.createElement("details");
+  const connectionLabel = document.createElement("summary");
+  connectionLabel.textContent = "Sunucu bağlantısı";
+  connection.append(connectionLabel, form);
   const modeCard = document.createElement("section");
   modeCard.className = "settings-mode-card";
   const modeTitle = document.createElement("div");
@@ -1155,7 +1166,33 @@ function renderSettingsView(container, state) {
   modeHint.className = "text-xs text-muted";
   modeHint.textContent = "Tercihiniz bu cihazda saklanır.";
   modeCard.append(modeTitle, modeHint, createUiModeSwitch(state));
-  body.appendChild(modeCard);
+  body.append(modeCard, connection);
+
+  const projectSettings = document.createElement("section");
+  projectSettings.className = "settings-mode-card";
+  const projectHeading = document.createElement("h3");
+  projectHeading.className = "font-semibold";
+  projectHeading.textContent = "Proje ve güvenlik";
+  const categories = document.createElement("div");
+  categories.className = "row-wrap";
+  const categoriesList = [
+    [LABELS.security, "security"],
+    [LABELS.backup, "vault"],
+    [LABELS.connectAi, "mcp"],
+  ];
+  if (state.workspaces.some(project => project.repo_id === state.activeRepoId && project.sync_mode === "P2p")) {
+    categoriesList.push(["Ekip bağlantıları", "p2p"]);
+  }
+  for (const [label, view] of categoriesList) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn btn-sm";
+    button.textContent = label;
+    button.addEventListener("click", () => actions.onNavigateMode(view));
+    categories.appendChild(button);
+  }
+  projectSettings.append(projectHeading, categories);
+  body.appendChild(projectSettings);
 
   const extraRow = document.createElement("div");
   extraRow.className = "row-wrap";
@@ -1165,7 +1202,7 @@ function renderSettingsView(container, state) {
   repoBtn.disabled = !state.identity;
   repoBtn.appendChild(createIcon("plus", { size: 14 }));
   const rl = document.createElement("span");
-  rl.textContent = "Yeni Depo veya Klonla";
+  rl.textContent = LABELS.openProject;
   repoBtn.appendChild(rl);
   repoBtn.addEventListener("click", () => openRepoCreateOrCloneModal());
 
@@ -1215,7 +1252,7 @@ function renderTopbar(state, activeRepo) {
     title.append(project);
   }
   const page = document.createElement("h1");
-  page.textContent = activeRepo || ["settings", "security", "mcp"].includes(state.activeMode)
+  page.textContent = activeRepo || ["settings", "security", "mcp", "vault"].includes(state.activeMode)
     ? headings[state.activeMode]
     : "Netground";
   title.append(page);
@@ -1729,10 +1766,9 @@ const actions = {
     store.setState({ syncing: true, syncLabel: "Ekip güncellemeleri alınıyor…" });
     try {
       const result = await syncP2pRepo(repoId);
-      store.pushToast({
-        kind: "success",
-        message: `Ekip güncellemeleri tamamlandı (${result.new_social_events} yeni etkinlik).`,
-      });
+      store.pushToast(result.warnings?.length
+        ? { kind: "warning", message: "Bazı ekip bağlantıları yanıt vermedi. Yalnızca alınabilen güncellemeler gösteriliyor." }
+        : { kind: "success", message: `Ekip güncellemeleri tamamlandı (${result.new_social_events} yeni etkinlik).` });
       await loadRepoData(repoId);
       await loadP2pHubData(repoId);
     } catch (err) {
@@ -1762,18 +1798,81 @@ const actions = {
       await actions.getAiChangeSummary(repoId);
     }
   },
-  async onInstallMcpClient(client, binPath) {
-    store.setState({ mcpInstallBusy: true, mcpInstallError: null, mcpInstallResult: null });
-    try {
-      const result = await detectAndInstallMcpClient(client, binPath);
-      store.setState({ mcpInstallResult: result });
-    } catch (err) {
-      const message = errMessage(err);
-      store.setState({ mcpInstallError: message });
-      store.pushToast({ kind: "error", message: `MCP bağlantısı kurulamadı: ${message}` });
-    } finally {
-      store.setState({ mcpInstallBusy: false });
-    }
+  onReviewMcpConnection(client, name, binPath, disconnect = false) {
+    if (store.getState().mcpInstallBusy) return;
+    const repoId = store.getState().activeRepoId;
+    openActionModal({
+      title: disconnect ? `${name} bağlantısını kes` : `${name} bağlantısını incele`,
+      icon: "cpu",
+      buildBody(body, close) {
+        const status = document.createElement("p");
+        status.setAttribute("role", "status");
+        status.textContent = "Ayar dosyası aranıyor…";
+        const paths = document.createElement("div");
+        paths.className = "stack";
+        const controls = document.createElement("div");
+        controls.className = "row-wrap";
+        const cancel = document.createElement("button");
+        cancel.type = "button";
+        cancel.className = "btn";
+        cancel.textContent = "Vazgeç";
+        cancel.addEventListener("click", close);
+        const confirm = document.createElement("button");
+        confirm.type = "button";
+        confirm.className = "btn btn-primary";
+        confirm.textContent = disconnect ? "Bağlantıyı kes" : "Bağlan";
+        confirm.hidden = true;
+        controls.append(cancel, confirm);
+        body.append(status, paths, controls);
+
+        previewMcpConfig(client).then((preview) => {
+          status.textContent = disconnect
+            ? "Netground kaydı kaldırılır. Açık istemciyi yeniden başlatın. Proje izinlerini ayrıca inceleyebilirsiniz."
+            : "Netground kaydı ayar dosyasına yazılır ve yerel bağlantı test edilir. Proje izinleri ayrı verilir.";
+          const config = document.createElement("p");
+          config.textContent = `Ayar dosyası · ${preview.config_path}`;
+          const backup = document.createElement("p");
+          backup.textContent = preview.backup_directory
+            ? `Varsa mevcut dosyanın yedeği bu klasöre yazılır · ${preview.backup_directory}`
+            : "Ayar dosyası mevcutsa değişiklikten önce aynı klasöre yedeklenir.";
+          paths.append(config, backup);
+          confirm.hidden = false;
+          confirm.addEventListener("click", async () => {
+            if (store.getState().mcpInstallBusy) return;
+            if (store.getState().activeRepoId !== repoId) {
+              status.textContent = "Seçili proje değişti. Bağlantıyı yeniden inceleyin.";
+              confirm.disabled = true;
+              return;
+            }
+            store.setState({ mcpInstallBusy: true });
+            confirm.disabled = true;
+            status.textContent = "Ayarlar güncelleniyor…";
+            try {
+              const result = disconnect
+                ? { disconnected: true, backup_path: await disconnectMcpClient(client, binPath, preview.config_path) }
+                : await detectAndInstallMcpClient(client, binPath, repoId, preview.config_path);
+              store.setState({ mcpConnectionResults: { ...store.getState().mcpConnectionResults, [client]: result } });
+              close();
+            } catch (err) {
+              const details = document.createElement("details");
+              const summary = document.createElement("summary");
+              summary.textContent = "Hata ayrıntısı";
+              const error = document.createElement("p");
+              error.textContent = errMessage(err);
+              details.append(summary, error);
+              status.textContent = "İşlem tamamlanamadı. Ayrıntıları inceleyip yeniden deneyebilirsiniz.";
+              paths.append(details);
+              confirm.disabled = false;
+            } finally {
+              store.setState({ mcpInstallBusy: false });
+            }
+          });
+        }).catch((err) => {
+          status.textContent = "İstemcinin ayar dosyası bulunamadı veya okunamadı. Kurulumu kontrol edin.";
+          paths.textContent = errMessage(err);
+        });
+      },
+    });
   },
   async restoreTimeMachineCommit(repoId, commitOid) {
     try {
@@ -2159,12 +2258,12 @@ const actions = {
   },
   async onRefreshSnapshots() {
     const activeRepo = store.selectActiveRepo();
-    if (!activeRepo || !hasTauriRuntime()) {
+    if (activeRepo?.sync_mode !== "Server" || !hasTauriRuntime()) {
       return;
     }
     try {
       const snapshots = await listSnapshots(activeRepo.repo_id);
-      store.setState({ snapshots });
+      if (store.getState().activeRepoId === activeRepo.repo_id) store.setState({ snapshots });
     } catch (err) {
       store.pushToast({ kind: "error", message: errMessage(err) });
     }
@@ -2176,7 +2275,7 @@ const actions = {
     }
     try {
       await createSnapshot(activeRepo.repo_id, label);
-      store.pushToast({ kind: "success", message: "Sunucu snapshot oluşturuldu." });
+      store.pushToast({ kind: "success", message: "Sunucuda yedek oluşturuldu." });
       await actions.onRefreshSnapshots();
     } catch (err) {
       store.pushToast({ kind: "error", message: errMessage(err) });
@@ -2194,7 +2293,7 @@ const actions = {
         message: `Yedek kaydedildi: ${res.archive_bytes} bayt (${res.chunk_count} parça).`,
       });
     } catch (err) {
-      store.pushToast({ kind: "error", message: errMessage(err) });
+      store.pushToast({ kind: "error", message: "Yedek tamamlanamadı. " + errMessage(err) });
     }
   },
   async onRestoreColdBackup(params) {
@@ -2202,11 +2301,11 @@ const actions = {
       const res = await restoreColdBackup(params);
       store.pushToast({
         kind: "success",
-        message: `${res.repo_name} çevrimdışı kurtarıldı (Epoch ${res.epoch}).`,
+        message: `${res.repo_name} bu cihazda geri yüklendi.`,
       });
       await refreshOverview(res.repo_id);
     } catch (err) {
-      store.pushToast({ kind: "error", message: errMessage(err) });
+      store.pushToast({ kind: "error", message: "Proje geri yüklenemedi. Dosya yollarını ve kurtarma kitini kontrol edin." });
     }
   },
   async onExportInviteBundle(outPath) {
@@ -2268,8 +2367,8 @@ const actions = {
       return;
     }
     try {
-      const epoch = await revokeMember(activeRepo.repo_id, pubkeyHashHex);
-      store.pushToast({ kind: "warning", message: `Üye erişimi iptal edildi (Epoch ${epoch}).` });
+      await revokeMember(activeRepo.repo_id, pubkeyHashHex);
+      store.pushToast({ kind: "warning", message: "Üyenin proje erişimi kaldırıldı." });
       await refreshOverview(activeRepo.repo_id);
       if (store.getState().activeMode === "p2p") {
         await loadP2pHubData(activeRepo.repo_id);
@@ -2362,12 +2461,12 @@ function renderApp(state) {
       renderP2pView(contentEl, activeRepo, state, actions);
     } else if (state.activeMode === "time-machine") {
       renderTimeMachineView(contentEl, activeRepo, state, actions);
+    } else if (state.activeMode === "vault") {
+      renderVaultView(contentEl, activeRepo, state, actions);
     } else if (needsOnboarding) {
       renderOnboardingView(contentEl, state);
     } else if (state.activeMode === "chat") {
       renderChatView(contentEl, activeRepo, state, actions);
-    } else if (state.activeMode === "vault") {
-      renderVaultView(contentEl, activeRepo, state, actions);
     } else {
       renderCodeView(contentEl, activeRepo, state, actions);
     }
@@ -2520,8 +2619,7 @@ store.subscribe((nextState, prevState) => {
         "aiResponse",
         "pendingApprovals",
         "mcpInstallBusy",
-        "mcpInstallResult",
-        "mcpInstallError",
+        "mcpConnectionResults",
       ]);
     } else if (nextState.activeMode === "p2p") {
       shouldRenderContent = anyChanged(nextState, prevState, [
@@ -2557,12 +2655,12 @@ store.subscribe((nextState, prevState) => {
       renderP2pView(contentEl, activeRepo, nextState, actions);
     } else if (nextState.activeMode === "time-machine") {
       renderTimeMachineView(contentEl, activeRepo, nextState, actions);
+    } else if (nextState.activeMode === "vault") {
+      renderVaultView(contentEl, activeRepo, nextState, actions);
     } else if (needsOnboarding) {
       renderOnboardingView(contentEl, nextState);
     } else if (nextState.activeMode === "chat") {
       renderChatView(contentEl, activeRepo, nextState, actions);
-    } else if (nextState.activeMode === "vault") {
-      renderVaultView(contentEl, activeRepo, nextState, actions);
     } else {
       renderCodeView(contentEl, activeRepo, nextState, actions);
     }
