@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "targets": ["nsis"],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "fixedRuntime",
+        "path": "gen/WebView2"
+      },
+      "nsis": { "compression": "zlib" }
+    }
+  }
+}

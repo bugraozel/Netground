@@ -204,6 +204,21 @@ fn check_script_tags_external_only(html: &str, rel: &str) {
 }
 
 #[test]
+fn windows_installer_has_no_bootstrapper_dependency() {
+    let config: serde_json::Value =
+        serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    assert_eq!(
+        config["bundle"]["windows"]["webviewInstallMode"]["type"],
+        "offlineInstaller"
+    );
+    let offline = fs::read_to_string(app_root().join("tauri.offline.conf.json")).unwrap();
+    let offline: serde_json::Value = serde_json::from_str(&offline).unwrap();
+    let mode = &offline["bundle"]["windows"]["webviewInstallMode"];
+    assert_eq!(mode["type"], "fixedRuntime");
+    assert_eq!(mode["path"], "gen/WebView2");
+}
+
+#[test]
 fn tauri_conf_enforces_strict_offline_csp() {
     let conf_path = app_root().join("tauri.conf.json");
     let raw = fs::read_to_string(&conf_path)

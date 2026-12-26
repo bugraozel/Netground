@@ -1,6 +1,22 @@
 # Netground
 
-Git projeleri için şifreli eşitleme, ekip sohbeti ve insan onaylı MCP araçları. Windows üzerinde Rust 1.95 veya üstü, Visual Studio C++ Build Tools, Windows SDK ve WebView2 gerekir.
+Git projeleri için şifreli eşitleme, ekip sohbeti ve insan onaylı MCP araçları. Windows üzerinde geliştirme için Rust 1.95 veya üstü, Visual Studio C++ Build Tools, Windows SDK ve WebView2 gerekir.
+
+## Windows x64 çevrimdışı kurulum paketi
+
+WebView2 yüklü olmayan bilgisayarlar için aşağıdaki NSIS paketini kullanın. Paket kendi WebView2 sürümünü içerir. Hedef bilgisayarda yalnızca kurulum dosyasını çalıştırın.
+
+Derleme bilgisayarında Tauri CLI 2 ile proje kökünden şu komutları çalıştırın.
+
+```powershell
+Set-Location apps/ng-desktop
+./prepare-webview2.ps1
+cargo tauri build --config tauri.offline.conf.json --bundles nsis
+```
+
+Hazırlık betiği Microsoft arşivini indirir ve SHA-256 değerini doğrular. Aynı arşivi önceden indirdiyseniz `./prepare-webview2.ps1 -Cabinet C:\paketler\webview2.cab` kullanabilirsiniz. Çıktı proje kökündeki `target/release/bundle/nsis` klasörüne yazılır. Deneme paketi için derleme komutuna `--debug` ekleyin ve `target/debug/bundle/nsis` klasörüne bakın.
+
+Sabit WebView2 sürümünün güvenlik güncellemeleri uygulama paketiyle dağıtılır. Yeni paket hazırlarken [Microsoft WebView2 sürümünü](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) kontrol edin. Sürüm değiştiğinde betikteki sürümü, indirme adresini ve doğrulanmış arşivin SHA-256 değerini birlikte güncelleyin.
 
 ## Yerel deneme
 

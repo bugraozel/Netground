@@ -26,6 +26,9 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "windows": {
+      "webviewInstallMode": { "type": "offlineInstaller" }
+    },
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"
