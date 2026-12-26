@@ -278,3 +278,15 @@ Expected: ALL FIVE commands exit `0` with 0 warnings, and both `target/debug/ng-
 - [ ] Review permission boundaries, threat/failure scenarios, CSP/IPC parity, file-loss prevention, truthful labels, accessibility and performance on the supported Windows sizes; verify backup v1/v2 compatibility and clean-data startup/upgrade. Keep security findings explicit, not marketing claims.
 - [ ] Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build -p ng-desktop`, `cargo build -p ng-seed`. Verify a clean install/uninstall and candidate package using isolated user data; document setup, known limitations and test evidence.
 - [ ] Only after all release gates pass, prepare closed-beta candidate and review merging to main. No public source, binary distribution, payment, or production rollout without the owner's separate decision. Phase 5 commercial work remains after closed beta.
+
+#### Local validation on Windows
+
+`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build -p ng-desktop` and `cargo build -p ng-seed` passed on `8c5d06b`. The workspace suite passed 258 tests, including offline peer handling, revoked access, approval expiry, stale publication selection, file-preserving restore, and v1 cold-backup and v2 offline recovery coverage. The CSP audit checks the only two allowed IPC connection sources. The browser viewport and keyboard checks and the isolated native flows are recorded under Tasks 8–11.
+
+#### Installer smoke test
+
+Tauri CLI 2.13.1 built a private unsigned x64 NSIS debug bundle. In Windows Sandbox with networking disabled, the default download-on-demand WebView2 setup left the app unable to start. Microsoft's standalone installer also exited with `0x80040902` in that guest. The diagnostic rerun staged a known working WebView2 runtime inside the guest using `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER`. With that prerequisite, clean install, first launch and uninstall passed. The same-version update from debug build `e16a23b` to `8c5d06b` replaced the desktop binary, launched the updated app and preserved a file in the isolated data directory. Uninstall after the update passed when the test waited for file removal. An upgrade from a released package with a populated profile and first launch on a machine without a registered or explicitly provided WebView2 runtime remain unverified. See [Microsoft's WebView2 deployment documentation](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution).
+
+#### Pending beta gates
+
+Three representative first-use participants and two physical Windows devices on separate networks are currently unavailable. First-use success rates, direct/relay/seed behavior across devices, native 125%/150% scaling and hardware performance, and live third-party AI client connections remain unmeasured. A signed candidate and merge review remain pending.
