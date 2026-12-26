@@ -11,3 +11,9 @@
 *.kit
 .DS_Store
 Thumbs.db
+netground-server.db
+netground-server.db-*
+netground-blobs/
+p2p-blobs/
+p2p_peers.json
+p2p_node.seed

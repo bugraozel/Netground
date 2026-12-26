@@ -1,0 +1,24 @@
+name: Windows
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable
+      - run: rustup default stable
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build --workspace --locked --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netground-windows
+          if-no-files-found: error
+          path: |
+            target/release/ng.exe
+            target/release/netground-server.exe
+            target/release/ng-desktop.exe

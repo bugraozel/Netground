@@ -27,3 +27,7 @@ zeroize = { workspace = true }
 ng-server = { workspace = true }
 gix = { workspace = true }
 tempfile = { workspace = true }
+
+[[bin]]
+name = "ng"
+path = "src/main.rs"
