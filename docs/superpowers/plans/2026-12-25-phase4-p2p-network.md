@@ -210,4 +210,4 @@ cargo build -p ng-seed
 ```
 Expected: ALL FIVE commands exit `0` with 0 warnings, and both `target/debug/ng-desktop.exe` and `target/debug/ng-seed.exe` build cleanly!
 
-- [ ] **Step 5: Commit (`feat(ng-desktop): add Beginner/Expert dual-mode UI, 1-click MCP wizard, Time Machine and P2P Hub`)**
+- [x] **Step 5: Commit (`feat(ng-desktop): add Beginner/Expert dual-mode UI, 1-click MCP wizard, Time Machine and P2P Hub`)**

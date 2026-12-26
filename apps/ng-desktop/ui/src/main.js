@@ -1649,8 +1649,12 @@ const actions = {
     if (!["empty", "web_static", "rust_api"].includes(template)) {
       throw new Error("Geçersiz başlangıç şablonu.");
     }
+    const repoName = String(name ?? "").trim();
+    if (!repoName) {
+      throw new Error("Proje adı boş olamaz.");
+    }
     await createProjectFromTemplate(path, template);
-    const workspace = await initRepoP2p(path, name, {
+    const workspace = await initRepoP2p(path, repoName, {
       social_history: "FromJoin",
       code_history: "Full",
       strict_human_presence: false,
@@ -1809,9 +1813,14 @@ const actions = {
     store.setState(patch);
     if (switching) {
       await loadRepoData(repoId, { keepSelectedFile: false });
-    } else if (mode === "vault") {
+    }
+    if (mode === "p2p") {
+      await loadP2pHubData(repoId);
+    } else if (mode === "time-machine") {
+      await actions.getAiChangeSummary(repoId);
+    } else if (!switching && mode === "vault") {
       await actions.onRefreshSnapshots();
-    } else if (mode === "chat") {
+    } else if (!switching && mode === "chat") {
       await actions.onSelectChannel(store.getState().activeChannel);
     }
   },

@@ -656,6 +656,55 @@ fn ui_views_and_entrypoint_exist_and_are_wired() {
     }
 }
 
+#[test]
+fn p2p_repo_creation_validates_name_before_writing_template() {
+    let main_js = fs::read_to_string(ui_root().join("src/main.js")).unwrap();
+    let create_start = main_js
+        .find("async onCreateP2pRepo({ path, name, template })")
+        .expect("main.js must define the P2P repo creation action");
+    let create_end = main_js[create_start..]
+        .find("async onCloneRepoP2p")
+        .map(|offset| create_start + offset)
+        .expect("P2P repo creation action must be followed by the clone action");
+    let create_action = &main_js[create_start..create_end];
+    let name_validation = create_action
+        .find("const repoName = String(name ?? \"\").trim();")
+        .expect("P2P repo creation must normalize the name before writing a template");
+    let empty_name_guard = create_action[name_validation..]
+        .find("if (!repoName)")
+        .map(|offset| name_validation + offset)
+        .expect("P2P repo creation must reject an empty normalized name");
+    let template_creation = create_action
+        .find("await createProjectFromTemplate")
+        .expect("P2P repo creation must write the selected template");
+    assert!(
+        empty_name_guard < template_creation,
+        "P2P repo creation must reject an empty name before writing to the destination"
+    );
+}
+
+#[test]
+fn repo_subitem_navigation_loads_p2p_and_time_machine_data() {
+    let main_js = fs::read_to_string(ui_root().join("src/main.js")).unwrap();
+    let select_start = main_js
+        .find("async onSelectRepoSubItem(repoId, mode, codeTab = null)")
+        .expect("main.js must define repo subitem navigation");
+    let select_end = main_js[select_start..]
+        .find("async onNavigateMode(mode, codeTab = null)")
+        .map(|offset| select_start + offset)
+        .expect("repo subitem navigation must be followed by mode navigation");
+    let select_action = &main_js[select_start..select_end];
+
+    assert!(
+        select_action.contains("await loadP2pHubData(repoId)"),
+        "selecting a repo's P2P item must load that repo's hub data"
+    );
+    assert!(
+        select_action.contains("await actions.getAiChangeSummary(repoId)"),
+        "selecting a repo's Time Machine item must load that repo's change summary"
+    );
+}
+
 fn has_hardcoded_verified_true(code: &str) -> bool {
     let lower = code.to_ascii_lowercase();
     let bytes = lower.as_bytes();
