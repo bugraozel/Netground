@@ -1,3 +1,4 @@
+import { LABELS } from "../labels.js";
 /**
  * AI safety net with working-tree summaries and explicit, recoverable undo.
  */
@@ -105,8 +106,7 @@ function buildSummary(activeRepo, state, actions) {
   approve.className = "btn btn-primary";
   approve.appendChild(createIcon("upload", { size: 14 }));
   const approveLabel = document.createElement("span");
-  approveLabel.textContent =
-    state.uiMode === "simple" ? "Onayla & Paylaş" : "Commit ve paylaş";
+  approveLabel.textContent = LABELS.shareChanges;
   approve.appendChild(approveLabel);
   approve.addEventListener("click", () => actions.onOpenCommitPushModal());
   actionsRow.appendChild(approve);
@@ -157,10 +157,7 @@ function buildRestoreCard(activeRepo, state, actions) {
   restore.disabled = olderCommits.length === 0;
   restore.appendChild(createIcon("history", { size: 14 }));
   const restoreLabel = document.createElement("span");
-  restoreLabel.textContent =
-    state.uiMode === "simple"
-      ? "Beğenmedim — Önceki Çalışan Hâle Geri Al"
-      : "Güvenli geri al";
+  restoreLabel.textContent = "Seçilen sürüme geri dön";
   restore.appendChild(restoreLabel);
   restore.addEventListener("click", async () => {
     const target = select.value;

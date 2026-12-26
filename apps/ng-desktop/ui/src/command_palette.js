@@ -1,3 +1,4 @@
+import { LABELS } from "./labels.js";
 /**
  * Keyboard-navigable `Ctrl+K` / `Cmd+K` Command Palette.
  * Searches local quick actions, loaded repos/channels, and live backend
@@ -10,10 +11,10 @@ const GROUP_ORDER = ["action", "repo", "channel", "file", "commit"];
 
 const GROUP_LABELS = Object.freeze({
   action: "Hızlı İşlemler",
-  repo: "Repolar",
+  repo: LABELS.projects,
   channel: "Ekip Kanalları",
   file: "Dosyalar",
-  commit: "Commitler",
+  commit: LABELS.history,
 });
 
 const KIND_ICONS = Object.freeze({
@@ -76,11 +77,19 @@ export function buildDefaultQuickActions(activeRepo) {
   const repoId = activeRepo?.repo_id ?? null;
   const repoName = activeRepo?.repo_name ?? "Netground";
   return [
+    ...(activeRepo ? [{
+      kind: "action",
+      repo_id: repoId,
+      repo_name: repoName,
+      title: LABELS.invite,
+      subtitle: "Proje davetini ve bağlantıları yönet",
+      target: "mode:p2p",
+    }] : []),
     {
       kind: "action",
       repo_id: repoId,
       repo_name: repoName,
-      title: "Kod / Dosyalar",
+      title: LABELS.files,
       subtitle: "Dosya gezgini ve sözdizimi vurgulu okuyucu",
       target: "mode:code:files",
     },
@@ -88,15 +97,15 @@ export function buildDefaultQuickActions(activeRepo) {
       kind: "action",
       repo_id: repoId,
       repo_name: repoName,
-      title: "Commit Geçmişi",
-      subtitle: "İmzalı commit akışı ve doğrulama kanıtları",
+      title: LABELS.history,
+      subtitle: "Kaydedilen değişiklikleri incele",
       target: "mode:code:commits",
     },
     {
       kind: "action",
       repo_id: repoId,
       repo_name: repoName,
-      title: "Diff / Değişiklikler",
+      title: LABELS.changes,
       subtitle: "Çalışma ağacı farklarını incele",
       target: "mode:code:diff",
     },
@@ -104,7 +113,7 @@ export function buildDefaultQuickActions(activeRepo) {
       kind: "action",
       repo_id: repoId,
       repo_name: repoName,
-      title: "Repo Sohbeti",
+      title: LABELS.chat,
       subtitle: "Uçtan uca şifreli ekip kanalları (#genel)",
       target: "mode:chat",
     },
@@ -112,15 +121,15 @@ export function buildDefaultQuickActions(activeRepo) {
       kind: "action",
       repo_id: repoId,
       repo_name: repoName,
-      title: "Yedekleme Kasası",
-      subtitle: "Anlık görüntüler ve .ngbak soğuk yedekler",
+      title: LABELS.backup,
+      subtitle: "Proje yedeklerini yönet",
       target: "mode:vault",
     },
     {
       kind: "action",
       repo_id: repoId,
       repo_name: repoName,
-      title: "Güvenlik ve Anahtar Merkezi",
+      title: LABELS.security,
       subtitle: "Kurtarma kiti, davet paketi ve güvenlik numaraları",
       target: "mode:security",
     },
@@ -128,15 +137,15 @@ export function buildDefaultQuickActions(activeRepo) {
       kind: "action",
       repo_id: repoId,
       repo_name: repoName,
-      title: "MCP ve Yapay Zeka Merkezi",
-      subtitle: "Ajan izinleri, denetim günlüğü ve salt okunur asistan",
+      title: LABELS.connectAi,
+      subtitle: "Bağlantıları ve izinleri yönet",
       target: "mode:mcp",
     },
     {
       kind: "action",
       repo_id: repoId,
       repo_name: repoName,
-      title: "Ayarlar",
+      title: LABELS.settings,
       subtitle: "Sunucu adresi ve kimlik yapılandırması",
       target: "mode:settings",
     },
@@ -194,8 +203,12 @@ export function initCommandPalette({
   const input = document.createElement("input");
   input.type = "text";
   input.className = "palette-input";
-  input.placeholder = "Repo, dosya, #commit veya #kanal ara...";
-  input.setAttribute("aria-label", "Komut Paleti araması");
+  input.placeholder = "Proje, dosya, kanal veya işlem ara…";
+  input.setAttribute("aria-label", LABELS.search);
+  input.setAttribute("role", "combobox");
+  input.setAttribute("aria-autocomplete", "list");
+  input.setAttribute("aria-controls", "quick-search-results");
+  input.setAttribute("aria-expanded", "false");
   input.autocomplete = "off";
   input.spellcheck = false;
   inputRow.appendChild(input);
@@ -206,6 +219,7 @@ export function initCommandPalette({
   inputRow.appendChild(escHint);
 
   const resultsEl = document.createElement("div");
+  resultsEl.id = "quick-search-results";
   resultsEl.className = "palette-results";
   resultsEl.setAttribute("role", "listbox");
   resultsEl.setAttribute("aria-label", "Arama sonuçları");
@@ -228,7 +242,7 @@ export function initCommandPalette({
   leftHints.append(kbdNav, navText, kbdEnter, enterText);
 
   const rightHint = document.createElement("span");
-  rightHint.textContent = "Komut Paleti (Ctrl+K)";
+  rightHint.textContent = `${LABELS.search} (Ctrl+K)`;
   footer.append(leftHints, rightHint);
 
   dialog.append(inputRow, resultsEl, footer);
@@ -236,6 +250,7 @@ export function initCommandPalette({
 
   function renderResults(isSearching = false) {
     resultsEl.replaceChildren();
+    input.removeAttribute("aria-activedescendant");
 
     if (isSearching && items.length === 0) {
       const loading = document.createElement("div");
@@ -285,11 +300,7 @@ export function initCommandPalette({
     }
 
     let flatIdx = 0;
-    for (const kind of GROUP_ORDER) {
-      const groupItems = grouped.get(kind);
-      if (!groupItems || groupItems.length === 0) {
-        continue;
-      }
+    for (const [kind, groupItems] of grouped) {
 
       const groupLabel = document.createElement("div");
       groupLabel.className = "palette-group-label";
@@ -300,6 +311,8 @@ export function initCommandPalette({
         const currentIdx = flatIdx++;
         const btn = document.createElement("button");
         btn.type = "button";
+        btn.id = `quick-search-result-${currentIdx}`;
+        btn.tabIndex = -1;
         btn.className =
           currentIdx === selectedIndex ? "palette-item is-selected" : "palette-item";
         btn.setAttribute("role", "option");
@@ -339,6 +352,7 @@ export function initCommandPalette({
         resultsEl.appendChild(btn);
       }
     }
+    updateSelectionClasses();
   }
 
   function updateSelectionClasses() {
@@ -347,7 +361,8 @@ export function initCommandPalette({
       const selected = idx === selectedIndex;
       btn.classList.toggle("is-selected", selected);
       btn.setAttribute("aria-selected", selected ? "true" : "false");
-      if (selected && typeof btn.scrollIntoView === "function") {
+      if (selected) {
+        input.setAttribute("aria-activedescendant", btn.id);
         btn.scrollIntoView({ block: "nearest" });
       }
     });
@@ -382,18 +397,14 @@ export function initCommandPalette({
       return GROUP_ORDER.indexOf(a.item.kind) - GROUP_ORDER.indexOf(b.item.kind);
     });
 
-    // Reorder flat list to match grouped render order so ArrowUp/Down tracks visually.
-    const sortedItems = scored.map((entry) => entry.item);
-    const ordered = [];
-    for (const kind of GROUP_ORDER) {
-      for (const item of sortedItems) {
-        const normalizedKind = GROUP_ORDER.includes(item.kind) ? item.kind : "action";
-        if (normalizedKind === kind) {
-          ordered.push(item);
-        }
-      }
+    // Present the group containing the strongest match first.
+    const groups = new Map();
+    for (const { item } of scored) {
+      const kind = GROUP_ORDER.includes(item.kind) ? item.kind : "action";
+      if (!groups.has(kind)) groups.set(kind, []);
+      groups.get(kind).push(item);
     }
-    return ordered.slice(0, 60);
+    return [...groups.values()].flat().slice(0, 60);
   }
 
   function runSearch(query) {
@@ -451,6 +462,7 @@ export function initCommandPalette({
     }
     lastTriggerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     openState = true;
+    input.setAttribute("aria-expanded", "true");
     container.hidden = false;
     input.value = "";
     onOpenChange(true);
@@ -463,6 +475,7 @@ export function initCommandPalette({
       return;
     }
     openState = false;
+    input.setAttribute("aria-expanded", "false");
     requestSeq += 1;
     if (debounceTimer !== null) {
       globalThis.clearTimeout(debounceTimer);
@@ -489,7 +502,10 @@ export function initCommandPalette({
   }
 
   function onDialogKeydown(event) {
-    if (event.key === "ArrowDown") {
+    if (event.key === "Tab") {
+      event.preventDefault();
+      input.focus();
+    } else if (event.key === "ArrowDown") {
       event.preventDefault();
       if (items.length > 0) {
         selectedIndex = (selectedIndex + 1) % items.length;

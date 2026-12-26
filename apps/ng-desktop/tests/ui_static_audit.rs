@@ -1243,3 +1243,47 @@ fn ui_default_server_host_matches_ng_server_default_bind() {
         "ui/src/main.js must not reference wrong default port 127.0.0.1:8080"
     );
 }
+
+#[test]
+fn shell_defaults_to_team_activity_with_an_optional_context_panel() {
+    let state = include_str!("../ui/src/state.js");
+    let html = include_str!("../ui/index.html");
+    assert!(state.contains("activeMode: \"chat\""));
+    assert!(state.contains("inspectorOpen: false"));
+    assert!(
+        html.contains("id=\"context-inspector\"")
+            && html.contains("aria-label=\"Proje ayrıntıları\"")
+    );
+}
+
+#[test]
+fn shell_uses_one_vocabulary_independent_of_detail_preference() {
+    let sidebar = include_str!("../ui/src/views/sidebar.js");
+    let code = include_str!("../ui/src/views/code_view.js");
+    assert!(!sidebar.contains("state.uiMode"));
+    assert!(!code.contains("state.uiMode"));
+    for name in [
+        "files",
+        "changes",
+        "history",
+        "invite",
+        "connectAi",
+        "backup",
+    ] {
+        assert!(
+            sidebar.contains(&format!("LABELS.{name}")),
+            "missing {name}"
+        );
+    }
+    for name in ["getUpdates", "shareChanges"] {
+        assert!(code.contains(&format!("LABELS.{name}")), "missing {name}");
+    }
+}
+
+#[test]
+fn selected_project_can_be_restored_after_overview_refresh() {
+    let main = include_str!("../ui/src/main.js");
+    let state = include_str!("../ui/src/state.js");
+    assert!(state.contains("netground.active-project"));
+    assert!(main.contains("preferredRepoId ?? current.activeRepoId ?? readSelectedProject()"));
+}

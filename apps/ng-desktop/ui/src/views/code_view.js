@@ -1,3 +1,4 @@
+import { LABELS } from "../labels.js";
 /**
  * Zone 3 Code Mode (GitHub-style Explorer):
  * File tree, syntax-highlighted reader with line-click-to-thread ReviewComment bridge,
@@ -190,17 +191,17 @@ function buildCodeToolbar(activeRepo, state, actions) {
   const defs = [
     {
       id: "files",
-      label: state.uiMode === "simple" ? "Dosyalar" : "Kod / Dosyalar",
+      label: LABELS.files,
       icon: "file-code",
     },
     {
       id: "commits",
-      label: state.uiMode === "simple" ? "Geçmiş" : "Commit Geçmişi",
+      label: LABELS.history,
       icon: "git-commit",
     },
     {
       id: "diff",
-      label: state.uiMode === "simple" ? "Karşılaştır" : "Diff / Değişiklikler",
+      label: LABELS.changes,
       icon: "git-compare",
     },
   ];
@@ -249,7 +250,7 @@ function buildCodeToolbar(activeRepo, state, actions) {
   fetchBtn.disabled = state.syncing;
   fetchBtn.appendChild(createIcon("download", { size: 13 }));
   const fetchLbl = document.createElement("span");
-  fetchLbl.textContent = state.uiMode === "simple" ? "Güncellemeleri Al" : "Fetch";
+  fetchLbl.textContent = LABELS.getUpdates;
   fetchBtn.appendChild(fetchLbl);
   fetchBtn.addEventListener("click", () => actions.onFetchRepo());
   right.appendChild(fetchBtn);
@@ -260,7 +261,7 @@ function buildCodeToolbar(activeRepo, state, actions) {
   pullBtn.disabled = state.syncing;
   pullBtn.appendChild(createIcon("refresh", { size: 13 }));
   const pullLbl = document.createElement("span");
-  pullLbl.textContent = state.uiMode === "simple" ? "Güncellemeleri Uygula" : "Pull";
+  pullLbl.textContent = "Güncellemeleri uygula";
   pullBtn.appendChild(pullLbl);
   pullBtn.addEventListener("click", () => actions.onPullRepo());
   right.appendChild(pullBtn);
@@ -271,7 +272,7 @@ function buildCodeToolbar(activeRepo, state, actions) {
   pushBtn.disabled = state.syncing;
   pushBtn.appendChild(createIcon("upload", { size: 13 }));
   const pushLbl = document.createElement("span");
-  pushLbl.textContent = state.uiMode === "simple" ? "Kaydet & Paylaş" : "Commit & Push";
+  pushLbl.textContent = LABELS.shareChanges;
   pushBtn.appendChild(pushLbl);
   pushBtn.addEventListener("click", () => actions.onOpenCommitPushModal());
   right.appendChild(pushBtn);

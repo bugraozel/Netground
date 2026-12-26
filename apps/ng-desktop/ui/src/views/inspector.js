@@ -67,7 +67,8 @@ function buildMembersInspector(state, actions) {
         : member.role === "ReadOnly"
           ? "badge"
           : "badge badge-info";
-    roleBadge.textContent = String(member.role ?? "Member");
+    roleBadge.textContent = ({ Admin: "Yönetici", Member: "Üye", ReadOnly: "Salt okunur" })[member.role]
+      ?? String(member.role ?? "Üye");
 
     top.append(idWrap, roleBadge);
 
@@ -202,13 +203,13 @@ function buildRepoSummaryInspector(activeRepo) {
 
   const title = document.createElement("div");
   title.className = "inspector-section-title";
-  title.textContent = "Aktif Depo Özeti";
+  title.textContent = "Proje bilgileri";
   section.appendChild(title);
 
   if (!activeRepo) {
     const empty = document.createElement("div");
     empty.className = "text-xs text-muted";
-    empty.textContent = "Seçili depo yok.";
+    empty.textContent = "Seçili proje yok.";
     section.appendChild(empty);
     return section;
   }
@@ -216,15 +217,9 @@ function buildRepoSummaryInspector(activeRepo) {
   const list = document.createElement("div");
   list.className = "kv-list";
   list.append(
-    makeKvRow("Depo Adı", activeRepo.repo_name),
-    makeKvRow("Repo ID", activeRepo.repo_id, true),
-    makeKvRow("Yerel Yol", activeRepo.local_path, true),
-    makeKvRow("Epoch", `Epoch ${activeRepo.epoch}`, true),
-    makeKvRow("Manifest Sırası", `#${activeRepo.manifest_seq}`, true),
-    makeKvRow("Sosyal Sıra", `#${activeRepo.social_seq}`, true),
-    makeKvRow("Sosyal Geçmiş", activeRepo.social_history_policy, true),
-    makeKvRow("Kod Geçmişi", activeRepo.code_history_policy, true),
-    makeKvRow("Katı İmzalama", activeRepo.strict_human_presence ? "Açık" : "Kapalı"),
+    makeKvRow("Proje", activeRepo.repo_name),
+    makeKvRow("Bu cihazdaki klasör", activeRepo.local_path, true),
+    makeKvRow("Paylaşımda insan onayı", activeRepo.strict_human_presence ? "Zorunlu" : "Zorunlu değil"),
   );
   section.appendChild(list);
   return section;
@@ -239,36 +234,26 @@ function buildRepoSummaryInspector(activeRepo) {
  * @param {object} actions
  */
 export function renderInspector(container, activeRepo, state, actions) {
-  if (!container) {
-    return;
-  }
+  if (!container) return;
+  container.hidden = !state.inspectorOpen || !activeRepo;
+  if (container.hidden) return;
 
+  const focused = container.contains(document.activeElement);
+  const previousScroll = container.querySelector(".inspector-scroll")?.scrollTop ?? 0;
   const header = document.createElement("div");
   header.className = "inspector-header";
 
   const title = document.createElement("div");
   title.className = "inspector-title";
-  if (state.activeMode === "chat") {
-    title.appendChild(createIcon("users", { size: 15 }));
-    const lbl = document.createElement("span");
-    lbl.textContent = "Üyeler ve Güvenlik";
-    title.appendChild(lbl);
-  } else if (state.activeMode === "code") {
-    title.appendChild(createIcon("shield-check", { size: 15 }));
-    const lbl = document.createElement("span");
-    lbl.textContent = "Kriptografik Kanıt";
-    title.appendChild(lbl);
-  } else {
-    title.appendChild(createIcon("layers", { size: 15 }));
-    const lbl = document.createElement("span");
-    lbl.textContent = "Depo Özeti";
-    title.appendChild(lbl);
-  }
+  const inChat = state.activeMode === "chat";
+  title.append(createIcon(inChat ? "users" : "panel-right", { size: 16 }),
+    inChat ? "Üyeler" : "Proje ayrıntıları");
 
   const closeBtn = document.createElement("button");
   closeBtn.type = "button";
+  closeBtn.id = "context-close";
   closeBtn.className = "btn btn-ghost btn-icon";
-  closeBtn.setAttribute("aria-label", "Denetçiyi kapat");
+  closeBtn.setAttribute("aria-label", "Paneli kapat");
   closeBtn.appendChild(createIcon("panel-right-close", { size: 15 }));
   closeBtn.addEventListener("click", () => actions.onToggleInspector());
 
@@ -277,13 +262,27 @@ export function renderInspector(container, activeRepo, state, actions) {
   const scroll = document.createElement("div");
   scroll.className = "inspector-scroll";
 
-  if (state.activeMode === "chat") {
-    scroll.appendChild(buildMembersInspector(state, actions));
-  } else if (state.activeMode === "code") {
-    scroll.appendChild(buildCryptoProofInspector(state));
-  } else {
-    scroll.appendChild(buildRepoSummaryInspector(activeRepo));
-  }
+  if (inChat) scroll.appendChild(buildMembersInspector(state, actions));
+  else scroll.appendChild(buildRepoSummaryInspector(activeRepo));
+
+  const details = document.createElement("details");
+  details.open = container.querySelector("details")?.open ?? (state.uiMode === "expert");
+  const summary = document.createElement("summary");
+  summary.textContent = "Doğrulama ayrıntıları";
+  const technical = document.createElement("div");
+  technical.className = "kv-list";
+  technical.append(
+    makeKvRow("Proje kimliği", activeRepo.repo_id, true),
+    makeKvRow("Epoch", activeRepo.epoch, true),
+    makeKvRow("Manifest Sırası", activeRepo.manifest_seq, true),
+    makeKvRow("Sosyal Sıra", activeRepo.social_seq, true),
+    makeKvRow("Sosyal Geçmiş", activeRepo.social_history_policy, true),
+    makeKvRow("Kod Geçmişi", activeRepo.code_history_policy, true),
+  );
+  details.append(summary, buildCryptoProofInspector(state), technical);
+  scroll.appendChild(details);
 
   container.replaceChildren(header, scroll);
+  scroll.scrollTop = previousScroll;
+  if (focused) closeBtn.focus({ preventScroll: true });
 }

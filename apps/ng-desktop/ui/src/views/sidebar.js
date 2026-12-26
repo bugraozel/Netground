@@ -5,7 +5,7 @@
  */
 
 import { createIcon } from "../icons.js";
-import { openSecurityPopover } from "../security_popover.js";
+import { LABELS } from "../labels.js";
 
 const DEFAULT_CHANNEL_NAMES = ["genel", "duyurular", "sistem-olaylari"];
 
@@ -33,6 +33,7 @@ function makeRailButton({
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = ["rail-btn", className, active ? "active" : ""].filter(Boolean).join(" ");
+  btn.dataset.navKey = title;
   if (title) {
     btn.title = title;
     btn.setAttribute("aria-label", title);
@@ -73,24 +74,17 @@ export function renderWorkspaceRail(container, state, actions) {
   const workspacesGroup = document.createElement("div");
   workspacesGroup.className = "rail-workspaces";
 
-  const isRepoMode =
-    state.activeMode === "code" ||
-    state.activeMode === "chat" ||
-    state.activeMode === "vault" ||
-    state.activeMode === "p2p" ||
-    state.activeMode === "time-machine";
-
   workspacesGroup.appendChild(
     makeRailButton({
       icon: "shield",
-      title: "Netground Ana Görünüm",
+      title: "Netground · Ekip sohbeti",
       className: "rail-btn--brand",
-      onClick: () => actions.onNavigateMode("code", "files"),
+      onClick: () => actions.onNavigateMode("chat"),
     }),
   );
 
   for (const ws of state.workspaces) {
-    const active = isRepoMode && ws.repo_id === state.activeRepoId;
+    const active = ws.repo_id === state.activeRepoId;
     const btn = makeRailButton({
       label: repoMonogram(ws.repo_name),
       title: ws.has_uncommitted_changes
@@ -99,6 +93,7 @@ export function renderWorkspaceRail(container, state, actions) {
       active,
       onClick: () => actions.onSelectRepo(ws.repo_id, { expand: true }),
     });
+    btn.dataset.navKey = `project:${ws.repo_id}`;
     if (ws.has_uncommitted_changes) {
       const dot = document.createElement("span");
       dot.className = "rail-badge";
@@ -112,7 +107,7 @@ export function renderWorkspaceRail(container, state, actions) {
   workspacesGroup.appendChild(
     makeRailButton({
       icon: "plus",
-      title: "Yeni Depo veya Klonla",
+      title: LABELS.openProject,
       className: "rail-btn--utility",
       onClick: () => actions.onOpenRepoModal(),
     }),
@@ -127,7 +122,7 @@ export function renderWorkspaceRail(container, state, actions) {
   utilities.appendChild(
     makeRailButton({
       icon: "search",
-      title: "Komut Paleti (Ctrl+K)",
+      title: `${LABELS.search} (Ctrl+K)`,
       className: "rail-btn--utility",
       onClick: () => actions.onOpenPalette(),
     }),
@@ -136,7 +131,7 @@ export function renderWorkspaceRail(container, state, actions) {
   utilities.appendChild(
     makeRailButton({
       icon: "shield-check",
-      title: "Güvenlik ve Anahtar Merkezi",
+      title: LABELS.security,
       className: "rail-btn--utility",
       active: state.activeMode === "security",
       onClick: () => actions.onNavigateMode("security"),
@@ -146,7 +141,7 @@ export function renderWorkspaceRail(container, state, actions) {
   utilities.appendChild(
     makeRailButton({
       icon: "sparkles",
-      title: "AI ve MCP Merkezi",
+      title: LABELS.connectAi,
       className: "rail-btn--utility",
       active: state.activeMode === "mcp",
       badgeCount: Array.isArray(state.pendingApprovals) ? state.pendingApprovals.length : 0,
@@ -156,18 +151,8 @@ export function renderWorkspaceRail(container, state, actions) {
 
   utilities.appendChild(
     makeRailButton({
-      icon: "server",
-      title: state.uiMode === "simple" ? "Arkadaşını Davet Et" : "P2P Ağ ve Seed Merkezi",
-      className: "rail-btn--utility",
-      active: state.activeMode === "p2p",
-      onClick: () => actions.onNavigateMode("p2p"),
-    }),
-  );
-
-  utilities.appendChild(
-    makeRailButton({
       icon: "settings",
-      title: "Ayarlar",
+      title: LABELS.settings,
       className: "rail-btn--utility",
       active: state.activeMode === "settings",
       onClick: () => actions.onNavigateMode("settings"),
@@ -175,7 +160,7 @@ export function renderWorkspaceRail(container, state, actions) {
   );
 
   fragment.append(workspacesGroup, spacer, utilities);
-  container.replaceChildren(fragment);
+  replaceNavigation(container, fragment);
 }
 
 function makeNavItem({ icon, label, active = false, badge = null, onClick }) {
@@ -187,6 +172,7 @@ function makeNavItem({ icon, label, active = false, badge = null, onClick }) {
   }
   btn.appendChild(createIcon(icon, { size: 15 }));
 
+  btn.dataset.navKey = label;
   const text = document.createElement("span");
   text.className = "nav-item-label";
   text.textContent = label;
@@ -227,9 +213,10 @@ export function renderSidebar(container, state, actions) {
 
   const addBtn = document.createElement("button");
   addBtn.type = "button";
+  addBtn.dataset.navKey = "add-project";
   addBtn.className = "btn btn-ghost btn-icon";
-  addBtn.setAttribute("aria-label", "Yeni Depo veya Klonla");
-  addBtn.title = "Yeni Depo veya Klonla";
+  addBtn.setAttribute("aria-label", LABELS.openProject);
+  addBtn.title = LABELS.openProject;
   addBtn.appendChild(createIcon("plus", { size: 15 }));
   addBtn.addEventListener("click", () => actions.onOpenRepoModal());
 
@@ -246,7 +233,7 @@ export function renderSidebar(container, state, actions) {
   reposHeader.className = "sidebar-section-header";
   const reposTitle = document.createElement("span");
   reposTitle.className = "sidebar-section-title";
-  reposTitle.textContent = "Repolar";
+  reposTitle.textContent = LABELS.projects;
   const reposCount = document.createElement("span");
   reposCount.className = "nav-badge";
   reposCount.textContent = String(state.workspaces.length);
@@ -256,19 +243,20 @@ export function renderSidebar(container, state, actions) {
   if (state.workspaces.length === 0) {
     const empty = document.createElement("div");
     empty.className = "text-xs text-muted";
-    empty.textContent = "Henüz takip edilen şifreli depo yok.";
+    empty.textContent = "Henüz proje eklenmedi.";
     reposSection.appendChild(empty);
   }
 
   for (const ws of state.workspaces) {
     const isActiveRepo = ws.repo_id === state.activeRepoId;
-    const isExpanded = state.expandedRepoIds.includes(ws.repo_id);
+    const isExpanded = isActiveRepo && state.expandedRepoIds.includes(ws.repo_id);
 
     const acc = document.createElement("div");
     acc.className = "repo-accordion";
 
     const trigger = document.createElement("button");
     trigger.type = "button";
+    trigger.dataset.navKey = `project:${ws.repo_id}`;
     trigger.className = isActiveRepo
       ? "repo-accordion-trigger active"
       : "repo-accordion-trigger";
@@ -307,53 +295,55 @@ export function renderSidebar(container, state, actions) {
       const items = [
         {
           icon: "code",
-          label: state.uiMode === "simple" ? "Dosyalar" : "Kod / Dosyalar",
+          label: LABELS.files,
           active:
             isActiveRepo && state.activeMode === "code" && state.activeCodeTab === "files",
           onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "code", "files"),
         },
         {
           icon: "git-commit",
-          label: state.uiMode === "simple" ? "Geçmiş" : "Commit Geçmişi",
+          label: LABELS.history,
           active:
             isActiveRepo && state.activeMode === "code" && state.activeCodeTab === "commits",
           onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "code", "commits"),
         },
         {
           icon: "git-compare",
-          label: state.uiMode === "simple" ? "Karşılaştır" : "Diff / Değişiklikler",
+          label: LABELS.changes,
           active:
             isActiveRepo && state.activeMode === "code" && state.activeCodeTab === "diff",
           onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "code", "diff"),
         },
         {
           icon: "message-square",
-          label: "Repo Sohbeti",
+          label: LABELS.chat,
           active: isActiveRepo && state.activeMode === "chat",
           onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "chat"),
         },
         {
           icon: "archive",
-          label: state.uiMode === "simple" ? "Yedekler" : "Yedekleme Kasası",
+          label: LABELS.backup,
           active: isActiveRepo && state.activeMode === "vault",
           onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "vault"),
         },
         {
           icon: "clock",
-          label: state.uiMode === "simple" ? "Geri Al" : "Time Machine / Güvenlik Ağı",
+          label: LABELS.recovery,
           active: isActiveRepo && state.activeMode === "time-machine",
           onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "time-machine"),
         },
         {
           icon: "server",
-          label: state.uiMode === "simple" ? "Arkadaşını Davet Et" : "P2P Ağ ve Seed Merkezi",
+          label: LABELS.invite,
           active: isActiveRepo && state.activeMode === "p2p",
           onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "p2p"),
         },
       ];
 
       for (const item of items) {
-        panel.appendChild(makeNavItem(item));
+        const button = makeNavItem(item);
+        button.dataset.navKey = `project:${ws.repo_id}:${item.label}`;
+        panel.appendChild(button);
       }
       acc.appendChild(panel);
     }
@@ -391,7 +381,6 @@ export function renderSidebar(container, state, actions) {
           icon: "hash",
           label: ch.name,
           active: state.activeMode === "chat" && state.activeChannel === ch.name,
-          badge: ch.message_count > 0 ? ch.message_count : null,
           onClick: () => actions.onSelectChannel(ch.name),
         }),
       );
@@ -415,20 +404,18 @@ export function renderSidebar(container, state, actions) {
   meta.className = "profile-meta";
 
   const name = document.createElement("div");
-  name.className = "profile-name mono";
+  name.className = "profile-name";
   name.textContent = state.identity
-    ? state.identity.short_fingerprint
-    : "Kimlik Başlatılmadı";
+    ? "Bu cihazdaki profil"
+    : "Profil kurulmadı";
 
   const sub = document.createElement("div");
   sub.className = "profile-sub";
   const dot = document.createElement("span");
   if (state.lastError) {
     dot.className = "sync-dot sync-dot--error";
-  } else if (!state.runtimeReady || !state.serverUrl) {
-    dot.className = "sync-dot sync-dot--offline";
   } else {
-    dot.className = "sync-dot";
+    dot.className = "sync-dot sync-dot--offline";
   }
   const syncText = document.createElement("span");
   syncText.className = "truncate";
@@ -438,25 +425,19 @@ export function renderSidebar(container, state, actions) {
   meta.append(name, sub);
   profileRow.append(avatar, meta);
 
-  const isUnverified = state.cryptoProof ? state.cryptoProof.verified !== true : true;
-  const pqcPill = document.createElement("button");
-  pqcPill.type = "button";
-  pqcPill.className = isUnverified ? "pqc-pill pqc-pill--unverified" : "pqc-pill";
-  pqcPill.setAttribute("aria-haspopup", "dialog");
-  pqcPill.setAttribute("aria-expanded", "false");
-  pqcPill.title = "Canlı Zero-Trust kriptografik kanıt özetini aç";
+  footer.append(profileRow);
+  replaceNavigation(container, header, scroll, footer);
+}
 
-  const pqcLeft = document.createElement("span");
-  pqcLeft.textContent = state.identity?.pqc_suite || "ML-KEM-768 + ML-DSA-65";
-  const pqcRight = document.createElement("span");
-  pqcRight.textContent = activeRepo ? `Epoch ${activeRepo.epoch}` : "Epoch —";
-  pqcPill.append(pqcLeft, pqcRight);
-
-  pqcPill.addEventListener("click", (event) => {
-    event.stopPropagation();
-    openSecurityPopover(state.cryptoProof, pqcPill, { placement: "bottom-left" });
-  });
-
-  footer.append(profileRow, pqcPill);
-  container.replaceChildren(header, scroll, footer);
+function replaceNavigation(container, ...children) {
+  const focused = document.activeElement;
+  const focusKey = container.contains(focused) ? focused.dataset.navKey : null;
+  const scrollTop = (container.querySelector(".sidebar-scroll") ?? container).scrollTop;
+  container.replaceChildren(...children);
+  (container.querySelector(".sidebar-scroll") ?? container).scrollTop = scrollTop;
+  if (focusKey) {
+    const replacement = [...container.querySelectorAll("[data-nav-key]")]
+      .find((button) => button.dataset.navKey === focusKey);
+    replacement?.focus({ preventScroll: true });
+  }
 }

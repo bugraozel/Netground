@@ -14,7 +14,7 @@
 
 **Spec:** [docs/superpowers/specs/2026-12-25-netground-p2p-phase4-design.md](../specs/2026-12-25-netground-p2p-phase4-design.md)
 
-**Current continuation (2026-12-26):** Tasks 1–7 are complete at `e16a23b`; next is Sub-Phase 4D (Tasks 8–12), the product-wide usability and closed-beta gate. Task 7 remains historical; the new UX direction applies across the entire desktop app.
+**Current continuation (2026-12-26):** Tasks 1–7 are complete at `e16a23b`; Task 8 is complete and Task 9 is next in Sub-Phase 4D, the product-wide usability and closed-beta gate. Task 7 remains historical; the new UX direction applies across the entire desktop app.
 
 ## Global Constraints
 
@@ -218,7 +218,7 @@ Expected: ALL FIVE commands exit `0` with 0 warnings, and both `target/debug/ng-
 
 ## Sub-Phase 4D — Product-wide UX Simplification & Closed Beta Gate (NEXT)
 
-**Status (2026-12-26):** Tasks 1–7 are completed; Task 7 landed on `2026-12-26-phase4c-desktop` at `e16a23b`. 250 workspace tests passed; the real Windows app opened successfully. The following tasks are unimplemented. This section supersedes the mode-specific UX requirements of Task 7 for future work, without undoing its functional implementation.
+**Status (2026-12-26):** Tasks 1–7 are completed; Task 7 landed on `2026-12-26-phase4c-desktop` at `e16a23b`. 250 workspace tests passed; the real Windows app opened successfully. Task 8 is complete. Tasks 9–12 are pending. This section supersedes the mode-specific UX requirements of Task 7 for future work, without undoing its functional implementation.
 
 **Product direction:** Discord-like learnability, not a Discord clone. One coherent everyday interface for all skill levels, including experienced developers. Prioritize what the person wants to do, not the protocol used to do it. Retain the full existing capabilities and expose technical details progressively in context. The existing Simple/Expert switch may become a persisted "Show technical details" preference; it must never be necessary to switch modes to perform normal work or resolve an error. Use the original Netground visual identity and existing Tauri/Rust architecture. No new networking, billing or cryptography stack for this phase.
 
@@ -232,10 +232,12 @@ Expected: ALL FIVE commands exit `0` with 0 warnings, and both `target/debug/ng-
 ### Task 8 (4D-1): Shared application shell, language and navigation
 
 **Files:** `apps/ng-desktop/ui/index.html`, `ui/src/{main.js,state.js,icons.js,command_palette.js}`, `ui/src/views/{sidebar.js,inspector.js}`, `ui/styles/{tokens.css,layout.css,components.css}`, `apps/ng-desktop/tests/ui_static_audit.rs` (paths under desktop unless otherwise noted).
-- [ ] Add failing UI regression checks for default navigation and shared everyday labels in both detail preferences, stable selected workspace and optional inspector; retain existing safety/IPC audits.
-- [ ] Redesign the workspace rail, project/channel sidebar, header and context panel as one consistent shell. Place important navigation where users expect it; persist local workspace, panel and technical-detail preferences compatibly. Provide quick search, predictable back/close, unread/activity indicators only when actual available state supports them.
-- [ ] Centralize visible copy/status and reusable accessible UI primitives as needed; preserve existing bridge signatures. Remove raw protocol terms from everyday surfaces, not from underlying data.
-- [ ] Verify both density settings show the same everyday actions, keyboard-only navigation, layout at the specified sizes, empty and disconnected states. Run desktop static/backend tests and commit.
+- [x] Add failing UI regression checks for default navigation and shared everyday labels in both detail preferences, stable selected workspace and optional inspector; retain existing safety/IPC audits.
+- [x] Redesign the workspace rail, project/channel sidebar, header and context panel as one consistent shell. Place important navigation where users expect it; persist local workspace, panel and technical-detail preferences compatibly. Provide quick search, predictable back/close, unread/activity indicators only when actual available state supports them.
+- [x] Centralize visible copy/status and reusable accessible UI primitives as needed; preserve existing bridge signatures. Remove raw protocol terms from everyday surfaces, not from underlying data.
+- [x] Verify both density settings show the same everyday actions, keyboard-only navigation, layout at the specified browser viewport sizes and simulated scaled sizes, empty and disconnected states. Run desktop static/backend tests and commit.
+
+**Evidence:** 3 expected failing shell regressions before implementation, then 14 static audits and 13 desktop backend tests passed. Edge with a fixture IPC exercised keyboard search and panel close, project selection and preference persistence, an empty disconnected preview, 1024×768, 1280×720, 1920×1080 and four smaller viewport sizes. Native Windows scaling remains part of Task 12.
 
 ### Task 9 (4D-2): First launch, projects, invitations and team communication
 

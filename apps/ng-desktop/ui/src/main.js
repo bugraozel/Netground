@@ -64,8 +64,9 @@ import {
 } from "./bridge.js";
 import { buildDefaultQuickActions, initCommandPalette } from "./command_palette.js";
 import { createIcon } from "./icons.js";
-import { closeSecurityPopover, createVerificationBadge } from "./security_popover.js";
-import { store } from "./state.js";
+import { closeSecurityPopover } from "./security_popover.js";
+import { readSelectedProject, store } from "./state.js";
+import { LABELS } from "./labels.js";
 import { renderChatView } from "./views/chat_view.js";
 import { renderCodeView } from "./views/code_view.js";
 import { renderInspector } from "./views/inspector.js";
@@ -204,39 +205,18 @@ function errMessage(err) {
   return err instanceof Error ? err.message : String(err);
 }
 
-function setUiMode(mode) {
-  if (mode !== "simple" && mode !== "expert") {
-    return;
-  }
-  store.setState({ uiMode: mode });
-  try {
-    globalThis.localStorage?.setItem("netground.ui-mode", mode);
-  } catch (err) {
-    store.pushToast({
-      kind: "warning",
-      message: `Görünüm tercihi bu cihazda saklanamadı: ${errMessage(err)}`,
-    });
-  }
-}
-
 function createUiModeSwitch(state) {
-  const switcher = document.createElement("div");
-  switcher.className = "mode-switch ui-mode-switch";
-  switcher.setAttribute("role", "group");
-  switcher.setAttribute("aria-label", "Arayüz görünümü");
-  for (const [mode, label] of [
-    ["simple", "Basit Mod"],
-    ["expert", "Uzman Modu"],
-  ]) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = state.uiMode === mode ? "mode-tab active" : "mode-tab";
-    button.setAttribute("aria-pressed", state.uiMode === mode ? "true" : "false");
-    button.textContent = label;
-    button.addEventListener("click", () => setUiMode(mode));
-    switcher.appendChild(button);
-  }
-  return switcher;
+  const label = document.createElement("label");
+  label.className = "technical-preference";
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.checked = state.uiMode === "expert";
+  input.addEventListener("change", () => {
+    store.setState({ uiMode: input.checked ? "expert" : "simple" });
+    document.querySelector(".technical-preference input")?.focus();
+  });
+  label.append(input, "Teknik ayrıntıları göster");
+  return label;
 }
 
 function formatPullErrorToast(err) {
@@ -1087,7 +1067,7 @@ function renderSettingsView(container, state) {
   modeCard.className = "settings-mode-card";
   const modeTitle = document.createElement("div");
   modeTitle.className = "font-semibold";
-  modeTitle.textContent = "Arayüz Görünümü";
+  modeTitle.textContent = "Görünüm";
   const modeHint = document.createElement("div");
   modeHint.className = "text-xs text-muted";
   modeHint.textContent = "Tercihiniz bu cihazda saklanır.";
@@ -1135,110 +1115,62 @@ function renderTopbar(state, activeRepo) {
   const title = document.createElement("div");
   title.className = "topbar-title";
 
-  if (state.activeMode === "security") {
-    title.appendChild(createIcon("shield-check", { size: 16, className: "text-green" }));
-    const s = document.createElement("span");
-    s.textContent = "Güvenlik ve Anahtar Merkezi";
-    title.appendChild(s);
-  } else if (state.activeMode === "mcp") {
-    title.appendChild(createIcon("sparkles", { size: 16, className: "text-blue" }));
-    const s = document.createElement("span");
-    s.textContent = "AI ve MCP Merkezi";
-    title.appendChild(s);
-  } else if (state.activeMode === "settings") {
-    title.appendChild(createIcon("settings", { size: 16 }));
-    const s = document.createElement("span");
-    s.textContent = "Ayarlar";
-    title.appendChild(s);
-  } else if (state.activeMode === "p2p") {
-    title.appendChild(createIcon("server", { size: 16 }));
-    const s = document.createElement("span");
-    s.textContent = "P2P Ağ ve Seed Merkezi";
-    title.appendChild(s);
-  } else if (state.activeMode === "time-machine") {
-    title.appendChild(createIcon("clock", { size: 16 }));
-    const s = document.createElement("span");
-    s.textContent = "Zaman Makinesi";
-    title.appendChild(s);
-  } else if (activeRepo) {
-    title.appendChild(createIcon(state.activeMode === "chat" ? "hash" : "folder", { size: 16 }));
-    const s = document.createElement("span");
-    s.textContent =
-      state.activeMode === "chat"
-        ? `${activeRepo.repo_name} / #${state.activeChannel}`
-        : activeRepo.repo_name;
-    title.appendChild(s);
-  } else {
-    title.appendChild(createIcon("shield", { size: 16, className: "text-green" }));
-    const s = document.createElement("span");
-    s.textContent = "Netground";
-    title.appendChild(s);
+  const headings = {
+    security: LABELS.security,
+    mcp: LABELS.connectAi,
+    settings: LABELS.settings,
+    p2p: LABELS.invite,
+    vault: LABELS.backup,
+    "time-machine": LABELS.recovery,
+    chat: `#${state.activeChannel}`,
+    code: { files: LABELS.files, commits: LABELS.history, diff: LABELS.changes }[state.activeCodeTab],
+  };
+  if (activeRepo) {
+    const project = document.createElement("span");
+    project.className = "topbar-project";
+    project.textContent = activeRepo.repo_name;
+    title.append(project);
   }
-  left.appendChild(title);
+  const page = document.createElement("h1");
+  page.textContent = activeRepo || ["settings", "security", "mcp"].includes(state.activeMode)
+    ? headings[state.activeMode]
+    : "Netground";
+  title.append(page);
+  left.append(title);
 
   const right = document.createElement("div");
   right.className = "topbar-right";
-  right.appendChild(createUiModeSwitch(state));
-
-  if (
-    activeRepo &&
-    (state.activeMode === "code" ||
-      state.activeMode === "chat" ||
-      state.activeMode === "vault" ||
-      state.activeMode === "p2p" ||
-      state.activeMode === "time-machine")
-  ) {
-    const switcher = document.createElement("div");
-    switcher.className = "mode-switch";
-
-    for (const [mode, label, icon] of [
-      ["code", "Kod", "code"],
-      ["chat", "Sohbet", "message-square"],
-      ["vault", "Kasa", "archive"],
-    ]) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = state.activeMode === mode ? "mode-tab active" : "mode-tab";
-      btn.appendChild(createIcon(icon, { size: 13 }));
-      const lbl = document.createElement("span");
-      lbl.textContent = label;
-      btn.appendChild(lbl);
-      btn.addEventListener("click", () => actions.onNavigateMode(mode));
-      switcher.appendChild(btn);
-    }
-    right.appendChild(switcher);
-
-    if (state.activeMode === "chat") {
-      right.appendChild(
-        createVerificationBadge(state.cryptoProof, { compact: true, placement: "top-right" }),
-      );
-    }
-  }
+  const focusedId = topbarEl.contains(document.activeElement) ? document.activeElement.id : null;
 
   const paletteBtn = document.createElement("button");
   paletteBtn.type = "button";
+  paletteBtn.id = "quick-search";
   paletteBtn.className = "btn btn-sm btn-ghost";
-  paletteBtn.setAttribute("aria-label", "Komut Paletini aç (Ctrl+K)");
+  paletteBtn.setAttribute("aria-label", `${LABELS.search} (Ctrl+K)`);
   paletteBtn.appendChild(createIcon("search", { size: 13 }));
   const pTxt = document.createElement("span");
-  pTxt.textContent = "Ctrl+K";
+  pTxt.textContent = LABELS.search;
   paletteBtn.appendChild(pTxt);
   paletteBtn.addEventListener("click", () => actions.onOpenPalette());
   right.appendChild(paletteBtn);
 
-  const inspBtn = document.createElement("button");
-  inspBtn.type = "button";
-  inspBtn.className = "btn btn-ghost btn-icon";
-  inspBtn.setAttribute(
-    "aria-label",
-    state.inspectorOpen ? "Sağ denetçiyi gizle" : "Sağ denetçiyi göster",
-  );
-  inspBtn.setAttribute("aria-pressed", state.inspectorOpen ? "true" : "false");
-  inspBtn.appendChild(createIcon("panel-right", { size: 15 }));
-  inspBtn.addEventListener("click", () => actions.onToggleInspector());
-  right.appendChild(inspBtn);
+  if (activeRepo) {
+    const inspBtn = document.createElement("button");
+    inspBtn.type = "button";
+    inspBtn.id = "context-toggle";
+    inspBtn.className = "btn btn-sm btn-ghost";
+    inspBtn.setAttribute("aria-controls", "context-inspector");
+    inspBtn.setAttribute("aria-expanded", String(state.inspectorOpen));
+    inspBtn.append(
+      createIcon(state.activeMode === "chat" ? "users" : "panel-right", { size: 16 }),
+      state.activeMode === "chat" ? LABELS.members : LABELS.details,
+    );
+    inspBtn.addEventListener("click", () => actions.onToggleInspector());
+    right.appendChild(inspBtn);
+  }
 
   topbarEl.replaceChildren(left, right);
+  if (focusedId) document.getElementById(focusedId)?.focus({ preventScroll: true });
 }
 
 function renderToasts(toasts) {
@@ -1452,11 +1384,12 @@ async function refreshOverview(preferredRepoId = null) {
   try {
     const overview = await getOverview();
     const current = store.getState();
-    const candidateId = preferredRepoId ?? current.activeRepoId;
+    const candidateId = preferredRepoId ?? current.activeRepoId ?? readSelectedProject();
     const stillExists = overview.workspaces.some((ws) => ws.repo_id === candidateId);
     const nextRepoId = stillExists
       ? candidateId
       : overview.workspaces[0]?.repo_id ?? null;
+    if (current.activeRepoId !== nextRepoId) store.resetRepoScopedState();
     const expanded =
       current.expandedRepoIds.length > 0
         ? current.expandedRepoIds.filter((id) =>
@@ -1470,7 +1403,7 @@ async function refreshOverview(preferredRepoId = null) {
       runtimeReady: true,
       loading: false,
       lastError: null,
-      syncLabel: overview.server_url ? "Senkronize" : "Çevrimdışı",
+      syncLabel: overview.server_url ? "Sunucu yapılandırıldı" : "Yerel çalışma",
       serverUrl: overview.server_url,
       identity: overview.identity,
       workspaces: overview.workspaces,
@@ -1556,7 +1489,12 @@ const approvalModal = initApprovalModal({
 
 const palette = initCommandPalette({
   container: paletteEl,
-  searchRemote: hasTauriRuntime() ? (q) => searchPalette(q) : null,
+  searchRemote: hasTauriRuntime() ? async (query) => {
+    const results = await searchPalette(query);
+    return results.map((item) => item.kind === "repo"
+      ? { ...item, subtitle: LABELS.project }
+      : item);
+  } : null,
   isBlocked: isApprovalBlocking,
   getLocalItems() {
     const state = store.getState();
@@ -1568,7 +1506,7 @@ const palette = initCommandPalette({
         repo_id: ws.repo_id,
         repo_name: ws.repo_name,
         title: ws.repo_name,
-        subtitle: `Epoch ${ws.epoch} · ${ws.repo_id}`,
+        subtitle: LABELS.project,
         target: ws.repo_id,
       });
     }
@@ -1609,7 +1547,7 @@ const palette = initCommandPalette({
     } else if (item.kind === "commit") {
       await actions.onJumpToCommit(item.target);
     } else if (item.kind === "repo") {
-      store.setState({ activeMode: "code", activeCodeTab: "files" });
+      await actions.onNavigateMode("chat");
     }
   },
   onOpenChange(open) {
@@ -1704,19 +1642,19 @@ const actions = {
     if (!repoId) {
       return;
     }
-    store.setState({ syncing: true, syncLabel: "P2P eşitlemesi sürüyor..." });
+    store.setState({ syncing: true, syncLabel: "Ekip güncellemeleri alınıyor…" });
     try {
       const result = await syncP2pRepo(repoId);
       store.pushToast({
         kind: "success",
-        message: `P2P eşitlemesi tamamlandı (${result.new_social_events} yeni olay).`,
+        message: `Ekip güncellemeleri tamamlandı (${result.new_social_events} yeni etkinlik).`,
       });
       await loadRepoData(repoId);
       await loadP2pHubData(repoId);
     } catch (err) {
       store.pushToast({ kind: "error", message: `P2P eşitlemesi başarısız: ${errMessage(err)}` });
     } finally {
-      store.setState({ syncing: false, syncLabel: "Senkronize" });
+      store.setState({ syncing: false, syncLabel: "Hazır" });
     }
   },
   async getAiChangeSummary(repoId) {
@@ -1774,30 +1712,23 @@ const actions = {
     openCommitPushModal();
   },
   onToggleInspector() {
+    if (!store.selectActiveRepo()) return;
     store.toggleInspector();
+    document.getElementById(store.getState().inspectorOpen
+      ? "context-close" : "context-toggle")?.focus();
   },
   onToggleRepoExpanded(repoId) {
     store.toggleRepoExpanded(repoId);
   },
   async onSelectRepo(repoId, { expand = true } = {}) {
-    if (expand) {
-      store.ensureRepoExpanded(repoId);
-    }
-    const isSame = store.getState().activeRepoId === repoId;
-    if (!isSame) {
+    if (expand) store.ensureRepoExpanded(repoId);
+    const current = store.getState();
+    if (current.activeRepoId !== repoId) {
       store.resetRepoScopedState();
-      store.setState({
-        activeRepoId: repoId,
-        activeMode:
-          store.getState().activeMode === "security" ||
-          store.getState().activeMode === "mcp" ||
-          store.getState().activeMode === "settings"
-            ? "code"
-            : store.getState().activeMode,
-      });
+      store.setState({ activeRepoId: repoId, activeMode: "chat", activeChannel: "genel" });
       await loadRepoData(repoId, { keepSelectedFile: false });
-    } else {
-      store.setState({ activeMode: "code" });
+    } else if (["settings", "security", "mcp"].includes(current.activeMode)) {
+      store.setState({ activeMode: "chat" });
     }
   },
   async onSelectRepoSubItem(repoId, mode, codeTab = null) {
@@ -1807,6 +1738,7 @@ const actions = {
       store.resetRepoScopedState();
     }
     const patch = { activeRepoId: repoId, activeMode: mode };
+    if (switching) patch.activeChannel = "genel";
     if (codeTab) {
       patch.activeCodeTab = codeTab;
     }
@@ -1989,18 +1921,18 @@ const actions = {
     if (!activeRepo) {
       return;
     }
-    store.setState({ syncing: true, syncLabel: "Fetch ediliyor..." });
+    store.setState({ syncing: true, syncLabel: "Güncellemeler alınıyor…" });
     try {
       const res = await fetchRepo(activeRepo.repo_id);
       store.pushToast({
         kind: "success",
-        message: `Fetch tamamlandı (${res.new_social_events} yeni sosyal olay).`,
+        message: `Güncellemeler alındı (${res.new_social_events} yeni ekip etkinliği).`,
       });
       await loadRepoData(activeRepo.repo_id);
     } catch (err) {
       store.pushToast({ kind: "error", message: errMessage(err) });
     } finally {
-      store.setState({ syncing: false, syncLabel: "Senkronize" });
+      store.setState({ syncing: false, syncLabel: "Hazır" });
     }
   },
   async onFetchAndRefresh() {
@@ -2011,10 +1943,10 @@ const actions = {
     if (!activeRepo) {
       return;
     }
-    store.setState({ syncing: true, syncLabel: "Pull ediliyor..." });
+    store.setState({ syncing: true, syncLabel: "Güncellemeler uygulanıyor…" });
     try {
       await pullRepo(activeRepo.repo_id);
-      store.pushToast({ kind: "success", message: "Pull tamamlandı ve çalışma ağacı güncellendi." });
+      store.pushToast({ kind: "success", message: "Güncellemeler proje dosyalarına uygulandı." });
       await refreshOverview(activeRepo.repo_id);
     } catch (err) {
       if (isPullConflictError(err)) {
@@ -2023,7 +1955,7 @@ const actions = {
         store.pushToast(formatPullErrorToast(err));
       }
     } finally {
-      store.setState({ syncing: false, syncLabel: "Senkronize" });
+      store.setState({ syncing: false, syncLabel: "Hazır" });
     }
   },
   async onSelectChannel(channelName) {
@@ -2306,7 +2238,7 @@ function renderApp(state) {
     state.workspaces.find((ws) => ws.repo_id === state.activeRepoId) ?? null;
 
   if (appShell) {
-    appShell.classList.toggle("inspector-collapsed", !state.inspectorOpen);
+    appShell.classList.toggle("inspector-collapsed", !state.inspectorOpen || !activeRepo);
   }
   if (syncBarEl) {
     syncBarEl.hidden = !state.syncing && !state.loading;
@@ -2363,8 +2295,8 @@ store.subscribe((nextState, prevState) => {
   if (nextState.pendingApprovals !== prevState.pendingApprovals) {
     approvalModal.update(nextState.pendingApprovals);
   }
-  if (appShell && nextState.inspectorOpen !== prevState.inspectorOpen) {
-    appShell.classList.toggle("inspector-collapsed", !nextState.inspectorOpen);
+  if (appShell) {
+    appShell.classList.toggle("inspector-collapsed", !nextState.inspectorOpen || !activeRepo);
   }
   if (
     syncBarEl &&
@@ -2413,6 +2345,7 @@ store.subscribe((nextState, prevState) => {
       "activeMode",
       "uiMode",
       "activeChannel",
+      "activeCodeTab",
       "inspectorOpen",
       "workspaces",
       "cryptoProof",
@@ -2428,6 +2361,7 @@ store.subscribe((nextState, prevState) => {
       "uiMode",
       "workspaces",
       "members",
+      "inspectorOpen",
       "cryptoProof",
       "repoStatus",
       "selectedFileView",
@@ -2539,6 +2473,12 @@ document.addEventListener("keydown", (event) => {
   if (isApprovalBlocking()) {
     return;
   }
+  if (event.defaultPrevented || activeActionModalClose || store.getState().paletteOpen) return;
+  if (event.key === "Escape" && inspectorEl?.contains(document.activeElement)) {
+    event.preventDefault();
+    actions.onToggleInspector();
+    return;
+  }
   const target = event.target;
   const inInput =
     target instanceof HTMLElement &&
@@ -2549,7 +2489,7 @@ document.addEventListener("keydown", (event) => {
 
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "b" && !inInput) {
     event.preventDefault();
-    store.toggleInspector();
+    actions.onToggleInspector();
   } else if ((event.ctrlKey || event.metaKey) && !inInput) {
     if (event.key === "1") {
       event.preventDefault();

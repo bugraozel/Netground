@@ -4,15 +4,27 @@
 
 const UI_MODE_STORAGE_KEY = "netground.ui-mode";
 
-function readUiMode() {
+const ACTIVE_PROJECT_KEY = "netground.active-project";
+const INSPECTOR_KEY = "netground.inspector-open";
+
+function readPreference(key) {
   try {
-    return globalThis.localStorage?.getItem(UI_MODE_STORAGE_KEY) === "expert"
-      ? "expert"
-      : "simple";
-  } catch (err) {
-    console.warn("Could not read the saved UI mode.", err);
-    return "simple";
+    return globalThis.localStorage?.getItem(key) ?? null;
+  } catch {
+    return null;
   }
+}
+
+function savePreference(key, value) {
+  try {
+    globalThis.localStorage?.setItem(key, value);
+  } catch {
+    // Keep the preference in memory for the current session.
+  }
+}
+
+export function readSelectedProject() {
+  return readPreference(ACTIVE_PROJECT_KEY);
 }
 
 export const DEFAULT_STATE = Object.freeze({
@@ -30,11 +42,11 @@ export const DEFAULT_STATE = Object.freeze({
 
   // Shell navigation
   activeRepoId: null,
-  activeMode: "code", // "code" | "chat" | "vault" | "security" | "mcp" | "p2p" | "time-machine" | "settings"
-  uiMode: readUiMode(),
+  activeMode: "chat", // "code" | "chat" | "vault" | "security" | "mcp" | "p2p" | "time-machine" | "settings"
+  uiMode: "simple",
   activeCodeTab: "files", // "files" | "commits" | "diff"
   activeChannel: "genel",
-  inspectorOpen: true,
+  inspectorOpen: false,
 
   // Code Explorer state (scoped to activeRepoId)
   repoFiles: [],
@@ -244,4 +256,19 @@ export function createStore(initialState = {}) {
 }
 
 /** Shared singleton store used across desktop views. */
-export const store = createStore();
+export const store = createStore({
+  uiMode: readPreference(UI_MODE_STORAGE_KEY) === "expert" ? "expert" : "simple",
+  inspectorOpen: readPreference(INSPECTOR_KEY) === "true",
+});
+
+store.subscribe((next, previous) => {
+  if (next.activeRepoId && next.activeRepoId !== previous.activeRepoId) {
+    savePreference(ACTIVE_PROJECT_KEY, next.activeRepoId);
+  }
+  if (next.uiMode !== previous.uiMode) {
+    savePreference(UI_MODE_STORAGE_KEY, next.uiMode);
+  }
+  if (next.inspectorOpen !== previous.inspectorOpen) {
+    savePreference(INSPECTOR_KEY, String(next.inspectorOpen));
+  }
+});
