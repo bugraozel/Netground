@@ -1,0 +1,481 @@
+//! One bidirectional QUIC stream per RPC. A leading byte selects the frame
+//! limit before allocation. Only signed blob pages may use the larger class.
+use crate::*;
+use futures_util::StreamExt;
+use iroh::{
+    address_lookup::memory::MemoryLookup,
+    endpoint::{presets, Connection, RecvStream, SendStream},
+    protocol::{AcceptError, ProtocolHandler, Router},
+    Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
+};
+use iroh_gossip::{Event, Gossip, GossipSender, TopicId};
+use serde::{de::DeserializeOwned, Serialize};
+use std::{collections::HashMap, sync::Arc};
+use tokio::{
+    sync::{broadcast, RwLock, Semaphore},
+    task::JoinHandle,
+    time::timeout,
+};
+use uuid::Uuid;
+
+#[derive(Default)]
+pub struct P2pNodeConfig {
+    pub loopback_only: bool,
+    pub secret_key: Option<SecretKey>,
+}
+impl P2pNodeConfig {
+    pub fn loopback() -> Self {
+        Self {
+            loopback_only: true,
+            secret_key: None,
+        }
+    }
+    pub fn persistent(dir: &std::path::Path) -> P2pResult<Self> {
+        let seed = ng_core::load_or_create_p2p_node_seed(dir)?;
+        Ok(Self {
+            loopback_only: false,
+            secret_key: Some(SecretKey::from_bytes(&seed)),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum P2pEvent {
+    /// Untrusted sync hint. Only verified RPC records may change local state.
+    Announcement(GossipAnnouncement),
+    Stored {
+        repo_id: Uuid,
+    },
+    Quarantined {
+        repo_id: Uuid,
+    },
+}
+
+fn network(e: impl std::fmt::Display) -> P2pError {
+    P2pError::Network(e.to_string())
+}
+fn invalid() -> P2pError {
+    P2pError::Invalid("unexpected RPC frame or response".into())
+}
+fn limit(blob: bool) -> usize {
+    if blob {
+        MAX_BLOB_RPC_BYTES
+    } else {
+        MAX_CONTROL_RPC_BYTES
+    }
+}
+trait Frame: Serialize + DeserializeOwned {
+    fn blob(&self) -> bool;
+}
+impl Frame for P2pRequest {
+    fn blob(&self) -> bool {
+        matches!(self, Self::Push(Record::Blobs(_)))
+    }
+}
+impl Frame for P2pResponse {
+    fn blob(&self) -> bool {
+        matches!(self, Self::Record(Record::Blobs(_)))
+    }
+}
+async fn write(mut tx: SendStream, v: &impl Frame) -> P2pResult<()> {
+    let bytes = postcard::to_stdvec(v)?;
+    if bytes.len() > limit(v.blob()) {
+        return Err(invalid());
+    }
+    tx.write_all(&[u8::from(v.blob())]).await.map_err(network)?;
+    tx.write_all(&bytes).await.map_err(network)?;
+    tx.finish().map_err(network)
+}
+async fn read<T: Frame>(mut rx: RecvStream) -> P2pResult<T> {
+    let mut tag = [0];
+    rx.read_exact(&mut tag).await.map_err(network)?;
+    if tag[0] > 1 {
+        return Err(invalid());
+    }
+    let blob = tag[0] == 1;
+    let bytes = rx.read_to_end(limit(blob)).await.map_err(network)?;
+    let (value, extra) = postcard::take_from_bytes::<T>(&bytes)?;
+    if !extra.is_empty() || blob != value.blob() {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+struct Topic {
+    sender: GossipSender,
+    listener: JoinHandle<()>,
+}
+impl Drop for Topic {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
+#[derive(Clone)]
+struct Service {
+    store: P2pRepoStore,
+    events: broadcast::Sender<P2pEvent>,
+    topics: Arc<RwLock<HashMap<Uuid, Topic>>>,
+    slots: Arc<Semaphore>,
+}
+impl std::fmt::Debug for Service {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("P2pService")
+    }
+}
+impl Service {
+    async fn notify(&self, msg: GossipAnnouncement) -> P2pResult<()> {
+        let sender = self
+            .topics
+            .read()
+            .await
+            .get(&msg.repo_id())
+            .map(|t| t.sender.clone())
+            .ok_or(P2pError::NotFound)?;
+        // Keep distinct updates to the same repo from being deduplicated by gossip.
+        let bytes = postcard::to_stdvec(&(Uuid::new_v4(), msg))?;
+        timeout(RPC_TIMEOUT, sender.broadcast(bytes.into()))
+            .await
+            .map_err(network)?
+            .map_err(network)
+    }
+    async fn observed(&self, repo_id: Uuid) {
+        let _ = self.events.send(P2pEvent::Quarantined { repo_id });
+        let _ = self
+            .notify(GossipAnnouncement::EquivocationObserved { repo_id })
+            .await;
+    }
+    async fn handle(&self, q: P2pRequest) -> P2pResult<P2pResponse> {
+        use P2pResponse as R;
+        let db = &self.store;
+        Ok(match q {
+            P2pRequest::GetRepoSummary { repo_id } => R::Summary {
+                count: db.count(repo_id).await?,
+                latest_epoch: db.epochs(repo_id).await?.last().map(|e| e.epoch),
+            },
+            P2pRequest::FetchId { repo_id, index } => {
+                let (hash, blob) = db.record_id(repo_id, index).await?;
+                R::Id { hash, blob }
+            }
+            P2pRequest::Has { repo_id, hash } => R::Present(db.has(repo_id, hash).await?),
+            P2pRequest::FetchRecord { repo_id, index } => {
+                R::Record(db.record(repo_id, index).await?)
+            }
+            P2pRequest::Push(r) => {
+                let repo_id = r.repo_id();
+                let proof = matches!(r, Record::Proof(_));
+                let result = db.push(r).await;
+                if matches!(result, Err(P2pError::Equivocation)) || proof && result.is_ok() {
+                    self.observed(repo_id).await
+                }
+                result?;
+                let _ = self.events.send(P2pEvent::Stored { repo_id });
+                R::Ok
+            }
+        })
+    }
+    async fn serve(&self, tx: SendStream, rx: RecvStream) -> P2pResult<()> {
+        let _slot = self.slots.clone().try_acquire_owned().map_err(network)?;
+        let reply = match self.handle(read(rx).await?).await {
+            Ok(reply) => reply,
+            Err(P2pError::StaleEpoch { latest_epoch }) => P2pResponse::StaleEpoch { latest_epoch },
+            Err(err) => P2pResponse::Error(
+                match err {
+                    P2pError::Equivocation => "equivocation",
+                    P2pError::Quarantined => "quarantined",
+                    P2pError::NotFound => "not found",
+                    P2pError::Quota => "quota",
+                    P2pError::Denied => "denied",
+                    _ => "rejected",
+                }
+                .into(),
+            ),
+        };
+        write(tx, &reply).await
+    }
+}
+impl ProtocolHandler for Service {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        while let Ok(Ok((tx, rx))) = timeout(RPC_TIMEOUT, conn.accept_bi()).await {
+            if !matches!(timeout(RPC_TIMEOUT, self.serve(tx, rx)).await, Ok(Ok(()))) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+async fn rpc(conn: &Connection, q: P2pRequest) -> P2pResult<P2pResponse> {
+    timeout(RPC_TIMEOUT, async {
+        let (tx, rx) = conn.open_bi().await.map_err(network)?;
+        write(tx, &q).await?;
+        match read(rx).await? {
+            P2pResponse::StaleEpoch { latest_epoch } => Err(P2pError::StaleEpoch { latest_epoch }),
+            P2pResponse::Error(msg) => Err(match msg.as_str() {
+                "equivocation" => P2pError::Equivocation,
+                "quarantined" => P2pError::Quarantined,
+                "not found" => P2pError::NotFound,
+                "quota" => P2pError::Quota,
+                "denied" => P2pError::Denied,
+                _ => invalid(),
+            }),
+            response => Ok(response),
+        }
+    })
+    .await
+    .map_err(network)?
+}
+
+#[derive(Clone)]
+pub struct P2pNode {
+    router: Router,
+    gossip: Gossip,
+    lookup: MemoryLookup,
+    service: Service,
+    loopback: bool,
+}
+impl P2pNode {
+    pub async fn start(config: P2pNodeConfig, store: P2pRepoStore) -> P2pResult<Self> {
+        let lookup = MemoryLookup::new();
+        let mut builder = if config.loopback_only {
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0")
+                .map_err(network)?
+        } else {
+            Endpoint::builder(presets::N0)
+        };
+        if let Some(key) = config.secret_key {
+            builder = builder.secret_key(key)
+        }
+        let endpoint = builder
+            .address_lookup(lookup.clone())
+            .bind()
+            .await
+            .map_err(network)?;
+        let gossip = Gossip::builder()
+            .max_message_size(MAX_GOSSIP_MSG_BYTES)
+            .spawn(endpoint.clone());
+        let service = Service {
+            store,
+            events: broadcast::channel(128).0,
+            topics: Default::default(),
+            slots: Arc::new(Semaphore::new(8)),
+        };
+        let router = Router::builder(endpoint)
+            .accept(NETGROUND_P2P_ALPN, service.clone())
+            .accept(iroh_gossip::ALPN, gossip.clone())
+            .spawn();
+        Ok(Self {
+            router,
+            gossip,
+            lookup,
+            service,
+            loopback: config.loopback_only,
+        })
+    }
+    pub fn node_id(&self) -> EndpointId {
+        self.router.endpoint().id()
+    }
+    pub fn store(&self) -> &P2pRepoStore {
+        &self.service.store
+    }
+    pub fn subscribe_events(&self) -> broadcast::Receiver<P2pEvent> {
+        self.service.events.subscribe()
+    }
+    pub async fn ticket(&self, repo_id: Option<Uuid>) -> P2pResult<PeerTicketPayload> {
+        let endpoint = self.router.endpoint();
+        let addr = if self.loopback {
+            let socket = endpoint
+                .bound_sockets()
+                .into_iter()
+                .find(|a| a.ip().is_loopback())
+                .ok_or(P2pError::NotFound)?;
+            EndpointAddr::new(self.node_id()).with_ip_addr(socket)
+        } else {
+            endpoint.addr()
+        };
+        let epoch0_hash = if let Some(id) = repo_id {
+            Some(epoch_bundle_hash(
+                self.store()
+                    .epochs(id)
+                    .await?
+                    .first()
+                    .ok_or(P2pError::NotFound)?,
+            ))
+        } else {
+            None
+        };
+        Ok(PeerTicketPayload {
+            addr,
+            repo_id,
+            epoch0_hash,
+        })
+    }
+    pub async fn join_repo_topic(&self, id: Uuid, peers: &[EndpointAddr]) -> P2pResult<()> {
+        let ids = peers
+            .iter()
+            .map(|peer| {
+                self.lookup.add_endpoint_info(peer.clone());
+                peer.id
+            })
+            .collect();
+        let mut topic = self
+            .gossip
+            .subscribe(TopicId::from_bytes(repo_gossip_topic_id(id)), ids)
+            .await
+            .map_err(network)?;
+        if !peers.is_empty() {
+            timeout(RPC_TIMEOUT, topic.joined())
+                .await
+                .map_err(network)?
+                .map_err(network)?;
+        }
+        let (sender, mut receiver) = topic.split();
+        let events = self.service.events.clone();
+        let listener = tokio::spawn(async move {
+            while let Some(Ok(event)) = receiver.next().await {
+                if let Event::Received(msg) = event {
+                    if msg.content.len() > MAX_GOSSIP_MSG_BYTES {
+                        continue;
+                    }
+                    if let Ok(((_, hint), [])) =
+                        postcard::take_from_bytes::<(Uuid, GossipAnnouncement)>(&msg.content)
+                    {
+                        if hint.repo_id() == id {
+                            let _ = events.send(P2pEvent::Announcement(hint));
+                        }
+                    }
+                }
+            }
+        });
+        self.service
+            .topics
+            .write()
+            .await
+            .insert(id, Topic { sender, listener });
+        Ok(())
+    }
+    pub async fn broadcast_announcement(&self, msg: GossipAnnouncement) -> P2pResult<()> {
+        self.service.notify(msg).await
+    }
+    pub async fn shutdown(&self) -> P2pResult<()> {
+        self.service.topics.write().await.clear();
+        self.router.shutdown().await.map_err(network)
+    }
+
+    async fn connect(
+        &self,
+        t: &PeerTicketPayload,
+        allow_empty: bool,
+    ) -> P2pResult<(Connection, Uuid, u64)> {
+        let repo_id = t.repo_id.ok_or_else(invalid)?;
+        let pin = t.epoch0_hash.ok_or_else(invalid)?;
+        if let Some(root) = self.store().epochs(repo_id).await?.first() {
+            if epoch_bundle_hash(root) != pin {
+                return Err(P2pError::Denied);
+            }
+        }
+        let conn = timeout(
+            RPC_TIMEOUT,
+            self.router
+                .endpoint()
+                .connect(t.addr.clone(), NETGROUND_P2P_ALPN),
+        )
+        .await
+        .map_err(network)?
+        .map_err(network)?;
+        let P2pResponse::Summary { count, .. } =
+            rpc(&conn, P2pRequest::GetRepoSummary { repo_id }).await?
+        else {
+            return Err(invalid());
+        };
+        if count == 0 {
+            if !allow_empty {
+                return Err(P2pError::NotFound);
+            }
+        } else {
+            let P2pResponse::Record(Record::Epoch(root)) =
+                rpc(&conn, P2pRequest::FetchRecord { repo_id, index: 0 }).await?
+            else {
+                return Err(invalid());
+            };
+            if root.repo_id != repo_id || root.epoch != 0 || epoch_bundle_hash(&root) != pin {
+                return Err(P2pError::Denied);
+            }
+            verify_epoch(&root, None)?;
+        }
+        Ok((conn, repo_id, count))
+    }
+    /// Fetch only records missing locally. Gossip never supplies authoritative data.
+    pub async fn sync_repo_with_peer(&self, t: &PeerTicketPayload) -> P2pResult<()> {
+        let (conn, repo_id, count) = self.connect(t, false).await?;
+        for index in 0..count {
+            let P2pResponse::Id { hash, blob } =
+                rpc(&conn, P2pRequest::FetchId { repo_id, index }).await?
+            else {
+                return Err(invalid());
+            };
+            if self.store().has(repo_id, hash).await? {
+                continue;
+            }
+            let P2pResponse::Record(record) =
+                rpc(&conn, P2pRequest::FetchRecord { repo_id, index }).await?
+            else {
+                return Err(invalid());
+            };
+            if record.repo_id() != repo_id
+                || blob != matches!(record, Record::Blobs(_))
+                || *blake3::hash(&postcard::to_stdvec(&record)?).as_bytes() != hash
+            {
+                return Err(invalid());
+            }
+            if index == 0
+                && !matches!(&record,Record::Epoch(e) if e.epoch==0 && Some(epoch_bundle_hash(e))==t.epoch0_hash)
+            {
+                return Err(P2pError::Denied);
+            }
+            let proof = matches!(record, Record::Proof(_));
+            match self.store().ingest_history(record).await {
+                Err(P2pError::Equivocation) => self.service.observed(repo_id).await,
+                Err(P2pError::Quarantined) => continue,
+                Err(e) => return Err(e),
+                Ok(()) if proof => self.service.observed(repo_id).await,
+                Ok(()) => {
+                    let _ = self.service.events.send(P2pEvent::Stored { repo_id });
+                }
+            }
+        }
+        Ok(())
+    }
+    pub async fn push_record(&self, t: &PeerTicketPayload, r: Record) -> P2pResult<()> {
+        if t.repo_id != Some(r.repo_id()) {
+            return Err(invalid());
+        }
+        if let Record::Epoch(e) = &r {
+            if e.epoch == 0 && Some(epoch_bundle_hash(e)) != t.epoch0_hash {
+                return Err(P2pError::Denied);
+            }
+        }
+        let (conn, _, _) = self.connect(t, true).await?;
+        push(&conn, r).await
+    }
+    /// Each stored signed page is transmitted in one bounded stream.
+    pub async fn push_to_peer(&self, t: &PeerTicketPayload) -> P2pResult<()> {
+        let (conn, repo_id, _) = self.connect(t, true).await?;
+        for index in 0..self.store().count(repo_id).await? {
+            let (hash, _) = self.store().record_id(repo_id, index).await?;
+            match rpc(&conn, P2pRequest::Has { repo_id, hash }).await? {
+                P2pResponse::Present(true) => continue,
+                P2pResponse::Present(false) => {}
+                _ => return Err(invalid()),
+            }
+            push(&conn, self.store().record(repo_id, index).await?).await?;
+        }
+        Ok(())
+    }
+}
+async fn push(conn: &Connection, r: Record) -> P2pResult<()> {
+    if !matches!(rpc(conn, P2pRequest::Push(r)).await?, P2pResponse::Ok) {
+        return Err(invalid());
+    }
+    Ok(())
+}
