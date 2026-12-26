@@ -242,3 +242,64 @@ async fn offline_peer_does_not_block_sync_fetch_or_pull() -> Result<(), CliError
     assert!(call(&bob, &["p2p", "sync", "--path", b]).await.is_err());
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_fails_when_all_empty_peers_reject_push() -> Result<(), CliError> {
+    use ng_p2p::{P2pNode, P2pNodeConfig, P2pRepoStore, PinningPolicy};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let alice = context(&root.join("alice"));
+    let repo = root.join("repo");
+    let a = repo.to_str().unwrap();
+
+    call(&alice, &["identity", "init", "--p2p"]).await?;
+    call(&alice, &["repo", "init", "demo", "--p2p", "--path", a]).await?;
+
+    // Empty OpenWithQuota(max_repos=0) peer returns NotFound on pull and Quota on push.
+    let quota_seed = P2pNode::start(
+        P2pNodeConfig::loopback(),
+        P2pRepoStore::open(
+            &root.join("quota_seed"),
+            PinningPolicy::OpenWithQuota {
+                max_repos: 0,
+                max_repo_bytes: 0,
+                max_total_bytes: 0,
+            },
+        )
+        .await?,
+    )
+    .await?;
+    let quota_ticket = quota_seed.ticket(None).await?.encode()?;
+    let quota_id = quota_seed.node_id().to_string();
+
+    // Default-deny allowlist peer rejects pull with Denied.
+    let deny_seed = P2pNode::start(
+        P2pNodeConfig::loopback(),
+        P2pRepoStore::open(&root.join("deny_seed"), PinningPolicy::default()).await?,
+    )
+    .await?;
+    let deny_ticket = deny_seed.ticket(None).await?.encode()?;
+
+    call(&alice, &["p2p", "peer", "add", &quota_ticket, "--path", a]).await?;
+    let err = call(&alice, &["p2p", "sync", "--path", a])
+        .await
+        .expect_err("sync must fail when empty peer rejects push with Quota");
+    assert!(
+        err.to_string().contains("push"),
+        "expected push failure detail in error, got: {err}"
+    );
+
+    call(&alice, &["p2p", "peer", "remove", &quota_id, "--path", a]).await?;
+    call(&alice, &["p2p", "peer", "add", &deny_ticket, "--path", a]).await?;
+    let err = call(&alice, &["p2p", "sync", "--path", a])
+        .await
+        .expect_err("sync must fail when default-deny peer rejects repo");
+    assert!(
+        err.to_string().contains("pull"),
+        "expected pull failure detail in error, got: {err}"
+    );
+
+    quota_seed.shutdown().await?;
+    deny_seed.shutdown().await?;
+    Ok(())
+}

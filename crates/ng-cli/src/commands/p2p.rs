@@ -408,7 +408,7 @@ async fn run(
                 ),
                 _ => None,
             };
-            let (reachable, warnings) = sync_from_peers(&client.node, peers, false).await;
+            let (reachable, _, warnings) = sync_from_peers(&client.node, peers, false).await;
             if reachable.is_empty() {
                 return Err(invalid(&format!(
                     "all peers failed to sync: {}",
@@ -458,17 +458,21 @@ async fn sync_from_peers<'a>(
     node: &P2pNode,
     peers: &'a [PeerTicketPayload],
     allow_empty: bool,
-) -> (Vec<&'a PeerTicketPayload>, Vec<String>) {
+) -> (Vec<&'a PeerTicketPayload>, usize, Vec<String>) {
     let mut reachable = Vec::new();
+    let mut pulled_ok = 0usize;
     let mut warnings = Vec::new();
     for t in peers {
         match node.sync_repo_with_peer(t).await {
-            Ok(()) => reachable.push(t),
+            Ok(()) => {
+                pulled_ok += 1;
+                reachable.push(t);
+            }
             Err(P2pError::NotFound) if allow_empty => reachable.push(t),
             Err(e) => warnings.push(format!("pull {}: {e}", t.addr.id)),
         }
     }
-    (reachable, warnings)
+    (reachable, pulled_ok, warnings)
 }
 
 fn note(message: &str, commit: Option<String>) -> SocialEventKind {
@@ -531,7 +535,7 @@ async fn control(
             }
             // Pull all existing records before relaying to any peers. A new blind seed
             // has an empty journal until we push our locally pinned epoch zero.
-            let (reachable, mut warnings) = sync_from_peers(node, peers, true).await;
+            let (reachable, pulled_ok, mut warnings) = sync_from_peers(node, peers, true).await;
             let mut push_ok = 0usize;
             for t in &reachable {
                 match node.push_to_peer(t).await {
@@ -539,7 +543,7 @@ async fn control(
                     Err(e) => warnings.push(format!("push {}: {e}", t.addr.id)),
                 }
             }
-            if reachable.is_empty() {
+            if pulled_ok == 0 && push_ok == 0 {
                 return Err(invalid(&format!(
                     "all peers failed to sync: {}",
                     safe(&warnings.join("; "))
