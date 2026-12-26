@@ -151,6 +151,8 @@
 
 ### Task 6 (4C-1): `ng-desktop` Embedded `P2pNode`, Native Folder Picker, Project Templates, 1-Click MCP Auto-Setup & Undo/Time-Machine IPC (`apps/ng-desktop`)
 
+> Implemented on 2026-12-26-phase4c-desktop. The end-to-end test uses two independent desktop backends and loopback QUIC. The 54 IPC entries pass the bridge and handler parity test. The MCP setup reports stdio and approval IPC separately. The current MCP stdio server requires a configured Server profile.
+
 **Files:**
 - Modify: `apps/ng-desktop/Cargo.toml` (add `ng-p2p` + native folder dialog support via pure-Rust `rfd` or Tauri `tauri-plugin-dialog` — zero Node.js!)
 - Modify: `apps/ng-desktop/src/{backend.rs,tauri_commands.rs,main.rs}`
@@ -166,11 +168,11 @@
     - P2P Hub: `init_identity_p2p`, `init_repo_p2p`, `clone_repo_p2p`, `get_p2p_status`, `get_repo_p2p_ticket`, `add_p2p_peer`, `remove_p2p_peer`, `sync_p2p_repo`, `list_p2p_equivocations`
     - Beginner / Full-Integration UX: `pick_folder_dialog`, `create_project_from_template`, `detect_and_install_mcp_client` (1-click auto-config with `.bak` backup + live health probe), `restore_time_machine_commit` (1-click safe Undo via Phase 3.1 `restore_worktree_to_commit`), `get_ai_change_summary` (human-friendly changed-files summary for non-coders).
 
-- [ ] **Step 1: Add failing tests in `apps/ng-desktop/tests/desktop_backend.rs` (serverless P2P onboarding, loopback sync between two `DesktopBackend` instances, `AppState::shutdown()` closing both `DesktopApprovalBridge` & `P2pNode`, `mcp_installer` non-destructive JSON/TOML merge + `.bak` backup in `TempDir`, starter template creation, and 1-click Time Machine undo restoring broken AI edits safely)**
-- [ ] **Step 2: Run `cargo test -p ng-desktop --test desktop_backend` (Expected: FAIL)**
-- [ ] **Step 3: Implement `DesktopBackend` P2P routing, `mcp_installer.rs`, `templates.rs`, `tauri_commands.rs`, and `main.rs`**
-- [ ] **Step 4: Run `cargo test -p ng-desktop --test desktop_backend` (Expected: PASS)**
-- [ ] **Step 5: Commit (`feat(ng-desktop): add embedded P2pNode, 1-click MCP installer, templates and Time Machine IPC`)**
+- [x] **Step 1: Add failing tests in `apps/ng-desktop/tests/desktop_backend.rs` (serverless P2P onboarding, loopback sync between two `DesktopBackend` instances, `AppState::shutdown()` closing both `DesktopApprovalBridge` & `P2pNode`, `mcp_installer` non-destructive JSON/TOML merge + `.bak` backup in `TempDir`, starter template creation, and 1-click Time Machine undo restoring broken AI edits safely)**
+- [x] **Step 2: Run `cargo test -p ng-desktop --test desktop_backend` (Expected: FAIL)**
+- [x] **Step 3: Implement `DesktopBackend` P2P routing, `mcp_installer.rs`, `templates.rs`, `tauri_commands.rs`, and `main.rs`**
+- [x] **Step 4: Run `cargo test -p ng-desktop --test desktop_backend` (Expected: PASS)**
+- [x] **Step 5: Commit (`feat(ng-desktop): add embedded P2pNode, 1-click MCP installer, templates and Time Machine IPC`)**
 
 ---
 

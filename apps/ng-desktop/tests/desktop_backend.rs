@@ -1408,3 +1408,211 @@ async fn server_url_enforces_https_for_non_loopback_unless_config_opts_in() {
         Err(DesktopBackendError::InvalidServerUrl(_))
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_desktop_backends_sync_without_server_and_shutdown_with_live_clone() {
+    let temp = TempDir::new().unwrap();
+    let (alice, _) = make_backend(temp.path().join("alice-state"));
+    let (bob, _) = make_backend(temp.path().join("bob-state"));
+    let alice = Arc::new(alice.with_p2p_loopback());
+    let bob = Arc::new(bob.with_p2p_loopback());
+    let alice_path = temp.path().join("alice");
+    let bob_path = temp.path().join("bob");
+    alice.init_identity_p2p().await.unwrap();
+    bob.init_identity_p2p().await.unwrap();
+    let repo = alice
+        .init_repo_p2p(&alice_path, "local team", default_full_policy())
+        .await
+        .unwrap();
+    let bundle = temp.path().join("bob.json");
+    bob.export_invite_bundle(Some(&bundle)).unwrap();
+    alice
+        .invite_member(
+            repo.repo_id,
+            &std::fs::read_to_string(&bundle).unwrap(),
+            Role::Member,
+        )
+        .await
+        .unwrap();
+    std::fs::write(alice_path.join("example.txt"), b"encrypted example").unwrap();
+    alice
+        .commit_and_push(
+            repo.repo_id,
+            "example",
+            "Alice",
+            "alice@example.test",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let ticket = alice.get_repo_p2p_ticket(repo.repo_id, None).await.unwrap();
+    bob.clone_repo_p2p(&ticket, &bob_path).await.unwrap();
+    assert_eq!(
+        std::fs::read(bob_path.join("example.txt")).unwrap(),
+        b"encrypted example"
+    );
+    assert_eq!(
+        bob.get_overview().await.unwrap().workspaces[0].sync_mode,
+        ng_core::RepoSyncMode::P2p
+    );
+    assert!(alice.server_url().unwrap().is_none());
+    assert!(bob.server_url().unwrap().is_none());
+    let unrelated_path = temp.path().join("unrelated");
+    let unrelated = bob
+        .init_repo_p2p(&unrelated_path, "unrelated", default_full_policy())
+        .await
+        .unwrap();
+    let unrelated_ticket = bob
+        .get_repo_p2p_ticket(unrelated.repo_id, None)
+        .await
+        .unwrap();
+    let mut unrelated_ticket = ng_p2p::PeerTicketPayload::decode(&unrelated_ticket).unwrap();
+    unrelated_ticket.addr = ng_p2p::PeerTicketPayload::decode(&ticket).unwrap().addr;
+    bob.add_p2p_peer(unrelated.repo_id, &unrelated_ticket.encode().unwrap())
+        .await
+        .unwrap();
+    assert!(bob
+        .sync_p2p_repo(unrelated.repo_id)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("denied"));
+    assert!(alice
+        .init_identity("http://127.0.0.1:1", None)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("separate profile"));
+    bob.send_channel_message(repo.repo_id, "genel", "sunucusuz selam")
+        .await
+        .unwrap();
+    let mut events = alice.subscribe_p2p_events().await.unwrap();
+    bob.sync_p2p_repo(repo.repo_id).await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(alice
+        .read_channel_messages(repo.repo_id, Some("genel"))
+        .await
+        .unwrap()
+        .iter()
+        .any(|m| m.message == "sunucusuz selam"));
+    // Bob publishes an independent worktree edit. Alice keeps the peer ref
+    // separate until an explicit, safe pull advances her working tree.
+    std::fs::write(bob_path.join("reply.txt"), b"from Bob").unwrap();
+    bob.commit_and_push(repo.repo_id, "reply", "Bob", "bob@example.test", None, None)
+        .await
+        .unwrap();
+    let fetch = alice.fetch_repo(repo.repo_id).await.unwrap();
+    let bob_ref = fetch
+        .remote_refs
+        .iter()
+        .find(|name| {
+            name.starts_with("refs/remotes/p2p/")
+                && alice
+                    .get_commit_history(repo.repo_id, Some(name), 1)
+                    .is_ok_and(|log| {
+                        log.first()
+                            .is_some_and(|commit| commit.message_summary == "reply")
+                    })
+        })
+        .expect("Bob's verified remote ref");
+    alice
+        .pull_repo_ref(repo.repo_id, Some(bob_ref))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(alice_path.join("reply.txt")).unwrap(),
+        b"from Bob"
+    );
+    assert!(
+        alice
+            .get_crypto_proof_for_repo(repo.repo_id, None)
+            .await
+            .unwrap()
+            .verified
+    );
+
+    let bridge = Arc::new(DesktopApprovalBridge::start(alice.data_dir()).unwrap());
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let state = ng_desktop::AppState::new(Arc::clone(&alice), Arc::clone(&bridge), shutdown);
+    state.shutdown_async().await;
+    assert!(!alice.data_dir().join(DESKTOP_APPROVAL_FILE).exists());
+    assert!(alice.get_repo_p2p_ticket(repo.repo_id, None).await.is_err());
+    let probe_store = ng_p2p::P2pRepoStore::open(
+        &temp.path().join("probe"),
+        ng_p2p::PinningPolicy::open_with_quota(),
+    )
+    .await
+    .unwrap();
+    let probe = ng_p2p::P2pNode::start(ng_p2p::P2pNodeConfig::loopback(), probe_store)
+        .await
+        .unwrap();
+    let old_ticket = ng_p2p::PeerTicketPayload::decode(&ticket).unwrap();
+    assert!(!matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            probe.sync_repo_with_peer(&old_ticket)
+        )
+        .await,
+        Ok(Ok(()))
+    ));
+    probe.shutdown().await.unwrap();
+    bob.shutdown_p2p().await.unwrap();
+}
+
+#[test]
+fn offline_project_templates_preserve_existing_files() {
+    let temp = TempDir::new().unwrap();
+    let project = temp.path().join("web");
+    ng_desktop::templates::create_project_from_template(
+        &project,
+        ng_desktop::templates::StarterTemplate::WebStatic,
+    )
+    .unwrap();
+    assert!(project.join("index.html").is_file());
+    std::fs::write(project.join("index.html"), b"user work").unwrap();
+    assert!(ng_desktop::templates::create_project_from_template(
+        &project,
+        ng_desktop::templates::StarterTemplate::WebStatic
+    )
+    .is_err());
+    assert_eq!(
+        std::fs::read(project.join("index.html")).unwrap(),
+        b"user work"
+    );
+}
+
+#[tokio::test]
+async fn time_machine_previews_and_restores_tracked_ai_edits() {
+    let temp = TempDir::new().unwrap();
+    let (backend, _) = make_backend(temp.path().join("state"));
+    backend.init_identity_p2p().await.unwrap();
+    let path = temp.path().join("repo");
+    let repo = backend
+        .init_repo_p2p(&path, "undo", default_full_policy())
+        .await
+        .unwrap();
+    std::fs::write(path.join("app.txt"), "working\n").unwrap();
+    let (commit, _) =
+        create_worktree_commit(&path, "snapshot", "Tester", "test@example.test", None).unwrap();
+    std::fs::write(path.join("app.txt"), "broken\n").unwrap();
+    let summary = backend.get_ai_change_summary(repo.repo_id).unwrap();
+    assert_eq!(summary.modified, vec!["app.txt"]);
+    backend
+        .restore_time_machine_commit(repo.repo_id, &commit)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(path.join("app.txt")).unwrap(),
+        "working\n"
+    );
+    let git_repo = gix::open(&path).unwrap();
+    let refs = git_repo.references().unwrap();
+    assert_eq!(refs.prefixed("refs/netground/undo/").unwrap().count(), 1);
+    backend.shutdown_p2p().await.unwrap();
+}

@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gix::ObjectId;
+
+mod p2p;
+mod worktree_tools;
 use ng_core::{
     load_repo_state, CoreError, HumanApprovalGate, LocalRepoState, LocalStore, MemberInviteBundle,
     NetgroundClient, RepoInfo, RepoPolicyPatch, SecretVault,
@@ -27,9 +30,12 @@ use ng_vcs::{
     verify_and_decrypt_manifest, CommitSummary, FileContentView, ManifestPayload,
     RepoWorktreeStatus, ShortHashResolution, TreeFileEntry, VcsError,
 };
+use p2p::is_p2p;
+pub use p2p::{DesktopEquivocation, DesktopP2pStatus, DesktopPeerView};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
+pub use worktree_tools::{AiChangeSummary, TimeMachineResult};
 use zeroize::Zeroizing;
 
 const CONFIG_FILE_NAME: &str = "config.json";
@@ -57,6 +63,10 @@ pub const DEFAULT_CHANNELS: &[&str] = &["genel", "duyurular", "sistem-olaylari"]
 pub enum DesktopBackendError {
     #[error(transparent)]
     Core(#[from] CoreError),
+    #[error(transparent)]
+    P2p(#[from] ng_p2p::P2pError),
+    #[error("background operation failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
     #[error(transparent)]
     Crypto(#[from] CryptoError),
     #[error(transparent)]
@@ -102,6 +112,7 @@ pub struct WorkspaceItem {
     pub social_history_policy: String,
     pub code_history_policy: String,
     pub has_uncommitted_changes: bool,
+    pub sync_mode: ng_core::RepoSyncMode,
     pub channels: Vec<String>,
 }
 
@@ -187,7 +198,7 @@ pub struct PushReceiptView {
     pub epoch: u64,
     pub manifest_seq: u64,
     pub state_root_fingerprint: String,
-    pub uploaded_chunks: usize,
+    pub uploaded_chunks: Option<usize>,
     pub ping_seq: Option<u64>,
 }
 
@@ -197,6 +208,7 @@ pub struct CommitAndPushResult {
     pub commit_oid: String,
     pub changed_files_count: u32,
     pub receipt: PushReceiptView,
+    pub warnings: Vec<String>,
 }
 
 /// Serializable summary returned after fetching remote state.
@@ -206,6 +218,8 @@ pub struct FetchView {
     pub epoch: u64,
     pub manifest_seq: Option<u64>,
     pub new_social_events: usize,
+    pub remote_refs: Vec<String>,
+    pub warnings: Vec<String>,
     pub state_root_fingerprint: Option<String>,
 }
 
@@ -285,6 +299,8 @@ pub struct DesktopBackend {
     vault: Arc<dyn SecretVault>,
     approval_gate: Arc<dyn HumanApprovalGate>,
     approval_bridge: Option<Arc<DesktopApprovalBridge>>,
+    p2p: p2p::DesktopP2p,
+    worktree_write: tokio::sync::Mutex<()>,
 }
 
 impl DesktopBackend {
@@ -299,6 +315,8 @@ impl DesktopBackend {
             vault,
             approval_gate,
             approval_bridge: None,
+            p2p: p2p::DesktopP2p::default(),
+            worktree_write: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -369,6 +387,14 @@ impl DesktopBackend {
         server_url: &str,
         invite_code: Option<&str>,
     ) -> Result<IdentityOverview, DesktopBackendError> {
+        let _guard = self.p2p.operations.lock().await;
+        if LocalStore::new(&self.data_dir)
+            .list_repos()?
+            .iter()
+            .any(|repo| repo.sync_mode == ng_core::RepoSyncMode::P2p)
+        {
+            return Err(DesktopBackendError::InvalidArgument("use a separate profile to create a new identity while P2P repositories are tracked".into()));
+        }
         let (normalized, persist_allow) = resolve_server_url_for_write(&self.data_dir, server_url)?;
         let client = self.build_client(&normalized, persist_allow)?;
         let (bundle, _root) = client.init_identity(invite_code).await?;
@@ -588,6 +614,7 @@ impl DesktopBackend {
         paths: Option<&[String]>,
         ping_message: Option<String>,
     ) -> Result<CommitAndPushResult, DesktopBackendError> {
+        let _worktree = self.worktree_write.lock().await;
         let repo_path = self.resolve_repo_path(repo_id)?;
         let status = inspect_repo_status(&repo_path)?;
         let is_dirty = is_status_dirty(&status);
@@ -597,6 +624,18 @@ impl DesktopBackend {
             ));
         }
 
+        if is_p2p(&repo_path)? {
+            return self
+                .commit_and_push_p2p(
+                    &repo_path,
+                    commit_message,
+                    author_name,
+                    author_email,
+                    paths,
+                    ping_message,
+                )
+                .await;
+        }
         let client = self.build_authenticated_client().await?;
         let preapproved_epoch = client
             .preflight_push(&repo_path, ping_message.as_deref())
@@ -619,15 +658,19 @@ impl DesktopBackend {
                 epoch: receipt.epoch,
                 manifest_seq: receipt.manifest_seq,
                 state_root_fingerprint: receipt.state_root_fingerprint,
-                uploaded_chunks: receipt.uploaded_chunks,
+                uploaded_chunks: Some(receipt.uploaded_chunks),
                 ping_seq: receipt.ping_seq,
             },
+            warnings: Vec::new(),
         })
     }
 
     /// Fetch and cryptographically verify remote epochs, manifest, packs, and social feed.
     pub async fn fetch_repo(&self, repo_id: Uuid) -> Result<FetchView, DesktopBackendError> {
         let repo_path = self.resolve_repo_path(repo_id)?;
+        if is_p2p(&repo_path)? {
+            return self.fetch_p2p(&repo_path).await;
+        }
         let client = self.build_authenticated_client().await?;
         let summary = client.fetch(&repo_path).await?;
         Ok(fetch_view_from_summary(summary))
@@ -635,7 +678,24 @@ impl DesktopBackend {
 
     /// Fetch remote updates and check out the default branch into the local working tree.
     pub async fn pull_repo(&self, repo_id: Uuid) -> Result<PullView, DesktopBackendError> {
+        self.pull_repo_ref(repo_id, None).await
+    }
+
+    pub async fn pull_repo_ref(
+        &self,
+        repo_id: Uuid,
+        remote_ref: Option<&str>,
+    ) -> Result<PullView, DesktopBackendError> {
+        let _worktree = self.worktree_write.lock().await;
         let repo_path = self.resolve_repo_path(repo_id)?;
+        if is_p2p(&repo_path)? {
+            return self.pull_p2p(&repo_path, remote_ref).await;
+        }
+        if remote_ref.is_some() {
+            return Err(DesktopBackendError::InvalidArgument(
+                "explicit remote refs are available for P2P repositories".into(),
+            ));
+        }
         let client = self.build_authenticated_client().await?;
         let summary = client.pull(&repo_path).await?;
         Ok(pull_view_from_summary(summary))
@@ -647,8 +707,7 @@ impl DesktopBackend {
         repo_id: Uuid,
     ) -> Result<Vec<ChannelInfo>, DesktopBackendError> {
         let repo_path = self.resolve_repo_path(repo_id)?;
-        let client = self.build_offline_client();
-        let items = client.read_feed(&repo_path).await?;
+        let items = self.feed_for_path(&repo_path).await?;
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for &default_name in DEFAULT_CHANNELS {
             counts.insert(default_name.to_owned(), 0);
@@ -693,8 +752,7 @@ impl DesktopBackend {
             Some(raw) => Some(normalize_channel_name(raw)?),
             None => None,
         };
-        let client = self.build_offline_client();
-        let items = client.read_feed(&repo_path).await?;
+        let items = self.feed_for_path(&repo_path).await?;
         let mut views = Vec::with_capacity(items.len());
 
         for item in items {
@@ -783,6 +841,17 @@ impl DesktopBackend {
         }
         let repo_path = self.resolve_repo_path(repo_id)?;
         let encoded = format!("[#{normalized}] {message}");
+        if is_p2p(&repo_path)? {
+            return self
+                .send_p2p_event(
+                    &repo_path,
+                    SocialEventKind::ChatNote {
+                        message: encoded,
+                        mentions: vec![],
+                    },
+                )
+                .await;
+        }
         let client = self.build_authenticated_client().await?;
         Ok(client.send_chat_note(&repo_path, &encoded).await?)
     }
@@ -800,6 +869,22 @@ impl DesktopBackend {
             ));
         }
         let repo_path = self.resolve_repo_path(repo_id)?;
+        if is_p2p(&repo_path)? {
+            let kind = if let Some(commit_oid) = commit_oid {
+                SocialEventKind::CommitPing {
+                    message: message.to_owned(),
+                    commit_oid,
+                    changed_files_count: 0,
+                    mentions: vec![],
+                }
+            } else {
+                SocialEventKind::ChatNote {
+                    message: message.to_owned(),
+                    mentions: vec![],
+                }
+            };
+            return self.send_p2p_event(&repo_path, kind).await;
+        }
         let client = self.build_authenticated_client().await?;
         Ok(client.send_ping(&repo_path, message, commit_oid).await?)
     }
@@ -829,6 +914,21 @@ impl DesktopBackend {
             ));
         }
         let repo_path = self.resolve_repo_path(repo_id)?;
+        if is_p2p(&repo_path)? {
+            return self
+                .send_p2p_event(
+                    &repo_path,
+                    SocialEventKind::ReviewComment {
+                        commit_oid,
+                        file_path,
+                        start_line,
+                        end_line,
+                        body,
+                        status,
+                    },
+                )
+                .await;
+        }
         let client = self.build_authenticated_client().await?;
         Ok(client
             .send_review_comment(
@@ -1005,6 +1105,9 @@ impl DesktopBackend {
     ) -> Result<Vec<SnapshotView>, DesktopBackendError> {
         let repo_path = self.resolve_repo_path(repo_id)?;
         let state = load_repo_state(&repo_path)?;
+        if state.sync_mode == ng_core::RepoSyncMode::P2p {
+            return Ok(Vec::new());
+        }
         let client = self.build_authenticated_client().await?;
         let records = client.list_server_snapshots(&repo_path).await?;
         let vcs_keys = self.unwrap_vcs_keys_if_available(&state.epochs)?;
@@ -1026,6 +1129,11 @@ impl DesktopBackend {
             ));
         }
         let repo_path = self.resolve_repo_path(repo_id)?;
+        if is_p2p(&repo_path)? {
+            return Err(DesktopBackendError::InvalidArgument(
+                "P2P repositories use cold backup exports".into(),
+            ));
+        }
         let client = self.build_authenticated_client().await?;
         let record = client.create_server_snapshot(&repo_path, label).await?;
         Ok(SnapshotView {
@@ -1043,6 +1151,9 @@ impl DesktopBackend {
         out_file: &Path,
     ) -> Result<BackupExportView, DesktopBackendError> {
         let repo_path = self.resolve_repo_path(repo_id)?;
+        if is_p2p(&repo_path)? {
+            return self.export_p2p_backup(&repo_path, out_file).await;
+        }
         let client = self.build_authenticated_client().await?;
         let summary = client.export_cold_backup(&repo_path, out_file).await?;
         Ok(BackupExportView {
@@ -1065,6 +1176,17 @@ impl DesktopBackend {
         dest_dir: &Path,
     ) -> Result<RestoredRepoView, DesktopBackendError> {
         let recovery_kit_bytes = Zeroizing::new(std::fs::read(recovery_kit_path)?);
+        use std::io::Read as _;
+        let mut header = [0; 8];
+        if std::fs::File::open(backup_file)?
+            .read_exact(&mut header)
+            .is_ok()
+            && &header == ng_core::backup::COLD_BACKUP_V2_MAGIC
+        {
+            return self
+                .restore_p2p_backup(backup_file, dest_dir, &recovery_kit_bytes, passphrase)
+                .await;
+        }
         let client = self.build_offline_client();
         let restored = client
             .restore_cold_backup_with_gate(backup_file, &recovery_kit_bytes, passphrase, dest_dir)
@@ -1093,8 +1215,14 @@ impl DesktopBackend {
         patch: RepoPolicyPatch,
     ) -> Result<RepoPolicyView, DesktopBackendError> {
         let repo_path = self.resolve_repo_path(repo_id)?;
-        let client = self.build_authenticated_client().await?;
-        let (epoch, applied) = client.update_repo_policy_patch(&repo_path, patch).await?;
+        let (epoch, applied) = if is_p2p(&repo_path)? {
+            self.update_p2p_policy(&repo_path, patch).await?
+        } else {
+            self.build_authenticated_client()
+                .await?
+                .update_repo_policy_patch(&repo_path, patch)
+                .await?
+        };
         Ok(RepoPolicyView {
             epoch,
             social_history: format_social_policy(applied.social_history).to_owned(),
@@ -1112,6 +1240,9 @@ impl DesktopBackend {
     ) -> Result<u64, DesktopBackendError> {
         let repo_path = self.resolve_repo_path(repo_id)?;
         let bundle: MemberInviteBundle = serde_json::from_str(invite_json)?;
+        if is_p2p(&repo_path)? {
+            return self.invite_p2p(&repo_path, &bundle, role).await;
+        }
         let client = self.build_authenticated_client().await?;
         Ok(client.invite_member(&repo_path, &bundle, role).await?)
     }
@@ -1124,6 +1255,9 @@ impl DesktopBackend {
     ) -> Result<u64, DesktopBackendError> {
         let target_hash = parse_hex_32(pubkey_hash_hex)?;
         let repo_path = self.resolve_repo_path(repo_id)?;
+        if is_p2p(&repo_path)? {
+            return self.revoke_p2p(&repo_path, target_hash).await;
+        }
         let client = self.build_authenticated_client().await?;
         Ok(client.revoke_member(&repo_path, target_hash).await?)
     }
@@ -1203,17 +1337,23 @@ impl DesktopBackend {
         } else {
             default_channel_names()
         };
-        Ok(workspace_item_from_info(
-            info,
-            has_uncommitted_changes,
-            channels,
-        ))
+        let mut item = workspace_item_from_info(info, has_uncommitted_changes, channels);
+        let state = load_repo_state(repo_path)?;
+        item.sync_mode = state.sync_mode;
+        if item.sync_mode == ng_core::RepoSyncMode::P2p {
+            item.epoch = state.current_epoch()?.epoch;
+            item.manifest_seq = state
+                .latest_manifest
+                .as_ref()
+                .map_or(0, |manifest| manifest.seq);
+        }
+        Ok(item)
     }
 
     async fn discover_channels_cached(&self, repo_path: &Path) -> Vec<String> {
         let mut names = default_channel_names();
         let mut seen: BTreeSet<String> = names.iter().cloned().collect();
-        if let Ok(items) = self.build_offline_client().read_feed(repo_path).await {
+        if let Ok(items) = self.feed_for_path(repo_path).await {
             let mut extras = BTreeSet::new();
             for item in items {
                 if let SocialEventKind::ChatNote { message, .. }
@@ -1573,6 +1713,7 @@ fn workspace_item_from_info(
         social_history_policy: format_social_policy(info.policy.social_history).to_owned(),
         code_history_policy: format_code_policy(info.policy.code_history).to_owned(),
         has_uncommitted_changes,
+        sync_mode: ng_core::RepoSyncMode::Server,
         channels,
     }
 }
@@ -1583,6 +1724,8 @@ fn fetch_view_from_summary(summary: ng_core::FetchSummary) -> FetchView {
         epoch: summary.epoch,
         manifest_seq: summary.manifest_seq,
         new_social_events: summary.new_social_events,
+        remote_refs: Vec::new(),
+        warnings: Vec::new(),
         state_root_fingerprint: summary.state_root_fingerprint,
     }
 }

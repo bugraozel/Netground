@@ -259,7 +259,8 @@ async fn run_ws_signal_supervisor(
                     .list_repos()
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|entry| entry.local_path.join(".netground").join("repo.bin").exists())
+                    .filter(|entry| entry.sync_mode == ng_core::RepoSyncMode::Server
+                        && entry.local_path.join(".netground").join("repo.bin").exists())
                     .map(|entry| entry.repo_id)
                     .collect();
 
@@ -312,7 +313,27 @@ fn main() {
             );
 
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let state = AppState::new(backend, Arc::clone(&bridge), shutdown_tx);
+            let state = AppState::new(Arc::clone(&backend), Arc::clone(&bridge), shutdown_tx);
+            let app_handle = app.handle().clone();
+            let mut events = backend.p2p_events();
+            state.register_background_task(tauri::async_runtime::spawn(async move {
+                loop {
+                    let event = match events.recv().await {
+                        Ok(event) => event,
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => break,
+                    };
+                    let (repo_id, kind) = match event {
+                        ng_p2p::P2pEvent::Announcement(hint) => (hint.repo_id(), "p2p_hint"),
+                        ng_p2p::P2pEvent::Stored { repo_id } => (repo_id, "p2p_updated"),
+                        ng_p2p::P2pEvent::Quarantined { repo_id } => (repo_id, "p2p_quarantined"),
+                    };
+                    let _ = app_handle.emit(
+                        EVENT_REPO_SIGNAL,
+                        serde_json::json!({"repo_id": repo_id, "kind": kind}),
+                    );
+                }
+            }));
 
             let forwarder_handle = tauri::async_runtime::spawn(run_approval_forwarder(
                 app.handle().clone(),
@@ -373,6 +394,20 @@ fn main() {
             tauri_commands::resolve_approval,
             tauri_commands::ai_build_context_preview,
             tauri_commands::ai_run_assistant,
+            tauri_commands::init_identity_p2p,
+            tauri_commands::init_repo_p2p,
+            tauri_commands::clone_repo_p2p,
+            tauri_commands::get_p2p_status,
+            tauri_commands::get_repo_p2p_ticket,
+            tauri_commands::add_p2p_peer,
+            tauri_commands::remove_p2p_peer,
+            tauri_commands::sync_p2p_repo,
+            tauri_commands::list_p2p_equivocations,
+            tauri_commands::pick_folder_dialog,
+            tauri_commands::create_project_from_template,
+            tauri_commands::detect_and_install_mcp_client,
+            tauri_commands::restore_time_machine_commit,
+            tauri_commands::get_ai_change_summary,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Netground desktop application");
@@ -380,7 +415,7 @@ fn main() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             if let Some(state) = app_handle.try_state::<AppState>() {
-                state.shutdown();
+                tauri::async_runtime::block_on(state.shutdown_async());
             }
         }
     });

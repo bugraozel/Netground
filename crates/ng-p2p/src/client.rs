@@ -254,6 +254,27 @@ impl P2pClient {
         let mut s = self.refresh(p, Some(t)).await?;
         self.materialize(p, &mut s).await
     }
+    /// Decrypt current, non-quarantined stream heads for local verification UI.
+    pub async fn verified_heads(
+        &self,
+        path: &Path,
+    ) -> P2pResult<Vec<(SignedManifest, ManifestPayload)>> {
+        let state = self.refresh(path, None).await?;
+        let (keys, _) = self.keys(&state)?;
+        let mut result = Vec::new();
+        for (stream, item) in Self::heads(self.node.store(), &state).await? {
+            let epoch = state
+                .epochs
+                .get(item.manifest.epoch as usize)
+                .ok_or(P2pError::NotFound)?;
+            let payload =
+                verify_and_decrypt_manifest(&item.manifest, &keys, writer_key(epoch, stream)?)?;
+            result.push((item.manifest, payload));
+        }
+        result.sort_by_key(|(manifest, _)| (manifest.epoch, manifest.seq));
+        Ok(result)
+    }
+
     /// Materialize remote tracking refs solely from the local P2P store.
     pub async fn materialize_local(&self, p: &Path) -> P2pResult<Refs> {
         let mut s = self.refresh(p, None).await?;
@@ -339,6 +360,33 @@ impl P2pClient {
         }
         Err(invalid("epoch changed repeatedly"))
     }
+    /// Complete approval and membership checks before changing the worktree.
+    pub async fn prepare_and_push_local<T>(
+        &self,
+        path: &Path,
+        message: Option<String>,
+        prepare: impl FnOnce() -> P2pResult<T> + Send + 'static,
+    ) -> P2pResult<(T, u64)>
+    where
+        T: Send + 'static,
+    {
+        let _guard = self.writes.lock().await;
+        let state = self.refresh(path, None).await?;
+        self.authorize(
+            &state,
+            ApprovalAction::Push {
+                repo_name: state.repo_name.clone(),
+                message,
+            },
+        )
+        .await?;
+        let prepared = tokio::task::spawn_blocking(prepare)
+            .await
+            .map_err(|error| invalid(&format!("worktree operation failed: {error}")))??;
+        let seq = self.upload(path, &state, None, false).await?;
+        Ok((prepared, seq))
+    }
+
     async fn upload(
         &self,
         p: &Path,
@@ -521,6 +569,16 @@ impl P2pClient {
         Err(invalid("epoch changed repeatedly"))
     }
     pub async fn read_feed(&self, p: &Path) -> P2pResult<Vec<SocialEventPayload>> {
+        Ok(self
+            .read_verified_feed(p)
+            .await?
+            .into_iter()
+            .map(|item| item.payload)
+            .collect())
+    }
+
+    /// Return the signed metadata alongside each decrypted, non-quarantined event.
+    pub async fn read_verified_feed(&self, p: &Path) -> P2pResult<Vec<ng_core::DecryptedFeedItem>> {
         let s = self.refresh(p, None).await?;
         let (_, keys) = self.keys(&s)?;
         let mut sorted = BTreeMap::new();
@@ -542,7 +600,16 @@ impl P2pClient {
                     )?,
                     e.prev_event_hash,
                 )? {
-                    sorted.insert((item.created_at_unix, stream, e.seq), item);
+                    sorted.insert(
+                        (item.created_at_unix, stream, e.seq),
+                        ng_core::DecryptedFeedItem {
+                            seq: e.seq,
+                            epoch: e.epoch,
+                            event_hash: e.event_hash(),
+                            author_pubkey_hash: e.author_pubkey_hash,
+                            payload: item,
+                        },
+                    );
                 }
             }
         }
@@ -566,14 +633,28 @@ impl P2pClient {
     ) -> P2pResult<u64> {
         self.rotate(p, Change::Invite(invite, role, grant_social_history))
             .await
+            .map(|(epoch, _)| epoch)
     }
     pub async fn revoke_member(&self, p: &Path, hash: Hash) -> P2pResult<u64> {
-        self.rotate(p, Change::Revoke(hash)).await
+        self.rotate(p, Change::Revoke(hash))
+            .await
+            .map(|(epoch, _)| epoch)
     }
     pub async fn update_repo_policy(&self, p: &Path, policy: RepoPolicy) -> P2pResult<u64> {
-        self.rotate(p, Change::Policy(policy)).await
+        self.rotate(p, Change::Policy(policy))
+            .await
+            .map(|(epoch, _)| epoch)
     }
-    async fn rotate(&self, p: &Path, change: Change<'_>) -> P2pResult<u64> {
+
+    pub async fn update_repo_policy_patch(
+        &self,
+        path: &Path,
+        patch: ng_core::RepoPolicyPatch,
+    ) -> P2pResult<(u64, RepoPolicy)> {
+        self.rotate(path, Change::PolicyPatch(patch)).await
+    }
+
+    async fn rotate(&self, p: &Path, change: Change<'_>) -> P2pResult<(u64, RepoPolicy)> {
         let _guard = self.writes.lock().await;
         let mut s = self.refresh(p, None).await?;
         let old = s.current_epoch()?;
@@ -608,6 +689,13 @@ impl P2pClient {
             Change::Policy(new) => {
                 policy = new;
                 format!("update policy to {new:?}")
+            }
+            Change::PolicyPatch(patch) => {
+                policy = patch.apply(old.policy);
+                if old.policy == policy {
+                    return Ok((old.epoch, old.policy));
+                }
+                format!("update policy to {policy:?}")
             }
         };
         self.authorize(
@@ -677,13 +765,14 @@ impl P2pClient {
         if fresh {
             self.upload(p, &s, None, true).await?;
         }
-        Ok(s.current_epoch()?.epoch)
+        Ok((s.current_epoch()?.epoch, policy))
     }
 }
 enum Change<'a> {
     Invite(&'a MemberInviteBundle, Role, bool),
     Revoke(Hash),
     Policy(RepoPolicy),
+    PolicyPatch(ng_core::RepoPolicyPatch),
 }
 
 /// A merge must not reintroduce an independent pre-reset parent.

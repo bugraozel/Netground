@@ -61,6 +61,22 @@ export const COMMANDS = Object.freeze({
   // AI Review & Drafting Assistant
   AI_BUILD_CONTEXT_PREVIEW: "ai_build_context_preview",
   AI_RUN_ASSISTANT: "ai_run_assistant",
+
+  // P2P & local project tools
+  INIT_IDENTITY_P2P: "init_identity_p2p",
+  INIT_REPO_P2P: "init_repo_p2p",
+  CLONE_REPO_P2P: "clone_repo_p2p",
+  GET_P2P_STATUS: "get_p2p_status",
+  GET_REPO_P2P_TICKET: "get_repo_p2p_ticket",
+  ADD_P2P_PEER: "add_p2p_peer",
+  REMOVE_P2P_PEER: "remove_p2p_peer",
+  SYNC_P2P_REPO: "sync_p2p_repo",
+  LIST_P2P_EQUIVOCATIONS: "list_p2p_equivocations",
+  PICK_FOLDER_DIALOG: "pick_folder_dialog",
+  CREATE_PROJECT_FROM_TEMPLATE: "create_project_from_template",
+  DETECT_AND_INSTALL_MCP_CLIENT: "detect_and_install_mcp_client",
+  RESTORE_TIME_MACHINE_COMMIT: "restore_time_machine_commit",
+  GET_AI_CHANGE_SUMMARY: "get_ai_change_summary",
 });
 
 export const EVENTS = Object.freeze({
@@ -202,8 +218,8 @@ export function fetchRepo(repoId) {
   return invokeCommand(COMMANDS.FETCH_REPO, { repoId });
 }
 
-export function pullRepo(repoId) {
-  return invokeCommand(COMMANDS.PULL_REPO, { repoId });
+export function pullRepo(repoId, remoteRef = null) {
+  return invokeCommand(COMMANDS.PULL_REPO, { repoId, remoteRef });
 }
 
 // --- Encrypted Channels & Chat-Code Bridge ---
@@ -348,4 +364,59 @@ export function aiRunAssistant({
     mode,
     prompt,
   });
+}
+export function initIdentityP2p() {
+  return invokeCommand(COMMANDS.INIT_IDENTITY_P2P, {});
+}
+
+export function initRepoP2p(path, repoName, policy) {
+  return invokeCommand(COMMANDS.INIT_REPO_P2P, { path, repoName, policy });
+}
+
+export function cloneRepoP2p(ticket, destPath) {
+  return invokeCommand(COMMANDS.CLONE_REPO_P2P, { ticket, destPath });
+}
+
+export function getP2pStatus(repoId) {
+  return invokeCommand(COMMANDS.GET_P2P_STATUS, { repoId });
+}
+
+export function getRepoP2pTicket(repoId, peerNodeId = null) {
+  return invokeCommand(COMMANDS.GET_REPO_P2P_TICKET, { repoId, peerNodeId });
+}
+
+export function addP2pPeer(repoId, ticket) {
+  return invokeCommand(COMMANDS.ADD_P2P_PEER, { repoId, ticket });
+}
+
+export function removeP2pPeer(repoId, nodeId) {
+  return invokeCommand(COMMANDS.REMOVE_P2P_PEER, { repoId, nodeId });
+}
+
+export function syncP2pRepo(repoId) {
+  return invokeCommand(COMMANDS.SYNC_P2P_REPO, { repoId });
+}
+
+export function listP2pEquivocations(repoId) {
+  return invokeCommand(COMMANDS.LIST_P2P_EQUIVOCATIONS, { repoId });
+}
+
+export function pickFolderDialog() {
+  return invokeCommand(COMMANDS.PICK_FOLDER_DIALOG, {});
+}
+
+export function createProjectFromTemplate(path, template) {
+  return invokeCommand(COMMANDS.CREATE_PROJECT_FROM_TEMPLATE, { path, template });
+}
+
+export function detectAndInstallMcpClient(client, ngBinaryPath = null) {
+  return invokeCommand(COMMANDS.DETECT_AND_INSTALL_MCP_CLIENT, { client, ngBinaryPath });
+}
+
+export function restoreTimeMachineCommit(repoId, commitOid) {
+  return invokeCommand(COMMANDS.RESTORE_TIME_MACHINE_COMMIT, { repoId, commitOid });
+}
+
+export function getAiChangeSummary(repoId) {
+  return invokeCommand(COMMANDS.GET_AI_CHANGE_SUMMARY, { repoId });
 }

@@ -24,6 +24,11 @@ ng-social = { workspace = true }
 ng-sync = { workspace = true }
 ng-core = { workspace = true }
 ng-mcp = { workspace = true }
+ng-p2p = { workspace = true }
+tempfile = { workspace = true }
+toml_edit = "0.25"
+rfd = "0.17"
+postcard = { workspace = true }
 gix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -38,4 +43,3 @@ zeroize = { workspace = true }
 axum = { workspace = true }
 ng-server = { workspace = true }
 sqlx = { workspace = true }
-tempfile = { workspace = true }

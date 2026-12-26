@@ -10,7 +10,10 @@ use iroh::{
 };
 use iroh_gossip::{Event, Gossip, GossipSender, TopicId};
 use serde::{de::DeserializeOwned, Serialize};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use tokio::{
     sync::{broadcast, RwLock, Semaphore},
     task::JoinHandle,
@@ -115,6 +118,7 @@ struct Service {
     events: broadcast::Sender<P2pEvent>,
     topics: Arc<RwLock<HashMap<Uuid, Topic>>>,
     slots: Arc<Semaphore>,
+    inbound_repos: Option<Arc<RwLock<HashSet<Uuid>>>>,
 }
 impl std::fmt::Debug for Service {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -146,6 +150,18 @@ impl Service {
     async fn handle(&self, q: P2pRequest) -> P2pResult<P2pResponse> {
         use P2pResponse as R;
         let db = &self.store;
+        let requested_repo = match &q {
+            P2pRequest::GetRepoSummary { repo_id }
+            | P2pRequest::FetchId { repo_id, .. }
+            | P2pRequest::Has { repo_id, .. }
+            | P2pRequest::FetchRecord { repo_id, .. } => *repo_id,
+            P2pRequest::Push(record) => record.repo_id(),
+        };
+        if let Some(repos) = &self.inbound_repos {
+            if !repos.read().await.contains(&requested_repo) {
+                return Err(P2pError::Denied);
+            }
+        }
         match &q {
             P2pRequest::GetRepoSummary { repo_id }
             | P2pRequest::FetchId { repo_id, .. }
@@ -251,6 +267,26 @@ impl P2pNode {
         port: u16,
         no_relay: bool,
     ) -> P2pResult<Self> {
+        Self::start_with_inbound(config, store, port, no_relay, None).await
+    }
+
+    /// Only serve registered repositories on the network. Local repository creation
+    /// and outbound cloning keep the store's separate admission policy.
+    pub async fn start_restricted(
+        config: P2pNodeConfig,
+        store: P2pRepoStore,
+        repos: HashSet<Uuid>,
+    ) -> P2pResult<Self> {
+        Self::start_with_inbound(config, store, 0, false, Some(repos)).await
+    }
+
+    async fn start_with_inbound(
+        config: P2pNodeConfig,
+        store: P2pRepoStore,
+        port: u16,
+        no_relay: bool,
+        inbound: Option<HashSet<Uuid>>,
+    ) -> P2pResult<Self> {
         let lookup = MemoryLookup::new();
         let mut builder = if config.loopback_only {
             Endpoint::builder(presets::Minimal)
@@ -293,6 +329,7 @@ impl P2pNode {
             events: broadcast::channel(128).0,
             topics: Default::default(),
             slots: Arc::new(Semaphore::new(8)),
+            inbound_repos: inbound.map(|repos| Arc::new(RwLock::new(repos))),
         };
         let router = Router::builder(endpoint)
             .accept(NETGROUND_P2P_ALPN, service.clone())
@@ -354,7 +391,48 @@ impl P2pNode {
             epoch0_hash,
         })
     }
+    pub async fn register_inbound_repo(&self, id: Uuid) -> P2pResult<()> {
+        if self.store().count(id).await? == 0 {
+            return Err(P2pError::NotFound);
+        }
+        if let Some(repos) = &self.service.inbound_repos {
+            repos.write().await.insert(id);
+        }
+        Ok(())
+    }
+
+    /// Subscribe and start joining known peers without waiting for an online peer.
+    pub async fn watch_repo_topic(&self, id: Uuid, peers: &[EndpointAddr]) -> P2pResult<()> {
+        let sender = self
+            .service
+            .topics
+            .read()
+            .await
+            .get(&id)
+            .map(|topic| topic.sender.clone());
+        if let Some(sender) = sender {
+            let ids = peers
+                .iter()
+                .map(|peer| {
+                    self.lookup.add_endpoint_info(peer.clone());
+                    peer.id
+                })
+                .collect();
+            return sender.join_peers(ids).await.map_err(network);
+        }
+        self.subscribe_repo_topic(id, peers, false).await
+    }
+
     pub async fn join_repo_topic(&self, id: Uuid, peers: &[EndpointAddr]) -> P2pResult<()> {
+        self.subscribe_repo_topic(id, peers, true).await
+    }
+
+    async fn subscribe_repo_topic(
+        &self,
+        id: Uuid,
+        peers: &[EndpointAddr],
+        wait: bool,
+    ) -> P2pResult<()> {
         let ids = peers
             .iter()
             .map(|peer| {
@@ -367,7 +445,7 @@ impl P2pNode {
             .subscribe(TopicId::from_bytes(repo_gossip_topic_id(id)), ids)
             .await
             .map_err(network)?;
-        if !peers.is_empty() {
+        if wait && !peers.is_empty() {
             timeout(RPC_TIMEOUT, topic.joined())
                 .await
                 .map_err(network)?

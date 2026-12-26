@@ -1029,7 +1029,10 @@ fn parse_tauri_commands(
                 continue;
             };
             let clean_type = param_type.trim();
-            if clean_type == "State" || clean_type.ends_with("::State") {
+            if matches!(
+                clean_type,
+                "State" | "tauri::State" | "Window" | "tauri::Window"
+            ) {
                 continue;
             }
             let clean_name = param_name.trim().trim_start_matches("mut ").trim();
@@ -1115,8 +1118,8 @@ fn bridge_commands_match_tauri_commands_and_handler_registration() {
     let bridge_cmds: BTreeSet<String> = key_to_cmd.values().cloned().collect();
     assert_eq!(
         bridge_cmds.len(),
-        40,
-        "expected 40 canonical bridge commands"
+        54,
+        "expected 54 canonical bridge commands"
     );
 
     let invoked_cmds: BTreeSet<String> = bridge_args.keys().cloned().collect();

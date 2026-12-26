@@ -1,0 +1,69 @@
+use std::{fs, path::Path};
+
+use ng_desktop::mcp_installer::{install_mcp_config, probe_approval_bridge};
+use ng_mcp::{DesktopApprovalBridge, McpClientKind};
+use serde_json::{json, Value};
+
+#[test]
+fn installs_json_and_toml_with_exact_backups_and_no_duplicate_entry() {
+    let root = tempfile::tempdir().unwrap();
+    let command = root.path().join("bin").join("ng");
+    let data_dir = root.path().join("state");
+    let json = r#"{"theme":"dark","mcpServers":{"other":{"command":"other-mcp"}}}"#;
+    let toml =
+        "# keep this comment\nmodel = 'my-model'\n\n[mcp_servers.other]\ncommand = 'other-mcp'\n";
+    for (client, original) in [
+        (McpClientKind::Claude, json),
+        (McpClientKind::Antigravity, json),
+        (McpClientKind::Codex, toml),
+    ] {
+        let config = root.path().join(client.agent_id());
+        fs::write(&config, original).unwrap();
+        let backup = install_mcp_config(client, &config, &command, &data_dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(backup.extension(), Some(std::ffi::OsStr::new("bak")));
+        assert_eq!(fs::read_to_string(backup).unwrap(), original);
+        let merged = fs::read_to_string(&config).unwrap();
+        assert!(merged.contains("other-mcp"));
+        assert!(merged.contains("--data-dir"));
+        if client == McpClientKind::Codex {
+            assert!(merged.contains("# keep this comment"));
+            assert!(merged.contains("my-model"));
+            let parsed = merged.parse::<toml_edit::DocumentMut>().unwrap();
+            assert_eq!(
+                parsed["mcp_servers"]["netground"]["command"].as_str(),
+                command.to_str()
+            );
+        } else {
+            let parsed = serde_json::from_str::<Value>(&merged).unwrap();
+            assert_eq!(parsed["theme"], "dark");
+            assert_eq!(parsed["mcpServers"]["netground"]["command"], json!(command));
+        }
+        assert!(install_mcp_config(client, &config, &command, &data_dir)
+            .unwrap()
+            .is_none());
+        assert_eq!(fs::read_to_string(&config).unwrap(), merged);
+    }
+}
+
+#[test]
+fn rejects_malformed_configs_without_replacing_or_backing_them_up() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    fs::write(&path, "[malformed").unwrap();
+    assert!(install_mcp_config(McpClientKind::Codex, &path, Path::new("ng"), root.path()).is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), "[malformed");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn approval_probe_checks_running_bridge_without_queuing_approvals() {
+    let root = tempfile::tempdir().unwrap();
+    assert!(!probe_approval_bridge(root.path()).await);
+    let bridge = DesktopApprovalBridge::start(root.path()).unwrap();
+    assert!(probe_approval_bridge(root.path()).await);
+    assert!(bridge.list_pending().is_empty());
+    bridge.teardown();
+    assert!(!probe_approval_bridge(root.path()).await);
+}

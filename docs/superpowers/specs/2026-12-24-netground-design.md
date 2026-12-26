@@ -284,10 +284,10 @@ Netground, kaynak kodu, commit geçmişini, kod inceleme / değişiklik istekler
 - **Faz 4A — Merkeziyetsiz PQC P2P Çekirdeği (`ng-p2p`, `iroh 1.7`) *(main dalına alındı, 699cdda)*:**
   - ML-KEM QUIC (`iroh 1.7`) + `iroh-gossip`, akışlı/sayfalı şifreli blob aktarımı (1 MiB üstü zarf/imza sorunsuz), `ciphertext_hash` içerik adresleme (rastgele nonce çakışmasız), `(author_pubkey_hash, device_id)` çoklu-cihaz sıralaması, `epoch0_hash` klon güven çapası, çevrimdışı üye iptali (`StaleEpoch`) ve karantina/çözüm akışı.
 
-- **Faz 4B — Çevrimdışı Kör VPS Tohum Düğümü (`ng-seed`) ve Çok-Yazarlı `.ngbak` v2 *(2026-12-26-phase4b-seed dalında tamamlandı)*:**
+- **Faz 4B — Çevrimdışı Kör VPS Tohum Düğümü (`ng-seed`) ve Çok-Yazarlı `.ngbak` v2 *(main dalına alındı, 9f57b55)*:**
   - Tek-binary kör VPS tohum düğümü (`Allowlist` varsayılan + kota) ve çok-yazarlı P2P geçmişini koruyan sürümlü `.ngbak` v2 soğuk yedek + `v1` okuma uyumu.
 
-- **Faz 4C — `ng-desktop` Tam Kapsamlı Platform Deneyimi (Yeni Başlayan / AI-Öncelikli + Uzman Modu) & Kapalı Beta *(SIRADAKİ)*:**
+- **Faz 4C — `ng-desktop` Tam Kapsamlı Platform Deneyimi (Yeni Başlayan / AI-Öncelikli + Uzman Modu) & Kapalı Beta *(Görev 6 tamamlandı, Görev 7 sırada)*:**
   - **Basit Mod ↔ Uzman Modu** geçişi, native klasör seçici + başlangıç şablonları (sıfır terminal).
   - **Tek Tıkla MCP Otomatik Bağlama Sihirbazı** (Claude / Codex / Antigravity config dosyalarını yedekleyerek otomatik yazma + canlı bağlantı testi) ve **AI Güvenlik Ağı / Zaman Makinesi (1-Tık Geri Al)**.
   - Sunucusuz P2P kurulumu, P2P Ağ & Seed Merkezi, çok-yazarlı dal/diff karşılaştırma, görsel çakışma çözücü ve karantina/iptal ekranları → hem yeni başlayanlarla hem ileri düzey geliştiricilerle kapalı beta.

@@ -233,6 +233,15 @@ impl P2pRepoStore {
         .await?;
         decode_epochs(rows)
     }
+    pub async fn social_count(&self, id: Uuid) -> P2pResult<usize> {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM journal WHERE repo=? AND kind='social'")
+                .bind(id)
+                .fetch_one(&self.db)
+                .await?;
+        usize::try_from(count).map_err(|_| invalid("social record count overflow"))
+    }
+
     pub async fn metadata_records(&self, id: Uuid) -> P2pResult<Vec<Record>> {
         sqlx::query_scalar::<_, Vec<u8>>(
             "SELECT data FROM journal WHERE repo=? AND kind IN ('manifest','social') ORDER BY idx",

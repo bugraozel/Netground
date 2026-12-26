@@ -2,7 +2,9 @@
 
 pub mod ai_assistant;
 pub mod backend;
+pub mod mcp_installer;
 pub mod tauri_commands;
+pub mod templates;
 
 pub use ai_assistant::{
     AiAssistant, AiContextFileSummary, AiContextPreview, AiEndpointConfig, AiProviderKind,

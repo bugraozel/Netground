@@ -77,7 +77,21 @@ impl AppState {
     ///
     /// Safe to invoke more than once.
     pub fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        if let Some(backend) = self.begin_shutdown() {
+            tauri::async_runtime::spawn(async move {
+                let _ = backend.shutdown_p2p().await;
+            });
+        }
+    }
+
+    pub async fn shutdown_async(&self) {
+        if let Some(backend) = self.begin_shutdown() {
+            let _ = backend.shutdown_p2p().await;
+        }
+    }
+
+    fn begin_shutdown(&self) -> Option<Arc<DesktopBackend>> {
+        self.shutdown_tx.send_replace(true);
 
         if let Ok(mut tasks) = self.background_tasks.lock() {
             for handle in tasks.drain(..) {
@@ -85,8 +99,7 @@ impl AppState {
             }
         }
 
-        let dropped_backend = self.backend.lock().ok().and_then(|mut guard| guard.take());
-        drop(dropped_backend);
+        let backend = self.backend.lock().ok().and_then(|mut guard| guard.take());
 
         let maybe_bridge = self
             .approval_bridge
@@ -96,6 +109,7 @@ impl AppState {
         if let Some(bridge) = maybe_bridge {
             bridge.teardown();
         }
+        backend
     }
 
     fn backend(&self) -> Result<Arc<DesktopBackend>, String> {
@@ -365,9 +379,10 @@ pub async fn get_crypto_proof(
     commit_oid: Option<String>,
 ) -> Result<CryptoProofView, String> {
     let backend = state.backend()?;
-    run_blocking(move || {
+    run_blocking_async(move || async move {
         backend
-            .get_crypto_proof(repo_id, commit_oid.as_deref())
+            .get_crypto_proof_for_repo(repo_id, commit_oid.as_deref())
+            .await
             .map_err(err_str)
     })
     .await
@@ -404,9 +419,19 @@ pub async fn fetch_repo(state: State<'_, AppState>, repo_id: Uuid) -> Result<Fet
 }
 
 #[tauri::command]
-pub async fn pull_repo(state: State<'_, AppState>, repo_id: Uuid) -> Result<PullView, String> {
+pub async fn pull_repo(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    remote_ref: Option<String>,
+) -> Result<PullView, String> {
     let backend = state.backend()?;
-    backend.pull_repo(repo_id).await.map_err(err_str)
+    run_blocking_async(move || async move {
+        backend
+            .pull_repo_ref(repo_id, remote_ref.as_deref())
+            .await
+            .map_err(err_str)
+    })
+    .await
 }
 
 // --- Encrypted Channels & Chat-Code Bridge ---
@@ -742,4 +767,186 @@ pub async fn ai_run_assistant(
     )
     .await
     .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn init_identity_p2p(state: State<'_, AppState>) -> Result<IdentityOverview, String> {
+    let backend = state.backend()?;
+    backend.init_identity_p2p().await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn init_repo_p2p(
+    state: State<'_, AppState>,
+    path: String,
+    repo_name: String,
+    policy: RepoPolicy,
+) -> Result<WorkspaceItem, String> {
+    let path = validate_non_empty_path(path, "path")?;
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .init_repo_p2p(&path, &repo_name, policy)
+            .await
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn clone_repo_p2p(
+    state: State<'_, AppState>,
+    ticket: String,
+    dest_path: String,
+) -> Result<WorkspaceItem, String> {
+    let path = validate_non_empty_path(dest_path, "dest_path")?;
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .clone_repo_p2p(&ticket, &path)
+            .await
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_p2p_status(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+) -> Result<crate::backend::DesktopP2pStatus, String> {
+    let backend = state.backend()?;
+    run_blocking_async(
+        move || async move { backend.get_p2p_status(repo_id).await.map_err(err_str) },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn get_repo_p2p_ticket(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    peer_node_id: Option<String>,
+) -> Result<String, String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .get_repo_p2p_ticket(repo_id, peer_node_id.as_deref())
+            .await
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn add_p2p_peer(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    ticket: String,
+) -> Result<crate::backend::DesktopP2pStatus, String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .add_p2p_peer(repo_id, &ticket)
+            .await
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn remove_p2p_peer(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    node_id: String,
+) -> Result<crate::backend::DesktopP2pStatus, String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .remove_p2p_peer(repo_id, &node_id)
+            .await
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sync_p2p_repo(state: State<'_, AppState>, repo_id: Uuid) -> Result<FetchView, String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move { backend.sync_p2p_repo(repo_id).await.map_err(err_str) })
+        .await
+}
+
+#[tauri::command]
+pub async fn list_p2p_equivocations(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+) -> Result<Vec<crate::backend::DesktopEquivocation>, String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .list_p2p_equivocations(repo_id)
+            .await
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn pick_folder_dialog(window: tauri::Window) -> Result<Option<PathBuf>, String> {
+    Ok(rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .pick_folder()
+        .await
+        .map(|folder| folder.path().to_owned()))
+}
+
+#[tauri::command]
+pub async fn create_project_from_template(
+    path: String,
+    template: crate::templates::StarterTemplate,
+) -> Result<PathBuf, String> {
+    let path = validate_non_empty_path(path, "path")?;
+    run_blocking(move || {
+        crate::templates::create_project_from_template(&path, template).map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn detect_and_install_mcp_client(
+    state: State<'_, AppState>,
+    client: McpClientKind,
+    ng_binary_path: Option<String>,
+) -> Result<crate::mcp_installer::McpInstallResult, String> {
+    let backend = state.backend()?;
+    let binary = ng_binary_path
+        .as_deref()
+        .filter(|raw| !raw.trim().is_empty())
+        .map(Path::new);
+    crate::mcp_installer::detect_and_install_mcp_client(client, binary, backend.data_dir())
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn restore_time_machine_commit(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    commit_oid: String,
+) -> Result<crate::backend::TimeMachineResult, String> {
+    let backend = state.backend()?;
+    backend
+        .restore_time_machine_commit(repo_id, &commit_oid)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn get_ai_change_summary(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+) -> Result<crate::backend::AiChangeSummary, String> {
+    let backend = state.backend()?;
+    run_blocking(move || backend.get_ai_change_summary(repo_id).map_err(err_str)).await
 }
