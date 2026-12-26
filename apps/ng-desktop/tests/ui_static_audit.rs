@@ -1,7 +1,7 @@
 //! Static security and structural integrity audit for `apps/ng-desktop/ui` and `tauri.conf.json`.
 //!
 //! Verifies Review Focus #1:
-//! - Strict offline WebView CSP (`default-src 'self'`, `connect-src 'none'`, no `unsafe-inline`/`unsafe-eval`).
+//! - Strict offline WebView CSP with Tauri IPC as the only connection target.
 //! - Zero DOM XSS / dynamic code-execution sinks across all HTML, CSS, and JS files.
 //! - Zero external `http://`, `https://`, `ws://`, or `wss://` resource URLs (allowing only the W3C SVG XML namespace literal).
 //! - Required 4-zone Discord+GitHub shell landmarks, modals, design tokens, and core ES2022 modules.
@@ -225,14 +225,6 @@ fn tauri_conf_enforces_strict_offline_csp() {
         !lower_csp.contains("unsafe-eval"),
         "CSP must not permit unsafe-eval: {csp}"
     );
-    assert!(
-        !lower_csp.contains("http://")
-            && !lower_csp.contains("https://")
-            && !lower_csp.contains("ws://")
-            && !lower_csp.contains("wss://"),
-        "CSP must not allow remote origins: {csp}"
-    );
-
     let directives = parse_csp_directives(csp);
     let expected_directives: [(&str, &[&str]); 9] = [
         ("default-src", &["'self'"]),
@@ -240,7 +232,7 @@ fn tauri_conf_enforces_strict_offline_csp() {
         ("style-src", &["'self'"]),
         ("img-src", &["'self'", "data:"]),
         ("font-src", &["'self'", "data:"]),
-        ("connect-src", &["'none'"]),
+        ("connect-src", &["ipc:", "http://ipc.localhost"]),
         ("object-src", &["'none'"]),
         ("base-uri", &["'none'"]),
         ("frame-ancestors", &["'none'"]),
@@ -1286,4 +1278,29 @@ fn selected_project_can_be_restored_after_overview_refresh() {
     let state = include_str!("../ui/src/state.js");
     assert!(state.contains("netground.active-project"));
     assert!(main.contains("preferredRepoId ?? current.activeRepoId ?? readSelectedProject()"));
+}
+
+#[test]
+fn first_run_offers_local_setup_and_real_project_paths() {
+    let main = include_str!("../ui/src/main.js");
+    let p2p = include_str!("../ui/src/views/p2p_view.js");
+    assert!(main.contains("onboard-profile-name"));
+    assert!(main.contains("await actions.onInitIdentityP2p()"));
+    assert!(main.contains("buildProjectPicker(state, actions"));
+    for label in ["Proje oluştur", "Projeye katıl", "Mevcut projeyi aç"] {
+        assert!(p2p.contains(label), "missing project path: {label}");
+    }
+    assert!(p2p.contains("yönetici") && p2p.contains("erişim vermez"));
+}
+
+#[test]
+fn member_admission_exposes_verification_step_and_preserves_failed_input() {
+    let security = include_str!("../ui/src/views/vault_security_view.js");
+    let main = include_str!("../ui/src/main.js");
+    assert!(security.contains("invite-identity-confirm"));
+    assert!(security.contains("if (await actions.onInviteMember(raw, roleSelect.value))"));
+    let admission = main.split("async onInviteMember(").nth(1).unwrap();
+    let admission = admission.split("async onRevokeMember(").next().unwrap();
+    assert!(admission.contains("return false;"));
+    assert!(admission.contains("return true;"));
 }

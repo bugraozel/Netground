@@ -32,48 +32,6 @@ function appendFolderPicker(field, input, actions) {
   field.appendChild(row);
 }
 
-function buildIdentityCard(state, actions) {
-  const card = document.createElement("section");
-  card.className = "card";
-  const body = document.createElement("div");
-  body.className = "card-body";
-  const title = document.createElement("h2");
-  title.className = "card-title";
-  title.appendChild(createIcon("key", { size: 16 }));
-  const label = document.createElement("span");
-  label.textContent = "Sunucusuz P2P Kimliği";
-  title.appendChild(label);
-  body.appendChild(title);
-
-  const description = document.createElement("p");
-  description.className = "text-sm text-secondary";
-  description.textContent = state.identity
-    ? `Yerel kimlik hazır: ${state.identity.short_fingerprint}. Yeni P2P depo başlatabilir veya davet biletiyle klonlayabilirsiniz.`
-    : "Sunucu kurmadan, bu cihazda yerel kimlik oluşturup şifreli P2P depoları kullanın.";
-  body.appendChild(description);
-
-  if (!state.identity) {
-    const createIdentity = makeButton(
-      "Yerel Kimlik Oluştur",
-      "shield-check",
-      async () => {
-        createIdentity.disabled = true;
-        try {
-          await actions.onInitIdentityP2p();
-        } catch (err) {
-          actions.onShowError(err);
-        } finally {
-          createIdentity.disabled = false;
-        }
-      },
-      "btn btn-primary",
-    );
-    body.appendChild(createIdentity);
-  }
-  card.appendChild(body);
-  return card;
-}
-
 function buildCreateRepoCard(state, actions) {
   const card = document.createElement("section");
   card.className = "card";
@@ -83,7 +41,7 @@ function buildCreateRepoCard(state, actions) {
   title.className = "card-title";
   title.appendChild(createIcon("plus", { size: 16 }));
   const titleText = document.createElement("span");
-  titleText.textContent = "Yeni P2P Depo ve Başlangıç Şablonu";
+  titleText.textContent = "Proje oluştur";
   title.appendChild(titleText);
   head.appendChild(title);
 
@@ -170,8 +128,11 @@ function buildCreateRepoCard(state, actions) {
   submit.type = "submit";
   submit.className = "btn btn-primary";
   submit.disabled = !state.identity;
-  submit.textContent = "P2P Deposunu Oluştur";
+  submit.textContent = "Projeyi oluştur";
+  const summary = document.createElement("p");
+  summary.textContent = "Dosyalar seçtiğiniz klasörde kalır. Projeyi oluşturmak ekip erişimi vermez. Ekibinizi daha sonra davet edebilirsiniz.";
   form.append(
+    summary,
     nameField,
     pathField,
     templateLabel,
@@ -210,7 +171,7 @@ function buildCloneCard(state, actions) {
   title.className = "card-title";
   title.appendChild(createIcon("download", { size: 16 }));
   const titleText = document.createElement("span");
-  titleText.textContent = "P2P Davet Biletiyle Klonla";
+  titleText.textContent = "Projeye katıl";
   title.appendChild(titleText);
   head.appendChild(title);
 
@@ -221,12 +182,12 @@ function buildCloneCard(state, actions) {
   const ticketLabel = document.createElement("label");
   ticketLabel.className = "field-label";
   ticketLabel.htmlFor = "p2p-clone-ticket";
-  ticketLabel.textContent = "Repo davet bileti";
+  ticketLabel.textContent = "Proje katılım bağlantısı";
   const ticket = document.createElement("textarea");
   ticket.id = "p2p-clone-ticket";
   ticket.className = "textarea mono";
   ticket.required = true;
-  ticket.placeholder = "Epoch 0 ile sabitlenmiş repo davet biletini buraya yapıştırın";
+  ticket.placeholder = "Yöneticinin verdiği bağlantıyı yapıştırın";
   ticketField.append(ticketLabel, ticket);
 
   const pathField = document.createElement("div");
@@ -262,8 +223,15 @@ function buildCloneCard(state, actions) {
   submit.type = "submit";
   submit.className = "btn btn-success";
   submit.disabled = !state.identity;
-  submit.textContent = "Şifreli Depoyu Klonla";
-  form.append(ticketField, pathField, error, submit);
+  submit.textContent = "Projeye katıl";
+  const guide = document.createElement("p");
+  guide.textContent = "Kimlik paketini proje yöneticisine gönderin. Yönetici kimliğinizi doğrulayıp erişim verdikten sonra gönderdiği katılım bağlantısını açın. Bağlantı tek başına erişim vermez.";
+  const identityButton = makeButton("Kimlik paketini kopyala", "copy", async () => {
+    const bundle = await actions.onExportInviteBundle(null);
+    if (bundle) await actions.onCopyText(bundle, "Kimlik paketi");
+  });
+  identityButton.disabled = !state.identity;
+  form.append(guide, identityButton, ticketField, pathField, error, submit);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     error.hidden = true;
@@ -291,7 +259,7 @@ function buildNetworkCard(activeRepo, state, actions) {
   title.className = "card-title";
   title.appendChild(createIcon("server", { size: 16 }));
   const titleText = document.createElement("span");
-  titleText.textContent = "P2P Ağ ve Seed Merkezi";
+  titleText.textContent = "Ekip bağlantısı";
   title.appendChild(titleText);
   head.appendChild(title);
   const refresh = makeButton("Durumu Yenile", "refresh", () => actions.onRefreshP2p(), "btn btn-sm");
@@ -303,18 +271,21 @@ function buildNetworkCard(activeRepo, state, actions) {
   if (!activeRepo) {
     const empty = document.createElement("p");
     empty.className = "text-sm text-secondary";
-    empty.textContent = "Bir P2P depo seçin veya aşağıdan yeni bir depo başlatın.";
+    empty.textContent = "Davet göndermek için bir proje açın.";
     body.appendChild(empty);
   } else {
     const repoName = document.createElement("div");
     repoName.className = "font-semibold";
     repoName.textContent = activeRepo.repo_name;
-    body.appendChild(repoName);
+    const guide = document.createElement("p");
+    guide.textContent = "Önce ekip arkadaşınızın kimlik paketini güvenilir bir kanaldan alın. Yönetici kimliği doğrulayıp üyelik verdikten sonra katılım bağlantısını paylaşabilir.";
+    body.append(repoName, guide, makeButton("Üyeliği yönet", "user-plus",
+      () => actions.onOpenMemberAdmission()));
 
     if (state.p2pLoading) {
       const loading = document.createElement("div");
       loading.className = "status-banner";
-      loading.textContent = "Eşler ve şifreli kayıtlar kontrol ediliyor...";
+      loading.textContent = "Proje bağlantısı kontrol ediliyor…";
       body.appendChild(loading);
     }
     if (state.p2pError) {
@@ -324,6 +295,11 @@ function buildNetworkCard(activeRepo, state, actions) {
       error.textContent = state.p2pError;
       body.appendChild(error);
     }
+    const tech = document.createElement("details");
+    tech.open = state.uiMode === "expert";
+    const techSummary = document.createElement("summary");
+    techSummary.textContent = "Bağlantı ayrıntıları";
+    tech.append(techSummary);
     if (state.p2pStatus) {
       const status = state.p2pStatus;
       const grid = document.createElement("dl");
@@ -345,16 +321,16 @@ function buildNetworkCard(activeRepo, state, actions) {
         item.append(dt, dd);
         grid.appendChild(item);
       }
-      body.appendChild(grid);
+      tech.append(grid);
 
       body.appendChild(
         makeButton(
-          "Düğüm / Repo Davet Biletini Kopyala (Epoch 0 sabitli)",
+          "Katılım bağlantısını kopyala",
           "copy",
           async () => {
             try {
               const ticket = await actions.getRepoP2pTicket(activeRepo.repo_id);
-              actions.onCopyText(ticket, "P2P davet bileti");
+              actions.onCopyText(ticket, "katılım bağlantısı");
             } catch (err) {
               actions.onShowError(err);
             }
@@ -362,7 +338,7 @@ function buildNetworkCard(activeRepo, state, actions) {
         ),
       );
       const syncButton = makeButton(
-        state.syncing ? "Eşitleniyor..." : "Eşlerle Şifreli Eşitle",
+        state.syncing ? "Eşitleniyor..." : "Güncellemeleri al",
         "refresh",
         () => actions.onSyncP2pRepo(),
         "btn btn-primary",
@@ -417,7 +393,7 @@ function buildNetworkCard(activeRepo, state, actions) {
         addPeer.disabled = false;
       }
     });
-    body.appendChild(peerForm);
+    tech.append(peerForm);
 
     const peers = state.p2pStatus?.peers ?? [];
     for (const peer of peers) {
@@ -429,8 +405,9 @@ function buildNetworkCard(activeRepo, state, actions) {
       const remove = makeButton("Kaldır", "x", () => actions.onRemoveP2pPeer(peer.node_id), "btn btn-sm");
       remove.disabled = state.syncing;
       row.append(node, remove);
-      body.appendChild(row);
+      tech.append(row);
     }
+    body.append(tech);
 
     for (const finding of state.p2pEquivocations) {
       if (!finding.quarantined) {
@@ -480,17 +457,65 @@ function buildNetworkCard(activeRepo, state, actions) {
  * @param {object} state
  * @param {object} actions
  */
-export function renderP2pView(container, activeRepo, state, actions) {
-  if (!container) {
-    return;
+export function buildProjectPicker(state, actions, { onOpen, onServer } = {}) {
+  const chooser = document.createElement("div");
+  chooser.className = "stack";
+  const buttons = document.createElement("div");
+  buttons.className = "row-wrap";
+  buttons.setAttribute("role", "group");
+  buttons.setAttribute("aria-label", "Proje işlemleri");
+
+  const pane = document.createElement("div");
+  const existing = document.createElement("section");
+  existing.className = "card card-body stack";
+  const heading = document.createElement("h2");
+  heading.textContent = "Bu cihazdaki projeler";
+  existing.append(heading);
+  if (state.workspaces.length === 0) {
+    const empty = document.createElement("p");
+    empty.textContent = "Henüz kayıtlı bir proje yok. Başlamak için boş bir klasörde proje oluşturun veya bir katılım bağlantısıyla ekibinizin projesine katılın.";
+    existing.append(empty);
   }
+  for (const workspace of state.workspaces) {
+    existing.append(makeButton(workspace.repo_name, "folder-open", () => {
+      onOpen?.();
+      actions.onSelectRepoSubItem(workspace.repo_id, "chat");
+    }));
+  }
+
+  const choices = [
+    ["Proje oluştur", "plus", () => buildCreateRepoCard(state, actions)],
+    ["Projeye katıl", "user-plus", () => buildCloneCard(state, actions)],
+    ["Mevcut projeyi aç", "folder-open", () => existing],
+  ];
+  function select(index) {
+    for (const [i, button] of [...buttons.children].entries()) {
+      button.setAttribute("aria-pressed", String(i === index));
+    }
+    pane.replaceChildren(choices[index][2]());
+  }
+  for (const [index, [label, icon]] of choices.entries()) {
+    buttons.append(makeButton(label, icon, () => select(index)));
+  }
+  chooser.append(buttons, pane);
+  select(state.workspaces.length > 0 ? 2 : 0);
+
+  if (onServer) {
+    chooser.append(makeButton("Sunucu ile çalışan projeler", "server", onServer));
+  }
+  return chooser;
+}
+
+export function renderP2pView(container, activeRepo, state, actions) {
+  if (!container) return;
   const wrap = document.createElement("div");
   wrap.className = "panel-scroll stack";
-  wrap.append(
-    buildIdentityCard(state, actions),
-    buildNetworkCard(activeRepo, state, actions),
-    buildCreateRepoCard(state, actions),
-    buildCloneCard(state, actions),
-  );
+  if (!activeRepo) {
+    const text = document.createElement("p");
+    text.textContent = "Ekip davetlerini yönetmek için önce bir proje açın.";
+    wrap.append(text, makeButton("Projeleri aç", "folder", actions.onOpenRepoModal));
+  } else {
+    wrap.append(buildNetworkCard(activeRepo, state, actions));
+  }
   container.replaceChildren(wrap);
 }

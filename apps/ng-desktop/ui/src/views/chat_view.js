@@ -1,3 +1,4 @@
+import { LABELS } from "../labels.js";
 /**
  * Zone 3 Chat & Feed Mode (Discord-style E2EE Hybrid):
  * Renders encrypted `#` channels, `"knk güncelledim"` CommitPing cards,
@@ -511,7 +512,7 @@ export function renderChatView(container, activeRepo, state, actions) {
   countBadge.textContent = `${state.messages.length} mesaj`;
   const e2eeNote = document.createElement("span");
   e2eeNote.className = "text-xs text-muted";
-  e2eeNote.textContent = "ng-social E2EE";
+  e2eeNote.textContent = "Şifreli sohbet";
   leftHead.append(chTitle, countBadge, e2eeNote);
 
   const fetchBtn = document.createElement("button");
@@ -520,7 +521,7 @@ export function renderChatView(container, activeRepo, state, actions) {
   fetchBtn.disabled = state.syncing;
   fetchBtn.appendChild(createIcon("download", { size: 13 }));
   const fetchLbl = document.createElement("span");
-  fetchLbl.textContent = "Fetchle & İncele";
+  fetchLbl.textContent = LABELS.getUpdates;
   fetchBtn.appendChild(fetchLbl);
   fetchBtn.addEventListener("click", () => actions.onFetchAndRefresh());
 
@@ -533,17 +534,31 @@ export function renderChatView(container, activeRepo, state, actions) {
   msgList.setAttribute("role", "log");
   msgList.setAttribute("aria-label", `#${state.activeChannel} şifreli mesaj akışı`);
 
-  if (state.messages.length === 0) {
+  if (state.channelLoadStatus === "error") {
+    const warning = document.createElement("div");
+    warning.className = "status-banner status-banner--warning";
+    warning.setAttribute("role", "status");
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "btn";
+    retry.textContent = "Yeniden dene";
+    retry.addEventListener("click", () => actions.onSelectChannel(state.activeChannel));
+    warning.append("Bu kanalın mesajları yüklenemedi.", retry);
+    msgList.append(warning);
+  }
+
+  if (state.messages.length === 0 && state.channelLoadStatus !== "error") {
     const empty = document.createElement("div");
     empty.className = "empty-state";
     empty.appendChild(createIcon("message-square", { size: 26 }));
     const title = document.createElement("div");
     title.className = "empty-state-title";
-    title.textContent = `#${state.activeChannel} kanalında henüz mesaj yok`;
+    title.textContent = state.channelLoadStatus === "ready"
+      ? `#${state.activeChannel} kanalında henüz mesaj yok`
+      : "Mesajlar yükleniyor…";
     const desc = document.createElement("div");
     desc.className = "empty-state-desc";
-    desc.textContent =
-      "İlk şifreli notu veya #commit bağlantılı 'knk güncelledim' pingini aşağıdan gönderebilirsiniz.";
+    desc.textContent = state.channelLoadStatus === "ready" ? "Ekibinize bir mesaj yazın." : "";
     empty.append(title, desc);
     msgList.appendChild(empty);
   } else {
@@ -558,7 +573,7 @@ export function renderChatView(container, activeRepo, state, actions) {
 
   const textarea = document.createElement("textarea");
   textarea.className = "textarea";
-  textarea.placeholder = `#${state.activeChannel} kanalına mesaj yaz... (#a1b2c3 commit kartı oluşturur, Shift+Enter yeni satır)`;
+  textarea.placeholder = `#${state.activeChannel} kanalına mesaj yaz…`;
   textarea.setAttribute("aria-label", "Mesaj metni");
   textarea.value = channelDraftMemory.get(scrollKey) ?? "";
   textarea.addEventListener("input", () => {
@@ -571,7 +586,7 @@ export function renderChatView(container, activeRepo, state, actions) {
   const oidInput = document.createElement("input");
   oidInput.type = "text";
   oidInput.className = "input mono";
-  oidInput.placeholder = "İsteğe bağlı commit OID (Commit Ping için)";
+  oidInput.placeholder = "Değişiklik bağlantısı veya kimliği";
   oidInput.setAttribute("aria-label", "Commit OID");
   oidInput.value = channelOidMemory.get(scrollKey) ?? "";
   oidInput.addEventListener("input", () => {
@@ -583,7 +598,7 @@ export function renderChatView(container, activeRepo, state, actions) {
   pingBtn.className = "btn btn-sm";
   pingBtn.appendChild(createIcon("git-commit", { size: 13 }));
   const pingLbl = document.createElement("span");
-  pingLbl.textContent = "Commit Ping";
+  pingLbl.textContent = "Değişiklik ekle";
   pingBtn.appendChild(pingLbl);
 
   const sendBtn = document.createElement("button");
@@ -616,8 +631,14 @@ export function renderChatView(container, activeRepo, state, actions) {
     try {
       const ok = await actions.onSendChannelMessage(state.activeChannel, text);
       if (ok !== false) {
-        channelDraftMemory.delete(scrollKey);
-        textarea.value = "";
+        if (channelDraftMemory.get(scrollKey)?.trim() === text) {
+          channelDraftMemory.delete(scrollKey);
+          const visibleComposer = container.querySelector(".chat-composer textarea");
+          const visibleLog = container.querySelector(".chat-messages");
+          if (visibleLog?.dataset.scrollKey === scrollKey && visibleComposer?.value.trim() === text) {
+            visibleComposer.value = "";
+          }
+        }
       }
     } finally {
       setComposerBusy(false);

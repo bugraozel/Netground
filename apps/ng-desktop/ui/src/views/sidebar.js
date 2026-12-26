@@ -406,7 +406,7 @@ export function renderSidebar(container, state, actions) {
   const name = document.createElement("div");
   name.className = "profile-name";
   name.textContent = state.identity
-    ? "Bu cihazdaki profil"
+    ? state.profileName || "Bu cihazdaki profil"
     : "Profil kurulmadı";
 
   const sub = document.createElement("div");

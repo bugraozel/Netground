@@ -435,7 +435,7 @@ export function renderSecurityView(container, activeRepo, state, actions) {
   ieTitle.className = "card-title";
   ieTitle.appendChild(createIcon("user-plus", { size: 16 }));
   const iet = document.createElement("span");
-  iet.textContent = "Davet Paketi Dışa Aktar";
+  iet.textContent = "Kimlik paketini paylaş";
   ieTitle.appendChild(iet);
   ieHead.appendChild(ieTitle);
 
@@ -496,7 +496,9 @@ export function renderSecurityView(container, activeRepo, state, actions) {
   kitTitle.className = "card-title";
   kitTitle.appendChild(createIcon("lock", { size: 16 }));
   const kt = document.createElement("span");
-  kt.textContent = "Kurtarma Kiti Oluştur (Recovery Kit)";
+  kitTitle.id = "recovery-kit-heading";
+  kitTitle.tabIndex = -1;
+  kt.textContent = "Kurtarma kitini hazırla";
   kitTitle.appendChild(kt);
   kitHead.appendChild(kitTitle);
 
@@ -674,7 +676,9 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     invTitle.className = "card-title";
     invTitle.appendChild(createIcon("user-plus", { size: 16 }));
     const it = document.createElement("span");
-    it.textContent = "Üye Davet Et";
+    invTitle.id = "member-admission-heading";
+    invTitle.tabIndex = -1;
+    it.textContent = "Üyelik ver";
     invTitle.appendChild(it);
     invHead.appendChild(invTitle);
 
@@ -703,19 +707,33 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     const invBtn = document.createElement("button");
     invBtn.type = "submit";
     invBtn.className = "btn btn-success";
-    invBtn.textContent = "Davet Et ve Epoch Döndür";
+    invBtn.textContent = "Proje erişimi ver";
 
-    invBody.append(invJson, roleSelect, invBtn);
+    const guide = document.createElement("p");
+    guide.textContent = "Davet ettiğiniz kişinin kimlik paketini doğrudan ondan alın. Paket size tanımadığınız bir yoldan ulaştıysa güvenilir başka bir kanaldan kimliği doğrulayın. Seçtiğiniz rol proje erişimini belirler.";
+    const confirmLabel = document.createElement("label");
+    confirmLabel.className = "checkbox-row";
+    const confirmed = document.createElement("input");
+    confirmed.id = "invite-identity-confirm";
+    confirmed.type = "checkbox";
+    confirmed.required = true;
+    confirmLabel.append(confirmed, "Bu paketin doğru kişiye ait olduğunu doğruladım.");
+    invJson.addEventListener("input", () => {
+      confirmed.checked = false;
+    });
+    invBody.append(guide, invJson, roleSelect, confirmLabel, invBtn);
     invBody.addEventListener("submit", async (event) => {
       event.preventDefault();
       const raw = invJson.value.trim();
-      if (!raw) {
+      if (!raw || !confirmed.checked) {
         return;
       }
       invBtn.disabled = true;
       try {
-        await actions.onInviteMember(raw, roleSelect.value);
-        invJson.value = "";
+        if (await actions.onInviteMember(raw, roleSelect.value)) {
+          invJson.value = "";
+          confirmed.checked = false;
+        }
       } finally {
         invBtn.disabled = false;
       }

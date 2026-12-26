@@ -5,6 +5,7 @@
 const UI_MODE_STORAGE_KEY = "netground.ui-mode";
 
 const ACTIVE_PROJECT_KEY = "netground.active-project";
+const PROFILE_NAME_KEY = "netground.profile-name";
 const INSPECTOR_KEY = "netground.inspector-open";
 
 function readPreference(key) {
@@ -37,6 +38,7 @@ export const DEFAULT_STATE = Object.freeze({
   // Global identity & server state
   serverUrl: null,
   identity: null,
+  profileName: "",
   workspaces: [],
   expandedRepoIds: [],
 
@@ -63,6 +65,7 @@ export const DEFAULT_STATE = Object.freeze({
   // Chat & Feed state
   channels: [],
   messages: [],
+  channelLoadStatus: "idle",
   members: [],
 
   // Backup Vault, MCP & AI state
@@ -206,6 +209,7 @@ export function createStore(initialState = {}) {
       cryptoProof: null,
       channels: [],
       messages: [],
+      channelLoadStatus: "idle",
       members: [],
       snapshots: [],
       aiChangeSummary: null,
@@ -258,6 +262,7 @@ export function createStore(initialState = {}) {
 /** Shared singleton store used across desktop views. */
 export const store = createStore({
   uiMode: readPreference(UI_MODE_STORAGE_KEY) === "expert" ? "expert" : "simple",
+  profileName: readPreference(PROFILE_NAME_KEY) ?? "",
   inspectorOpen: readPreference(INSPECTOR_KEY) === "true",
 });
 
@@ -267,6 +272,9 @@ store.subscribe((next, previous) => {
   }
   if (next.uiMode !== previous.uiMode) {
     savePreference(UI_MODE_STORAGE_KEY, next.uiMode);
+  }
+  if (next.profileName !== previous.profileName) {
+    savePreference(PROFILE_NAME_KEY, next.profileName);
   }
   if (next.inspectorOpen !== previous.inspectorOpen) {
     savePreference(INSPECTOR_KEY, String(next.inspectorOpen));

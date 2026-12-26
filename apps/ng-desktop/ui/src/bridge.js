@@ -3,7 +3,7 @@
  *
  * All cryptographic operations, `ng-core`/`ng-vcs`/`ng-mcp` orchestration,
  * and optional local/BYOK AI calls execute strictly inside Rust behind
- * `window.__TAURI__.core.invoke`. The WebView stays offline (`connect-src 'none'`).
+ * `window.__TAURI__.core.invoke`. The WebView CSP allows only Tauri IPC connections.
  *
  * Command parameter keys use camelCase to match Tauri 2's default command
  * argument deserialization into Rust `snake_case` parameters.
