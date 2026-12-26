@@ -807,3 +807,85 @@ fn is_safe_ref_subpath(branch: &str) -> bool {
             .split('/')
             .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
+
+/// V2 wraps a signed, canonical P2P journal. Record bodies are opaque here
+/// to keep the dependency direction ng-p2p -> ng-core. ng-p2p verifies each
+/// record and reconstructs its signed pages before publishing a restore.
+pub const COLD_BACKUP_V2_MAGIC: &[u8; 8] = b"NGBAK002";
+const V2_DOMAIN: &str = "netground-v2-p2p-cold-backup";
+const V2_LIMIT: usize = 512 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+pub struct ColdBackupArchiveV2 {
+    pub version: u8,
+    pub repo_id: Uuid,
+    pub epochs: Vec<EpochBundle>,
+    pub exporter: [u8; 32],
+    pub device_id: Uuid,
+    pub journal: Vec<ArchivedRecord>,
+    pub chunks: BTreeMap<[u8; 32], EncryptedBlobChunk>,
+}
+#[derive(Serialize, Deserialize)]
+pub enum ArchivedRecord {
+    Epoch(u64),
+    Control(Vec<u8>),
+    BlobPage {
+        header: Vec<u8>,
+        hashes: Vec<[u8; 32]>,
+    },
+}
+fn bad_archive(reason: impl ToString) -> CoreError {
+    CoreError::BackupIntegrityFailed(reason.to_string())
+}
+impl ColdBackupArchiveV2 {
+    fn signer(&self) -> Result<&HybridVerifyingKey, CoreError> {
+        if self.version != 2 {
+            return Err(bad_archive("unsupported archive version"));
+        }
+        crate::store::verify_epoch_chain(self.repo_id, &[], &self.epochs)?;
+        let epoch = self
+            .epochs
+            .last()
+            .ok_or_else(|| bad_archive("missing epochs"))?;
+        epoch
+            .members
+            .iter()
+            .find(|m| m.user_pubkey_hash == self.exporter)
+            .and_then(|m| m.devices.iter().find(|d| d.device_id == self.device_id))
+            .map(|d| &d.signing_vk)
+            .ok_or(CoreError::NotAuthorizedInBackup)
+    }
+    pub fn write(&self, path: &Path, key: &HybridSigningKeypair) -> Result<(), CoreError> {
+        let mut bytes = COLD_BACKUP_V2_MAGIC.to_vec();
+        bytes = postcard::to_extend(self, bytes).map_err(bad_archive)?;
+        let sig = key.sign(V2_DOMAIN, &bytes);
+        self.signer()?.verify(V2_DOMAIN, &bytes, &sig)?;
+        bytes = postcard::to_extend(&sig, bytes).map_err(bad_archive)?;
+        if bytes.len() > V2_LIMIT {
+            return Err(bad_archive("archive exceeds 512 MiB"));
+        }
+        crate::store::write_file_atomic_with_mode(path, &bytes, Some(0o600))
+    }
+    pub fn read(path: &Path) -> Result<Self, CoreError> {
+        use std::io::Read;
+        let mut bytes = vec![];
+        std::fs::File::open(path)?
+            .take(V2_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > V2_LIMIT || !bytes.starts_with(COLD_BACKUP_V2_MAGIC) {
+            return Err(bad_archive("invalid v2 header or size"));
+        }
+        let (archive, tail) =
+            postcard::take_from_bytes::<Self>(&bytes[COLD_BACKUP_V2_MAGIC.len()..])
+                .map_err(bad_archive)?;
+        let (sig, extra) =
+            postcard::take_from_bytes::<HybridSignature>(tail).map_err(bad_archive)?;
+        if !extra.is_empty() {
+            return Err(bad_archive("trailing archive bytes"));
+        }
+        archive
+            .signer()?
+            .verify(V2_DOMAIN, &bytes[..bytes.len() - tail.len()], &sig)?;
+        Ok(archive)
+    }
+}

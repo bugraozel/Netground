@@ -1,0 +1,21 @@
+[package]
+name = "ng-seed"
+version.workspace = true
+edition.workspace = true
+license-file = "../../LICENSE-FSL.md"
+rust-version.workspace = true
+
+[dependencies]
+ng-p2p.workspace = true
+clap.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]
+ng-core.workspace = true
+ng-social.workspace = true
+ng-vcs.workspace = true
+ng-crypto.workspace = true
+tempfile.workspace = true
+gix.workspace = true

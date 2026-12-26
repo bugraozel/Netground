@@ -24,12 +24,17 @@ use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod p2p;
+pub use p2p::{P2pCommand, PeerCommand};
+
 const CONFIG_FILE_NAME: &str = "config.json";
 const RECOVERY_PASSPHRASE_ENV: &str = "NG_RECOVERY_PASSPHRASE";
 
 /// Errors returned by CLI argument resolution, local config I/O, or `ng-core` operations.
 #[derive(Debug, Error)]
 pub enum CliError {
+    #[error(transparent)]
+    P2p(#[from] ng_p2p::P2pError),
     #[error(transparent)]
     Core(#[from] CoreError),
     #[error(transparent)]
@@ -77,6 +82,9 @@ impl std::fmt::Debug for CliContext {
 #[derive(Debug, Parser)]
 #[command(name = "ng", version, about = "Netground Zero-Knowledge E2EE VCS CLI")]
 pub struct Cli {
+    /// Bind P2P endpoints to IPv4 loopback only and disable relays.
+    #[arg(long, global = true)]
+    pub p2p_loopback: bool,
     /// Override local Netground data directory (defaults to OS data dir or $NG_DATA_DIR).
     #[arg(long, global = true)]
     pub data_dir: Option<PathBuf>,
@@ -91,6 +99,14 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Manage serverless encrypted repository replication.
+    P2p {
+        /// Local P2P repository.
+        #[arg(long, global = true, default_value = ".")]
+        path: PathBuf,
+        #[command(subcommand)]
+        command: P2pCommand,
+    },
     /// Manage local hybrid-PQC identity, public invite bundles, and Recovery Kits.
     Identity {
         #[command(subcommand)]
@@ -112,7 +128,7 @@ pub enum Command {
     /// Fetch and cryptographically verify remote epochs, objects, and team feed.
     Fetch(PathArgs),
     /// Fetch remote updates and check out the default branch into the working tree.
-    Pull(PathArgs),
+    Pull(PullArgs),
     /// Send an encrypted commit ping or chat note to the team feed.
     Ping(PingArgs),
     /// Display the decrypted, verified team feed and `state_root_fingerprint`.
@@ -297,6 +313,9 @@ pub struct McpAuditArgs {
 
 #[derive(Debug, Args)]
 pub struct IdentityInitArgs {
+    /// Generate an offline identity without server registration.
+    #[arg(long, conflicts_with_all = ["invite_code", "allow_insecure_http", "server"])]
+    pub p2p: bool,
     /// Zero-Knowledge `ng-server` base URL (can also be supplied via global `--server`).
     #[arg(long)]
     pub server: Option<String>,
@@ -324,6 +343,9 @@ pub struct ExportRecoveryArgs {
 
 #[derive(Debug, Args)]
 pub struct RepoInitArgs {
+    /// Initialize a serverless P2P repository.
+    #[arg(long)]
+    pub p2p: bool,
     /// Encrypted repository name (stored only inside AEAD-encrypted manifests).
     pub name: String,
     /// Local repository directory path.
@@ -379,8 +401,11 @@ pub struct VerifyArgs {
 
 #[derive(Debug, Args)]
 pub struct CloneArgs {
-    /// Repository UUID to clone.
-    pub repo_id: Uuid,
+    /// Clone from a pinned repository ticket.
+    #[arg(long)]
+    pub p2p: bool,
+    /// Server repository UUID or, with --p2p, a repository ticket.
+    pub source: String,
     /// Destination directory path.
     pub dir: PathBuf,
 }
@@ -393,6 +418,15 @@ pub struct PushArgs {
     /// Local repository directory path.
     #[arg(long, default_value = ".")]
     pub path: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct PullArgs {
+    #[arg(long, default_value = ".")]
+    pub path: PathBuf,
+    /// Choose an explicit P2P tracking ref from the output of fetch.
+    #[arg(long)]
+    pub remote_ref: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -447,9 +481,9 @@ pub struct BackupExportArgs {
 pub struct BackupRestoreArgs {
     /// Path to `.ngbak` cold backup archive.
     pub file: PathBuf,
-    /// Path to an active member's Recovery Kit file.
+    /// Active member's Recovery Kit. Required for v1. V2 defaults to the local identity.
     #[arg(long)]
-    pub recovery: PathBuf,
+    pub recovery: Option<PathBuf>,
     /// Target directory for the restored repository.
     #[arg(long = "to")]
     pub to: PathBuf,
@@ -518,7 +552,11 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
     let data_dir = cli.data_dir.unwrap_or_else(|| ctx.default_data_dir.clone());
     let global_server = cli.server;
 
+    if p2p::handles(&cli.command)? {
+        return p2p::execute(cli.command, ctx, &data_dir, cli.p2p_loopback).await;
+    }
     match cli.command {
+        Command::P2p { .. } => unreachable!("handled above"),
         Command::Identity { command } => match command {
             IdentityCommand::Init(args) => {
                 let explicit_server = args.server.or(global_server);
@@ -642,8 +680,11 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
         }
         Command::Clone(args) => {
             let sanitize = crate::tty_gate::sanitize_terminal_text;
+            let repo_id = Uuid::parse_str(&args.source).map_err(|_| {
+                CliError::InvalidArgument("expected repository UUID or --p2p <ticket>".into())
+            })?;
             let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
-            let summary = client.clone_repo(args.repo_id, &args.dir).await?;
+            let summary = client.clone_repo(repo_id, &args.dir).await?;
             let checked_out_ref = summary
                 .checked_out_ref
                 .as_deref()
@@ -713,6 +754,11 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
             ))
         }
         Command::Pull(args) => {
+            if args.remote_ref.is_some() {
+                return Err(CliError::InvalidArgument(
+                    "--remote-ref requires a P2P repository".into(),
+                ));
+            }
             let sanitize = crate::tty_gate::sanitize_terminal_text;
             let client = build_authenticated_client(global_server, ctx, &data_dir).await?;
             let summary = client.pull(&args.path).await?;
@@ -810,8 +856,11 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
             }
             BackupCommand::Restore(args) => {
                 let sanitize = crate::tty_gate::sanitize_terminal_text;
+                let recovery = args.recovery.ok_or_else(|| {
+                    CliError::InvalidArgument("v1 backups require --recovery".into())
+                })?;
                 let passphrase = read_passphrase(ctx.passphrase_provider.as_ref()).await?;
-                let recovery_bytes = std::fs::read(&args.recovery)?;
+                let recovery_bytes = std::fs::read(recovery)?;
                 let client = build_offline_client(ctx, &data_dir);
                 let restored = client
                     .restore_cold_backup_with_gate(

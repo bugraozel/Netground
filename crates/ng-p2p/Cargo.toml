@@ -27,6 +27,7 @@ gix.workspace = true
 chrono.workspace = true
 zeroize.workspace = true
 
-[dev-dependencies]
+
 tempfile.workspace = true
+[dev-dependencies]
 rand.workspace = true

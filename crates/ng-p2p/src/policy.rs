@@ -32,6 +32,12 @@ impl PinningPolicy {
 pub struct LocalPolicyGate(PinningPolicy);
 
 impl LocalPolicyGate {
+    pub(crate) fn allowed_pin(&self, id: Uuid) -> P2pResult<Option<Hash>> {
+        match &self.0 {
+            PinningPolicy::Allowlist(pins) => pins.get(&id).copied().ok_or(P2pError::Denied),
+            PinningPolicy::OpenWithQuota { .. } => Ok(None),
+        }
+    }
     pub fn new(policy: PinningPolicy) -> Self {
         Self(policy)
     }

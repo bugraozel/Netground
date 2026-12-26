@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+ng-p2p.workspace = true
 ng-core = { workspace = true }
 ng-crypto = { workspace = true }
 ng-vcs = { workspace = true }

@@ -163,39 +163,7 @@ impl P2pClient {
         s.sync_mode = RepoSyncMode::P2p;
         check_ticket(t, &s)?;
         let refs = self.materialize(p, &mut s).await?;
-        let admins: Vec<_> = s
-            .current_epoch()?
-            .members
-            .iter()
-            .filter(|m| m.role == Role::Admin)
-            .flat_map(|m| {
-                m.devices.iter().map(|d| {
-                    StreamId {
-                        author_pubkey_hash: m.user_pubkey_hash,
-                        device_id: d.device_id,
-                    }
-                    .remote_prefix()
-                })
-            })
-            .collect();
-        if let Some(name) = refs
-            .keys()
-            .filter(|r| admins.iter().any(|prefix| r.starts_with(prefix)))
-            .min_by_key(|r| match r.splitn(5, '/').nth(4) {
-                Some("main") => 0,
-                Some("master") => 1,
-                _ => 2,
-            })
-        {
-            checkout_ref_safely(
-                p,
-                name,
-                SafeCheckoutOptions {
-                    allow_unborn_head: true,
-                    ..Default::default()
-                },
-            )?;
-        }
+        checkout_admin(p, &s, &refs)?;
         self.register(p, &s)?;
         let registry = PeerRegistry(self.local.base_dir().to_owned());
         let mut peers = registry.load()?;
@@ -206,10 +174,9 @@ impl P2pClient {
         Ok(id)
     }
     async fn heads(
-        &self,
+        store: &P2pRepoStore,
         s: &LocalRepoState,
     ) -> P2pResult<BTreeMap<StreamId, P2pManifestEnvelope>> {
-        let store = self.node.store();
         let mut heads = BTreeMap::new();
         for r in store.metadata_records(s.repo_id).await? {
             if let Record::Manifest(m) = r {
@@ -226,17 +193,24 @@ impl P2pClient {
         Ok(heads)
     }
     async fn materialize(&self, p: &Path, s: &mut LocalRepoState) -> P2pResult<Refs> {
-        let (keys, _) = self.keys(s)?;
+        Self::import_records(self.node.store(), p, s, &self.keys(s)?.0).await
+    }
+    async fn import_records(
+        store: &P2pRepoStore,
+        p: &Path,
+        s: &mut LocalRepoState,
+        keys: &HashMap<u64, ng_crypto::VcsEpochKey>,
+    ) -> P2pResult<Refs> {
         let mut result = Refs::new();
         let floor = base(&s.epochs);
         import_p2p_bundle(p, &[], &Refs::new())?;
-        for (stream, m) in self.heads(s).await? {
+        for (stream, m) in Self::heads(store, s).await? {
             let epoch = s
                 .epochs
                 .get(m.manifest.epoch as usize)
                 .ok_or_else(|| invalid("epoch changed during sync"))?;
             let payload =
-                verify_and_decrypt_manifest(&m.manifest, &keys, writer_key(epoch, stream)?)?;
+                verify_and_decrypt_manifest(&m.manifest, keys, writer_key(epoch, stream)?)?;
             let mut refs = Refs::new();
             for (name, oid) in payload.refs {
                 let branch = name
@@ -252,7 +226,7 @@ impl P2pClient {
                 let mut remaining = MAX_PACK_EXPANDED_BYTES + MAX_CHUNK_ENVELOPE_BYTES;
                 for id in &pack.chunk_ids {
                     if !chunks.contains_key(id) {
-                        let c = self.node.store().chunk(s.repo_id, *id).await?;
+                        let c = store.chunk(s.repo_id, *id).await?;
                         if c.epoch != pack.epoch {
                             return Err(invalid("chunk epoch mismatch"));
                         }
@@ -262,7 +236,7 @@ impl P2pClient {
                         chunks.insert(*id, c);
                     }
                 }
-                let raw = decrypt_and_join_pack(s.repo_id, &keys, &pack.chunk_ids, &chunks)?;
+                let raw = decrypt_and_join_pack(s.repo_id, keys, &pack.chunk_ids, &chunks)?;
                 if blake3::hash(&raw).as_bytes() != &pack.pack_id {
                     return Err(invalid("pack hash mismatch"));
                 }
@@ -612,7 +586,7 @@ impl P2pClient {
         let fresh = policy.code_history == CodeHistoryPolicy::FreshBaseline;
         if fresh {
             let branch = read_head_branch_ref(p)?.unwrap_or_else(|| "refs/heads/main".into());
-            for (author, m) in self.heads(&s).await? {
+            for (author, m) in Self::heads(self.node.store(), &s).await? {
                 let payload = verify_and_decrypt_manifest(
                     &m.manifest,
                     &vcs,
@@ -686,3 +660,42 @@ fn only_baseline_root(p: &Path, anchor: &str) -> P2pResult<bool> {
     }
     Ok(true)
 }
+
+fn checkout_admin(p: &Path, s: &LocalRepoState, refs: &Refs) -> P2pResult<()> {
+    let admins: Vec<_> = s
+        .current_epoch()?
+        .members
+        .iter()
+        .filter(|m| m.role == Role::Admin)
+        .flat_map(|m| {
+            m.devices.iter().map(|d| {
+                StreamId {
+                    author_pubkey_hash: m.user_pubkey_hash,
+                    device_id: d.device_id,
+                }
+                .remote_prefix()
+            })
+        })
+        .collect();
+    if let Some(name) = refs
+        .keys()
+        .filter(|r| admins.iter().any(|prefix| r.starts_with(prefix)))
+        .min_by_key(|r| match r.splitn(5, '/').nth(4) {
+            Some("main") => 0,
+            Some("master") => 1,
+            _ => 2,
+        })
+    {
+        checkout_ref_safely(
+            p,
+            name,
+            SafeCheckoutOptions {
+                allow_unborn_head: true,
+                ..Default::default()
+            },
+        )?;
+    }
+    Ok(())
+}
+mod archive;
+pub use archive::restore_cold_backup_v2_with_kit;
