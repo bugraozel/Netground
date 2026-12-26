@@ -21,7 +21,7 @@ pub use chunks::{
 pub use git_bridge::{
     checkout_ref_safely, checkout_ref_to_worktree, commit_is_ancestor,
     export_fresh_baseline_bundle, export_git_objects_bundle, export_git_objects_bundle_for_refs,
-    import_git_objects_bundle, restore_worktree_to_commit, SafeCheckoutOptions,
+    import_git_objects_bundle, import_p2p_bundle, restore_worktree_to_commit, SafeCheckoutOptions,
     SafeCheckoutOutcome,
 };
 pub use manifest::{

@@ -476,11 +476,29 @@ pub fn import_git_objects_bundle(
     bundle_bytes: &[u8],
     remote_refs: &BTreeMap<String, String>,
 ) -> Result<(), VcsError> {
+    import_bundle(repo_path, bundle_bytes, remote_refs, false)
+}
+
+/// Import only namespaced peer tracking refs. Server imports retain their original allowlist.
+pub fn import_p2p_bundle(
+    repo_path: &Path,
+    bundle_bytes: &[u8],
+    remote_refs: &BTreeMap<String, String>,
+) -> Result<(), VcsError> {
+    import_bundle(repo_path, bundle_bytes, remote_refs, true)
+}
+
+fn import_bundle(
+    repo_path: &Path,
+    bundle_bytes: &[u8],
+    remote_refs: &BTreeMap<String, String>,
+    p2p: bool,
+) -> Result<(), VcsError> {
     let repo = open_or_init_repo(repo_path)?;
     let object_hash = repo.object_hash();
 
     let parsed_objects = parse_and_verify_bundle(bundle_bytes, object_hash)?;
-    let planned_refs = validate_and_map_refs(remote_refs, object_hash)?;
+    let planned_refs = validate_and_map_refs(remote_refs, object_hash, p2p)?;
 
     let incoming_oids: HashSet<ObjectId> = parsed_objects.iter().map(|obj| obj.oid).collect();
     verify_object_graph_closure(&repo, &parsed_objects, &planned_refs, &incoming_oids)?;
@@ -1375,6 +1393,7 @@ fn parse_and_verify_bundle(
 fn validate_and_map_refs(
     remote_refs: &BTreeMap<String, String>,
     object_hash: gix::hash::Kind,
+    p2p: bool,
 ) -> Result<Vec<(FullName, ObjectId)>, VcsError> {
     let mut mapped = Vec::with_capacity(remote_refs.len());
     for (raw_name, oid_hex) in remote_refs {
@@ -1389,7 +1408,12 @@ fn validate_and_map_refs(
         FullName::try_from(raw_name.as_str())
             .map_err(|_| VcsError::InvalidRefName(raw_name.clone()))?;
 
-        let target_name = if let Some(branch) = raw_name.strip_prefix("refs/heads/") {
+        let target_name = if p2p {
+            if !raw_name.starts_with("refs/remotes/p2p/") {
+                return Err(VcsError::InvalidRefName(raw_name.clone()));
+            }
+            raw_name.clone()
+        } else if let Some(branch) = raw_name.strip_prefix("refs/heads/") {
             format!("refs/remotes/netground/{branch}")
         } else if let Some(tag) = raw_name.strip_prefix("refs/tags/") {
             format!("refs/tags/{tag}")

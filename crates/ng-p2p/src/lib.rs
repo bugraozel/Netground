@@ -9,3 +9,7 @@ pub use protocol::*;
 pub use verify::*;
 pub mod store;
 pub use store::*;
+pub mod node;
+pub use node::*;
+pub mod client;
+pub use client::*;
