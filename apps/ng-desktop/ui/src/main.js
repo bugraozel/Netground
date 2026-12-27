@@ -15,6 +15,7 @@ import {
   createProjectFromTemplate,
   createSnapshot,
   detectAndInstallMcpClient,
+  exchangeMemberProfile,
   disconnectMcpClient,
   previewMcpConfig,
   exportColdBackup,
@@ -2438,6 +2439,18 @@ const actions = {
       });
     }
     store.pushToast({ kind: "success", message: "Profil taslağı bu cihaza kaydedildi." });
+  },
+  onExchangeMemberProfile: exchangeMemberProfile,
+  async onRefreshMemberProfiles(repoId) {
+    const channel = store.getState().activeChannel;
+    const [members, messages] = await Promise.all([
+      listRepoMembers(repoId),
+      readChannelMessages(repoId, channel),
+    ]);
+    const current = store.getState();
+    if (current.activeRepoId === repoId) {
+      store.setState(channel === current.activeChannel ? { members, messages } : { members });
+    }
   },
 };
 

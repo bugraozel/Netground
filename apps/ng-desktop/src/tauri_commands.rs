@@ -30,9 +30,9 @@ use crate::ai_assistant::{
 };
 use crate::backend::{
     BackupExportView, ChannelInfo, ChannelMessageView, CommitAndPushResult, CryptoProofView,
-    DesktopBackend, FetchView, IdentityOverview, McpConfigView, MemberVerificationView,
-    PaletteItem, PullView, RepoPolicyView, RestoredRepoView, SnapshotView, WorkspaceItem,
-    WorkspaceOverview,
+    DesktopBackend, FetchView, IdentityOverview, McpConfigView, MemberProfileExchange,
+    MemberVerificationView, PaletteItem, PullView, RepoPolicyView, RestoredRepoView, SnapshotView,
+    WorkspaceItem, WorkspaceOverview,
 };
 
 const DEFAULT_COMMIT_HISTORY_LIMIT: usize = 50;
@@ -563,6 +563,21 @@ pub async fn save_member_profile_draft(
     run_blocking(move || {
         backend
             .save_member_profile_draft(repo_id, &display_name, &requested_username)
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn exchange_member_profile(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    exchange: MemberProfileExchange,
+) -> Result<Option<String>, String> {
+    let backend = state.backend()?;
+    run_blocking(move || {
+        backend
+            .exchange_member_profile(repo_id, exchange)
             .map_err(err_str)
     })
     .await

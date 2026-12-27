@@ -5,7 +5,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use gix::ObjectId;
+use ng_core::member_profiles::{ProfileRegistry, ProfileRequest};
 use ng_core::store::MemberProfileDraft;
 
 mod p2p;
@@ -177,10 +179,23 @@ pub struct MemberVerificationView {
     pub user_pubkey_hash: String,
     pub member_tag: String,
     pub profile_draft: Option<MemberProfileDraft>,
+    pub confirmed_profile: Option<MemberProfileDraft>,
+    pub can_confirm_profiles: bool,
+    pub profile_registry_problem: bool,
     pub role: String,
     pub device_count: usize,
     pub safety_number: String,
     pub is_self: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum MemberProfileExchange {
+    Request,
+    Confirm { code: String },
+    Export,
+    Import { code: String },
+    Handover { code: String },
 }
 
 /// Command palette (`Ctrl+K`) result item across repositories, files, commits, and channels.
@@ -823,6 +838,9 @@ impl DesktopBackend {
             None => None,
         };
         let items = self.feed_for_path(&repo_path).await?;
+        let profiles = load_repo_state(&repo_path)
+            .and_then(|state| ProfileRegistry::new(&self.data_dir, &state.epochs)?.profiles())
+            .unwrap_or_default();
         let mut views = Vec::with_capacity(items.len());
 
         for item in items {
@@ -879,7 +897,11 @@ impl DesktopBackend {
                 epoch: item.epoch,
                 channel,
                 kind: kind.to_owned(),
-                author_hint: item.payload.author_display_hint,
+                author_hint: profiles
+                    .get(&item.author_pubkey_hash)
+                    .map_or(item.payload.author_display_hint, |profile| {
+                        profile.display_name.clone()
+                    }),
                 author_pubkey_hash: hex_encode(&item.author_pubkey_hash),
                 created_at_unix: item.payload.created_at_unix,
                 message,
@@ -1021,6 +1043,11 @@ impl DesktopBackend {
             .ok_or(CoreError::IdentityNotInitialized)?;
         let self_hash = self_root.pubkey_hash();
         let store = LocalStore::new(&self.data_dir);
+        let registry = ProfileRegistry::new(&self.data_dir, &state.epochs)?;
+        let verified_profiles = registry.profiles();
+        let profile_registry_problem = verified_profiles.is_err();
+        let profiles = verified_profiles.unwrap_or_default();
+        let device = self.vault.load_device_identity()?;
 
         let mut members = Vec::with_capacity(current_epoch.members.len());
         for member in &current_epoch.members {
@@ -1038,6 +1065,12 @@ impl DesktopBackend {
                 } else {
                     None
                 },
+                confirmed_profile: profiles.get(&member.user_pubkey_hash).cloned(),
+                can_confirm_profiles: is_self
+                    && device
+                        .as_ref()
+                        .is_some_and(|device| registry.can_confirm(device)),
+                profile_registry_problem: is_self && profile_registry_problem,
                 role: role.to_owned(),
                 device_count: member.devices.len(),
                 safety_number: format_safety_number(&self_root, &member.user_public),
@@ -1069,6 +1102,112 @@ impl DesktopBackend {
             display_name,
             requested_username,
         )?)
+    }
+
+    /// Exchange signed profile data explicitly, using the same verified project membership in
+    /// Server and P2P projects. The transfer code contains project profile metadata.
+    pub fn exchange_member_profile(
+        &self,
+        repo_id: Uuid,
+        exchange: MemberProfileExchange,
+    ) -> Result<Option<String>, DesktopBackendError> {
+        let state = load_repo_state(&self.resolve_repo_path(repo_id)?)?;
+        let member_hash = self
+            .vault
+            .load_root_public()?
+            .ok_or(CoreError::IdentityNotInitialized)?
+            .pubkey_hash();
+        let device = self
+            .vault
+            .load_device_identity()?
+            .ok_or(CoreError::IdentityNotInitialized)?;
+        let authorized = state.current_epoch()?.members.iter().any(|member| {
+            member.user_pubkey_hash == member_hash
+                && member.devices.iter().any(|entry| {
+                    entry.device_id == device.device_id
+                        && &entry.signing_vk == device.signing.verifying_key()
+                })
+        });
+        if !authorized {
+            return Err(CoreError::InvalidArgument(
+                "Bu cihazın proje üyeliği doğrulanamadı.".into(),
+            )
+            .into());
+        }
+        let registry = ProfileRegistry::new(&self.data_dir, &state.epochs)?;
+        let export = || {
+            registry
+                .export()
+                .map(|data| Some(format!("NGP1.{}", URL_SAFE_NO_PAD.encode(data))))
+        };
+        let decode = |code: &str, prefix: &str, limit: usize| -> Result<Vec<u8>, CoreError> {
+            let value = code
+                .trim()
+                .strip_prefix(prefix)
+                .filter(|value| value.len() <= limit)
+                .ok_or_else(|| CoreError::InvalidArgument("Profil kodu geçersiz.".into()))?;
+            URL_SAFE_NO_PAD
+                .decode(value)
+                .map_err(|_| CoreError::InvalidArgument("Profil kodu geçersiz.".into()))
+        };
+        match exchange {
+            MemberProfileExchange::Request => {
+                let profile = LocalStore::new(&self.data_dir)
+                    .load_member_profile_draft(repo_id, &member_hash)?
+                    .ok_or_else(|| {
+                        CoreError::InvalidArgument("Önce profil taslağını kaydet.".into())
+                    })?;
+                let request = registry.request(member_hash, &device, profile)?;
+                if registry.can_confirm(&device) {
+                    registry.confirm(&request, &device)?;
+                    return Ok(None);
+                }
+                let data = postcard::to_allocvec(&request)
+                    .map_err(|error| CoreError::Store(error.to_string()))?;
+                Ok(Some(format!("NGR1.{}", URL_SAFE_NO_PAD.encode(data))))
+            }
+            MemberProfileExchange::Confirm { code } => {
+                let bytes = decode(&code, "NGR1.", 8 * 1024)?;
+                let (request, extra): (ProfileRequest, _) = postcard::take_from_bytes(&bytes)
+                    .map_err(|_| CoreError::InvalidArgument("Profil isteği geçersiz.".into()))?;
+                if !extra.is_empty() {
+                    return Err(CoreError::InvalidArgument("Profil isteği geçersiz.".into()).into());
+                }
+                registry.confirm(&request, &device)?;
+                Ok(export()?)
+            }
+            MemberProfileExchange::Export => Ok(export()?),
+            MemberProfileExchange::Import { code } => {
+                registry.import(&decode(&code, "NGP1.", 12 * 1024 * 1024)?)?;
+                Ok(None)
+            }
+            MemberProfileExchange::Handover { code } => {
+                if code.len() > 32 * 1024 {
+                    return Err(CoreError::InvalidArgument(
+                        "Yönetici kimlik kodu çok uzun.".into(),
+                    )
+                    .into());
+                }
+                let bundle: MemberInviteBundle = serde_json::from_str(&code).map_err(|_| {
+                    CoreError::InvalidArgument("Yönetici kimlik kodu geçersiz.".into())
+                })?;
+                let next_hash = bundle.pubkey_hash();
+                let next_device = &bundle.device_public;
+                let match_member = state.current_epoch()?.members.iter().any(|entry| {
+                    entry.user_pubkey_hash == next_hash
+                        && entry.role == Role::Admin
+                        && entry.devices.contains(next_device)
+                });
+                if !match_member {
+                    return Err(CoreError::InvalidArgument(
+                        "Onay görevi yalnızca kayıtlı bir yönetici cihazına devredilebilir.".into(),
+                    )
+                    .into());
+                }
+                registry.handover(&device, next_hash, next_device.device_id)?;
+                Ok(export()?)
+            }
+        }
     }
 
     /// Case-insensitive bounded Command Palette search across repos, files, commits, and channels.

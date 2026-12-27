@@ -519,6 +519,12 @@ async fn encrypted_channels_inline_commit_refs_review_bridge_safety_numbers_and_
         .unwrap()
         .iter()
         .all(|member| member.profile_draft.is_none()));
+    assert!(bob_self.confirmed_profile.is_none());
+    bob.send_channel_message(repo_id, "genel", "Üye profili doğrulama mesajı")
+        .await
+        .unwrap();
+    alice.fetch_repo(repo_id).await.unwrap();
+    verify_profile_exchange(&alice, &bob, repo_id, "Deniz_42").await;
     assert_eq!(
         alice_view_of_bob.safety_number,
         bob_view_of_alice.safety_number
@@ -1523,6 +1529,7 @@ async fn two_desktop_backends_sync_without_server_and_shutdown_with_live_clone()
         .unwrap()
         .iter()
         .any(|m| m.message == "sunucusuz selam"));
+    verify_profile_exchange(&alice, &bob, repo.repo_id, "Deniz_42").await;
     // Bob publishes an independent worktree edit. Alice keeps the peer ref
     // separate until an explicit, safe pull advances her working tree.
     std::fs::write(bob_path.join("reply.txt"), b"from Bob").unwrap();
@@ -1585,6 +1592,132 @@ async fn two_desktop_backends_sync_without_server_and_shutdown_with_live_clone()
     ));
     probe.shutdown().await.unwrap();
     bob.shutdown_p2p().await.unwrap();
+}
+
+async fn verify_profile_exchange(
+    alice: &DesktopBackend,
+    bob: &DesktopBackend,
+    repo_id: uuid::Uuid,
+    requested: &str,
+) {
+    use ng_desktop::backend::MemberProfileExchange::{Confirm, Export, Import, Request};
+
+    let original = bob
+        .list_repo_members(repo_id)
+        .unwrap()
+        .into_iter()
+        .find(|member| member.is_self)
+        .unwrap();
+    let invite = bob.export_invite_bundle(None).unwrap();
+    let old_messages = alice.read_channel_messages(repo_id, None).await.unwrap();
+    let authored = old_messages
+        .iter()
+        .find(|message| message.author_pubkey_hash == original.user_pubkey_hash)
+        .expect("shared chat includes a message from the second device");
+
+    alice
+        .save_member_profile_draft(repo_id, "Deniz", &requested.to_uppercase())
+        .unwrap();
+    bob.save_member_profile_draft(repo_id, "Deniz", requested)
+        .unwrap();
+    let request = bob
+        .exchange_member_profile(repo_id, Request)
+        .unwrap()
+        .unwrap();
+    alice.exchange_member_profile(repo_id, Request).unwrap();
+    assert!(alice
+        .exchange_member_profile(repo_id, Confirm { code: request })
+        .unwrap_err()
+        .to_string()
+        .contains("zaten kullanılıyor"));
+    assert!(bob
+        .list_repo_members(repo_id)
+        .unwrap()
+        .iter()
+        .all(|member| member.confirmed_profile.is_none()));
+
+    let snapshot = alice
+        .exchange_member_profile(repo_id, Export)
+        .unwrap()
+        .unwrap();
+    bob.exchange_member_profile(repo_id, Import { code: snapshot })
+        .unwrap();
+    bob.save_member_profile_draft(repo_id, "Deniz", "Deniz_2")
+        .unwrap();
+    let request = bob
+        .exchange_member_profile(repo_id, Request)
+        .unwrap()
+        .unwrap();
+    let snapshot = alice
+        .exchange_member_profile(repo_id, Confirm { code: request })
+        .unwrap()
+        .unwrap();
+    bob.exchange_member_profile(repo_id, Import { code: snapshot })
+        .unwrap();
+
+    let members = bob.list_repo_members(repo_id).unwrap();
+    let current = members.iter().find(|member| member.is_self).unwrap();
+    assert_eq!(current.member_tag, original.member_tag);
+    assert_eq!(current.role, original.role);
+    assert_eq!(
+        current
+            .confirmed_profile
+            .as_ref()
+            .unwrap()
+            .requested_username,
+        "deniz_2"
+    );
+    assert_eq!(
+        current.confirmed_profile.as_ref().unwrap().display_name,
+        "Deniz"
+    );
+    assert_ne!(
+        current.member_tag,
+        members
+            .iter()
+            .find(|member| !member.is_self)
+            .unwrap()
+            .member_tag
+    );
+    let new_messages = alice.read_channel_messages(repo_id, None).await.unwrap();
+    let updated = new_messages
+        .iter()
+        .find(|message| message.event_hash_short == authored.event_hash_short)
+        .unwrap();
+    assert_eq!(updated.author_pubkey_hash, authored.author_pubkey_hash);
+    assert_eq!(updated.author_hint, "Deniz");
+
+    bob.save_member_profile_draft(repo_id, "Deniz Yeni", "deniz_yeni")
+        .unwrap();
+    let rename = bob
+        .exchange_member_profile(repo_id, Request)
+        .unwrap()
+        .unwrap();
+    let snapshot = alice
+        .exchange_member_profile(repo_id, Confirm { code: rename })
+        .unwrap()
+        .unwrap();
+    bob.exchange_member_profile(repo_id, Import { code: snapshot })
+        .unwrap();
+    assert_eq!(bob.export_invite_bundle(None).unwrap(), invite);
+    let renamed = bob
+        .list_repo_members(repo_id)
+        .unwrap()
+        .into_iter()
+        .find(|member| member.is_self)
+        .unwrap();
+    assert_eq!(renamed.member_tag, original.member_tag);
+    assert_eq!(
+        renamed.confirmed_profile.unwrap().requested_username,
+        "deniz_yeni"
+    );
+    let messages = alice.read_channel_messages(repo_id, None).await.unwrap();
+    let updated = messages
+        .iter()
+        .find(|message| message.event_hash_short == authored.event_hash_short)
+        .unwrap();
+    assert_eq!(updated.author_pubkey_hash, authored.author_pubkey_hash);
+    assert_eq!(updated.author_hint, "Deniz Yeni");
 }
 
 #[test]

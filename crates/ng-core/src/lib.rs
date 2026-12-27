@@ -28,6 +28,7 @@ use zeroize::Zeroizing;
 
 pub mod approval;
 pub mod backup;
+pub mod member_profiles;
 pub mod store;
 pub mod vault;
 

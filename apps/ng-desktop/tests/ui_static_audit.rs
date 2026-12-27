@@ -510,6 +510,7 @@ fn ui_shell_has_required_landmarks_tokens_and_core_modules() {
         "send_review_comment",
         "list_repo_members",
         "save_member_profile_draft",
+        "exchange_member_profile",
         "search_palette",
         "list_snapshots",
         "create_snapshot",
@@ -1217,8 +1218,8 @@ fn bridge_commands_match_tauri_commands_and_handler_registration() {
     let bridge_cmds: BTreeSet<String> = key_to_cmd.values().cloned().collect();
     assert_eq!(
         bridge_cmds.len(),
-        59,
-        "expected 59 canonical bridge commands"
+        60,
+        "expected 60 canonical bridge commands"
     );
 
     let invoked_cmds: BTreeSet<String> = bridge_args.keys().cloned().collect();

@@ -380,6 +380,7 @@ fn main() {
             tauri_commands::send_review_comment,
             tauri_commands::list_repo_members,
             tauri_commands::save_member_profile_draft,
+            tauri_commands::exchange_member_profile,
             tauri_commands::search_palette,
             tauri_commands::list_snapshots,
             tauri_commands::create_snapshot,

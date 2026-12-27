@@ -184,6 +184,34 @@ pub struct MemberProfileDraft {
     pub requested_username: String,
 }
 
+impl MemberProfileDraft {
+    pub fn new(display_name: &str, requested_username: &str) -> Result<Self, CoreError> {
+        let display_name = display_name.trim();
+        if display_name.is_empty()
+            || display_name.chars().count() > 64
+            || display_name.chars().any(char::is_control)
+        {
+            return Err(CoreError::InvalidArgument(
+                "Görünen ad 1–64 karakter olmalı.".into(),
+            ));
+        }
+        if !(3..=32).contains(&requested_username.len())
+            || !requested_username
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(CoreError::InvalidArgument(
+                "Kullanıcı adı 3–32 karakter olmalı. Harf, rakam ve alt çizgi kullanabilirsin."
+                    .into(),
+            ));
+        }
+        Ok(Self {
+            display_name: display_name.to_owned(),
+            requested_username: requested_username.to_ascii_lowercase(),
+        })
+    }
+}
+
 impl LocalStore {
     fn member_profile_draft_path(&self, repo_id: Uuid, member_hash: &[u8; 32]) -> PathBuf {
         let identity = blake3::Hash::from(*member_hash).to_hex();
@@ -214,29 +242,7 @@ impl LocalStore {
         display_name: &str,
         requested_username: &str,
     ) -> Result<MemberProfileDraft, CoreError> {
-        let display_name = display_name.trim();
-        if display_name.is_empty()
-            || display_name.chars().count() > 64
-            || display_name.chars().any(char::is_control)
-        {
-            return Err(CoreError::InvalidArgument(
-                "Görünen ad 1–64 karakter olmalı.".into(),
-            ));
-        }
-        if !(3..=32).contains(&requested_username.len())
-            || !requested_username
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
-            return Err(CoreError::InvalidArgument(
-                "Kullanıcı adı 3–32 karakter olmalı. Harf, rakam ve alt çizgi kullanabilirsin."
-                    .into(),
-            ));
-        }
-        let draft = MemberProfileDraft {
-            display_name: display_name.to_owned(),
-            requested_username: requested_username.to_ascii_lowercase(),
-        };
+        let draft = MemberProfileDraft::new(display_name, requested_username)?;
         let bytes = serde_json::to_vec(&draft)
             .map_err(|e| CoreError::Store(format!("failed to encode member profile draft: {e}")))?;
         write_file_atomic_with_mode(

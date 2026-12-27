@@ -33,7 +33,7 @@ function buildProfileDraftForm(member, state, actions) {
   const name = document.createElement("input");
   name.className = "input";
   name.required = true;
-  name.value = member.profile_draft?.display_name ?? state.profileName;
+  name.value = member.profile_draft?.display_name ?? member.confirmed_profile?.display_name ?? state.profileName;
   nameLabel.appendChild(name);
 
   const usernameLabel = document.createElement("label");
@@ -42,12 +42,12 @@ function buildProfileDraftForm(member, state, actions) {
   username.className = "input";
   username.required = true;
   username.maxLength = 32;
-  username.value = member.profile_draft?.requested_username ?? "";
+  username.value = member.profile_draft?.requested_username ?? member.confirmed_profile?.requested_username ?? "";
   usernameLabel.appendChild(username);
 
   const note = document.createElement("p");
   note.className = "text-xs text-muted";
-  note.textContent = "Taslak bu cihazda kalır. Kullanıcı adını ayırmaz.";
+  note.textContent = "Taslağı kaydettikten sonra Profil onayı bölümünden kullanıcı adını iste.";
   const feedback = document.createElement("div");
   feedback.setAttribute("role", "status");
   const save = document.createElement("button");
@@ -69,6 +69,120 @@ function buildProfileDraftForm(member, state, actions) {
   });
   form.append(nameLabel, usernameLabel, note, save, feedback);
   details.append(summary, form);
+  return details;
+}
+
+function buildProfileExchange(member, state, actions) {
+  const details = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.textContent = "Profil onayı";
+  const repoId = state.activeRepoId;
+  const label = document.createElement("label");
+  label.textContent = member.can_confirm_profiles ? "Üyeden gelen istek kodu" : "Yöneticiden gelen onay kodu";
+  const input = document.createElement("textarea");
+  input.className = "input";
+  input.rows = 2;
+  input.spellcheck = false;
+  label.appendChild(input);
+  const handover = document.createElement("details");
+  const handoverTitle = document.createElement("summary");
+  handoverTitle.textContent = "Onay görevini devret";
+  const handoverLabel = document.createElement("label");
+  handoverLabel.textContent = "Yeni onay cihazının yönetici kimlik kodu";
+  const handoverInput = document.createElement("textarea");
+  handoverInput.className = "input";
+  handoverInput.rows = 2;
+  handoverInput.spellcheck = false;
+  handoverLabel.appendChild(handoverInput);
+  const handoverNote = document.createElement("p");
+  handoverNote.className = "text-xs text-muted";
+  handoverNote.textContent = "Devirden sonra onayları yeni cihaz yapar. Çıkan onay kodunu yeni yöneticiye gönder.";
+  handover.append(handoverTitle, handoverNote, handoverLabel);
+  const feedback = document.createElement("p");
+  feedback.setAttribute("role", "status");
+  const note = document.createElement("p");
+  note.className = "text-xs text-muted";
+  note.textContent = member.can_confirm_profiles
+    ? "Onay kodunu yalnızca proje üyeleriyle paylaş."
+    : "İstek kodunu proje yöneticine gönder. Mevcut kullanıcı adın yeni bir onay gelene kadar aktif kalır.";
+  const buttons = document.createElement("div");
+  buttons.className = "row";
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "btn";
+  copy.hidden = true;
+  const result = document.createElement("textarea");
+  result.readOnly = true;
+  result.rows = 2;
+  result.className = "input";
+  result.hidden = true;
+  result.setAttribute("aria-label", "Paylaşılacak profil kodu");
+  let refreshOnClose = false;
+  copy.addEventListener("click", () => actions.onCopyText(result.value, "Profil kodu"));
+  details.addEventListener("toggle", async () => {
+    if (!details.open && refreshOnClose) {
+      refreshOnClose = false;
+      try {
+        await actions.onRefreshMemberProfiles(repoId);
+      } catch (error) {
+        feedback.textContent = String(error);
+      }
+    }
+  });
+
+  function addAction(title, action, container = buttons, codeInput = null) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn";
+    button.textContent = title;
+    button.addEventListener("click", async () => {
+      if (codeInput && !codeInput.value.trim()) {
+        feedback.textContent = "Önce kodu yapıştır.";
+        codeInput.focus();
+        return;
+      }
+      for (const control of details.querySelectorAll("button")) control.disabled = true;
+      copy.hidden = true;
+      result.hidden = true;
+      feedback.textContent = "İşleniyor…";
+      try {
+        const exchange = codeInput ? { action, code: codeInput.value } : { action };
+        const resultCode = await actions.onExchangeMemberProfile(repoId, exchange);
+        if (resultCode) {
+          refreshOnClose ||= action === "confirm" || action === "handover";
+          result.value = resultCode;
+          result.hidden = false;
+          copy.textContent = action === "request" ? "İstek kodunu kopyala" : "Onay kodunu kopyala";
+          copy.hidden = false;
+          feedback.textContent = action === "request"
+            ? "İstek hazır. Yönetici onayı bekleniyor."
+            : "Onay kodu hazır.";
+        } else {
+          await actions.onRefreshMemberProfiles(repoId);
+          feedback.textContent = "Profil kaydı güncellendi.";
+        }
+      } catch (error) {
+        feedback.textContent = String(error);
+      } finally {
+        for (const control of details.querySelectorAll("button")) control.disabled = false;
+      }
+    });
+    container.appendChild(button);
+  }
+
+  addAction(member.can_confirm_profiles ? "Profilimi onayla" : "Kullanıcı adını iste", "request");
+  addAction(member.can_confirm_profiles ? "İsteği onayla" : "Onayı uygula", member.can_confirm_profiles ? "confirm" : "import", buttons, input);
+  addAction("Onay kodu hazırla", "export");
+  buttons.appendChild(copy);
+  details.append(summary, note, label, buttons);
+  if (member.can_confirm_profiles) {
+    addAction("Bu cihaza devret", "handover", handover, handoverInput);
+    details.appendChild(handover);
+  }
+  if (member.profile_registry_problem) {
+    feedback.textContent = "Profil kaydı doğrulanamadı. Üye kimlikleri ve erişim izinleri kullanılabilir.";
+  }
+  details.append(result, feedback);
   return details;
 }
 
@@ -113,8 +227,15 @@ function buildMembersInspector(state, actions) {
     const id = document.createElement("span");
     id.className = "text-xs font-semibold";
     const fallback = `Üye ${String(member.member_tag || member.user_pubkey_hash || "").slice(0, 9)}`;
-    id.textContent = member.is_self ? (state.profileName || fallback) : fallback;
+    id.textContent = member.confirmed_profile?.display_name ?? (member.is_self ? (state.profileName || fallback) : fallback);
     idWrap.appendChild(id);
+    const handle = member.confirmed_profile ? `@${member.confirmed_profile.requested_username}` : "";
+    if (handle) {
+      const username = document.createElement("span");
+      username.className = "text-xs text-muted";
+      username.textContent = handle;
+      idWrap.appendChild(username);
+    }
     if (member.is_self) {
       const selfTag = document.createElement("span");
       selfTag.className = "badge badge-info";
@@ -173,20 +294,29 @@ function buildMembersInspector(state, actions) {
     safetyWrap.append(safety, copyBtn);
     card.append(devices, safetyWrap);
     if (member.is_self) {
-      card.appendChild(buildProfileDraftForm(member, state, actions));
+      card.append(buildProfileDraftForm(member, state, actions), buildProfileExchange(member, state, actions));
+      if (member.profile_draft && (
+        member.profile_draft.display_name !== member.confirmed_profile?.display_name
+        || member.profile_draft.requested_username !== member.confirmed_profile?.requested_username
+      )) {
+        const pending = document.createElement("p");
+        pending.className = "text-xs text-muted";
+        pending.textContent = `@${member.profile_draft.requested_username} onay bekliyor`;
+        card.appendChild(pending);
+      }
     }
     entries.push({
       card,
-      searchable: [id.textContent, member.member_tag].filter(Boolean).join(" ").toLocaleLowerCase("tr"),
+      searchable: [id.textContent.toLocaleLowerCase("tr"), handle, member.member_tag].filter(Boolean).join(" "),
     });
     section.appendChild(card);
   }
 
   search.addEventListener("input", () => {
-    const query = search.value.trim().toLocaleLowerCase("tr");
+    const query = search.value.trim();
     let matches = 0;
     for (const { card, searchable } of entries) {
-      card.hidden = !searchable.includes(query);
+      card.hidden = !searchable.includes(query.toLocaleLowerCase("tr")) && !searchable.includes(query.toLowerCase());
       if (!card.hidden) matches += 1;
     }
     results.textContent = query ? `${matches} üye bulundu.` : "";
