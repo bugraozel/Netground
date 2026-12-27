@@ -91,6 +91,26 @@ pub enum CoreError {
     Io(#[from] std::io::Error),
 }
 
+/// Preserve member identities and devices when assigning a role.
+pub fn members_with_role(
+    epoch: &EpochBundle,
+    target: [u8; 32],
+    role: Role,
+) -> Result<Vec<MemberEntry>, CoreError> {
+    let mut members = epoch.members.clone();
+    let member = members
+        .iter_mut()
+        .find(|member| member.user_pubkey_hash == target)
+        .ok_or_else(|| CoreError::InvalidArgument("Üye artık projede etkin değil.".into()))?;
+    member.role = role;
+    if members.iter().all(|member| member.role != Role::Admin) {
+        return Err(CoreError::InvalidArgument(
+            "Projede en az bir yönetici kalmalı.".into(),
+        ));
+    }
+    Ok(members)
+}
+
 /// Public identity metadata returned after initializing a local Netground identity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityBundle {
@@ -468,14 +488,42 @@ impl<T: SyncTransport> NetgroundClient<T> {
         path: &Path,
         target_pubkey_hash: [u8; 32],
     ) -> Result<u64, CoreError> {
+        self.change_member_access(path, target_pubkey_hash, None)
+            .await
+    }
+
+    /// Change an active member's role using the existing signed membership transition.
+    pub async fn set_member_role(
+        &self,
+        path: &Path,
+        target_pubkey_hash: [u8; 32],
+        role: Role,
+    ) -> Result<u64, CoreError> {
+        self.change_member_access(path, target_pubkey_hash, Some(role))
+            .await
+    }
+
+    async fn change_member_access(
+        &self,
+        path: &Path,
+        target_pubkey_hash: [u8; 32],
+        role: Option<Role>,
+    ) -> Result<u64, CoreError> {
         let mut state = load_server_state(path)?;
         let cached_policy = state.current_policy()?;
+        let summary = match role {
+            Some(role) => format!(
+                "change member {} to {role:?}",
+                short_hex(&target_pubkey_hash)
+            ),
+            None => format!("revoke member {}", short_hex(&target_pubkey_hash)),
+        };
         enforce_strict_mode(
             &cached_policy,
             self.approval_gate.as_ref(),
             ApprovalAction::AdminEpochChange {
                 repo_name: state.repo_name.clone(),
-                summary: format!("revoke member {}", short_hex(&target_pubkey_hash)),
+                summary: summary.clone(),
             },
         )
         .await?;
@@ -489,24 +537,39 @@ impl<T: SyncTransport> NetgroundClient<T> {
                 self.approval_gate.as_ref(),
                 ApprovalAction::AdminEpochChange {
                     repo_name: state.repo_name.clone(),
-                    summary: format!("revoke member {}", short_hex(&target_pubkey_hash)),
+                    summary,
                 },
             )
             .await?;
         }
 
         let prev_epoch = state.current_epoch()?.clone();
-        let new_members: Vec<MemberEntry> = prev_epoch
-            .members
-            .iter()
-            .filter(|m| m.user_pubkey_hash != target_pubkey_hash)
-            .cloned()
-            .collect();
-        if new_members.len() == prev_epoch.members.len() {
-            return Err(CoreError::InvalidArgument(
-                "target member is not active in this repository".into(),
-            ));
-        }
+        let new_members = match role {
+            Some(role) => {
+                if prev_epoch.member_role(&root_public.pubkey_hash()) != Some(Role::Admin) {
+                    return Err(CoreError::InvalidArgument(
+                        "Yalnızca yöneticiler rol değiştirebilir.".into(),
+                    ));
+                }
+                if prev_epoch.member_role(&target_pubkey_hash) == Some(role) {
+                    return Ok(prev_epoch.epoch);
+                }
+                members_with_role(&prev_epoch, target_pubkey_hash, role)?
+            }
+            None => {
+                if prev_epoch.member_role(&target_pubkey_hash).is_none() {
+                    return Err(CoreError::InvalidArgument(
+                        "target member is not active in this repository".into(),
+                    ));
+                }
+                prev_epoch
+                    .members
+                    .iter()
+                    .filter(|m| m.user_pubkey_hash != target_pubkey_hash)
+                    .cloned()
+                    .collect()
+            }
+        };
 
         let grant_social_history_to: Vec<[u8; 32]> =
             new_members.iter().map(|m| m.user_pubkey_hash).collect();

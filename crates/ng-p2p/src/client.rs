@@ -710,6 +710,11 @@ impl P2pClient {
             .await
             .map(|(epoch, _)| epoch)
     }
+    pub async fn set_member_role(&self, p: &Path, hash: Hash, role: Role) -> P2pResult<u64> {
+        self.rotate(p, Change::Role(hash, role))
+            .await
+            .map(|(epoch, _)| epoch)
+    }
     pub async fn update_repo_policy(&self, p: &Path, policy: RepoPolicy) -> P2pResult<u64> {
         self.rotate(p, Change::Policy(policy))
             .await
@@ -756,6 +761,13 @@ impl P2pClient {
                 members.retain(|m| m.user_pubkey_hash != target);
                 format!("revoke {target:?}")
             }
+            Change::Role(target, role) => {
+                if old.member_role(&target) == Some(role) {
+                    return Ok((old.epoch, old.policy));
+                }
+                members = ng_core::members_with_role(old, target, role)?;
+                format!("change member {target:?} to {role:?}")
+            }
             Change::Policy(new) => {
                 policy = new;
                 format!("update policy to {new:?}")
@@ -779,7 +791,11 @@ impl P2pClient {
         let mut grant: Vec<_> = old
             .members
             .iter()
-            .filter(|m| members.contains(m))
+            .filter(|m| {
+                members
+                    .iter()
+                    .any(|next| next.user_pubkey_hash == m.user_pubkey_hash)
+            })
             .map(|m| m.user_pubkey_hash)
             .collect();
         if let Some(invitee) = grant_invitee {
@@ -841,6 +857,7 @@ impl P2pClient {
 enum Change<'a> {
     Invite(&'a MemberInviteBundle, Role, bool),
     Revoke(Hash),
+    Role(Hash, Role),
     Policy(RepoPolicy),
     PolicyPatch(ng_core::RepoPolicyPatch),
 }

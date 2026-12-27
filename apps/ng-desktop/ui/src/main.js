@@ -55,6 +55,7 @@ import {
   restoreColdBackup,
   revokeMcpGrant,
   revokeMember,
+  setMemberRole,
   removeP2pPeer,
   restoreTimeMachineCommit,
   saveProjectChanges,
@@ -2378,6 +2379,24 @@ const actions = {
     } catch (err) {
       store.pushToast({ kind: "error", message: errMessage(err) });
     }
+  },
+  async onSetMemberRole(pubkeyHashHex, role) {
+    const project = store.selectActiveRepo();
+    if (!project) throw new Error("Önce bir proje seç.");
+    await setMemberRole(project.repo_id, pubkeyHashHex, role);
+    let syncPending = false;
+    if (project.sync_mode === "P2p") {
+      try {
+        const result = await syncP2pRepo(project.repo_id);
+        syncPending = Boolean(result.warnings?.length);
+      } catch {
+        syncPending = true;
+      }
+    }
+    store.pushToast(syncPending
+      ? { kind: "warning", message: "Rol bu cihazda kaydedildi. Eşitleme bekleniyor." }
+      : { kind: "success", message: "Üye rolü kaydedildi." });
+    await refreshOverview();
   },
   async onLoadMcpConfig(client, binPath) {
     const seq = ++mcpConfigSeq;

@@ -51,6 +51,7 @@ export const COMMANDS = Object.freeze({
   RESTORE_COLD_BACKUP: "restore_cold_backup",
   UPDATE_REPO_POLICY: "update_repo_policy",
   INVITE_MEMBER: "invite_member",
+  SET_MEMBER_ROLE: "set_member_role",
   REVOKE_MEMBER: "revoke_member",
 
   // MCP & Live Approvals
@@ -328,6 +329,10 @@ export function inviteMember(repoId, inviteJson, role = "Member") {
 
 export function revokeMember(repoId, pubkeyHashHex) {
   return invokeCommand(COMMANDS.REVOKE_MEMBER, { repoId, pubkeyHashHex });
+}
+
+export function setMemberRole(repoId, pubkeyHashHex, role) {
+  return invokeCommand(COMMANDS.SET_MEMBER_ROLE, { repoId, pubkeyHashHex, role });
 }
 
 // --- MCP & Live Approvals ---

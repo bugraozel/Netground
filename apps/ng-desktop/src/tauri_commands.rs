@@ -684,6 +684,20 @@ pub async fn invite_member(
 }
 
 #[tauri::command]
+pub async fn set_member_role(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    pubkey_hash_hex: String,
+    role: Role,
+) -> Result<u64, String> {
+    let backend = state.backend()?;
+    backend
+        .set_member_role(repo_id, &pubkey_hash_hex, role)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
 pub async fn revoke_member(
     state: State<'_, AppState>,
     repo_id: Uuid,

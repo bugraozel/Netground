@@ -665,6 +665,19 @@ impl DesktopBackend {
             .await?)
     }
 
+    pub(super) async fn set_p2p_member_role(
+        &self,
+        path: &Path,
+        target: [u8; 32],
+        role: Role,
+    ) -> Result<u64, DesktopBackendError> {
+        let _guard = self.p2p.operations.lock().await;
+        let state = load_repo_state(path)?;
+        let client = self.p2p_client().await?;
+        self.exchange_with_peers(&client, &state, false).await?;
+        Ok(client.set_member_role(path, target, role).await?)
+    }
+
     pub(super) async fn revoke_p2p(
         &self,
         path: &Path,

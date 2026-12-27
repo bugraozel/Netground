@@ -388,6 +388,7 @@ fn main() {
             tauri_commands::restore_cold_backup,
             tauri_commands::update_repo_policy,
             tauri_commands::invite_member,
+            tauri_commands::set_member_role,
             tauri_commands::revoke_member,
             tauri_commands::get_mcp_config,
             tauri_commands::list_mcp_grants,

@@ -189,6 +189,75 @@ function buildProfileExchange(member, state, actions) {
   return details;
 }
 
+const memberRoles = {
+  Admin: { label: "Yönetici", access: "İçeriği görüntüleyebilir, değişiklikleri paylaşabilir ve erişimi yönetebilir." },
+  Member: { label: "Üye", access: "İçeriği görüntüleyebilir ve değişiklikleri paylaşabilir." },
+  ReadOnly: { label: "Salt okunur", access: "İçeriği görüntüleyebilir." },
+};
+
+function buildMemberAccess(member, canManage, isLastAdmin, actions) {
+  const details = document.createElement("details");
+  const title = document.createElement("summary");
+  title.textContent = "Erişim";
+  const permissions = document.createElement("p");
+  permissions.textContent = memberRoles[member.role]?.access ?? "İzinler doğrulanamadı.";
+  details.append(title, permissions);
+  if (member.last_role_change_epoch != null) {
+    const history = document.createElement("p");
+    history.className = "text-xs text-muted";
+    history.textContent = `Son rol değişikliği üyelik kaydı ${member.last_role_change_epoch} ile doğrulandı.`;
+    details.appendChild(history);
+  }
+  if (!canManage || !memberRoles[member.role]) return details;
+  if (isLastAdmin) {
+    const note = document.createElement("p");
+    note.textContent = "Projede en az bir yönetici kalmalı.";
+    details.appendChild(note);
+    return details;
+  }
+  const form = document.createElement("form");
+  form.className = "stack";
+  const label = document.createElement("label");
+  label.textContent = "Yeni rol";
+  const select = document.createElement("select");
+  select.className = "input";
+  for (const [role, definition] of Object.entries(memberRoles)) {
+    const option = document.createElement("option");
+    option.value = role;
+    option.textContent = definition.label;
+    select.appendChild(option);
+  }
+  select.value = member.role;
+  label.appendChild(select);
+  const status = document.createElement("p");
+  status.setAttribute("role", "status");
+  const save = document.createElement("button");
+  save.type = "submit";
+  save.className = "btn";
+  save.textContent = "Rolü kaydet";
+  save.disabled = true;
+  select.addEventListener("change", () => {
+    save.disabled = select.value === member.role;
+    status.textContent = save.disabled ? "" : memberRoles[select.value].access;
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (save.disabled) return;
+    save.disabled = select.disabled = true;
+    status.textContent = "Rol kaydediliyor…";
+    try {
+      await actions.onSetMemberRole(member.user_pubkey_hash, select.value);
+      status.textContent = "Rol kaydedildi.";
+    } catch (error) {
+      status.textContent = error instanceof Error ? error.message : String(error);
+      save.disabled = select.disabled = false;
+    }
+  });
+  form.append(label, status, save);
+  details.appendChild(form);
+  return details;
+}
+
 function buildMembersInspector(state, actions) {
   const section = document.createElement("div");
   section.className = "inspector-section";
@@ -217,6 +286,8 @@ function buildMembersInspector(state, actions) {
   results.className = "text-xs text-muted";
   const entries = [];
   section.append(searchLabel, results);
+  const canManage = state.members.some((member) => member.is_self && member.role === "Admin");
+  const hasOneAdmin = state.members.filter((member) => member.role === "Admin").length === 1;
 
   for (const member of state.members) {
     const card = document.createElement("div");
@@ -253,8 +324,9 @@ function buildMembersInspector(state, actions) {
         : member.role === "ReadOnly"
           ? "badge"
           : "badge badge-info";
-    roleBadge.textContent = ({ Admin: "Yönetici", Member: "Üye", ReadOnly: "Salt okunur" })[member.role]
-      ?? String(member.role ?? "Üye");
+    const roleLabel = memberRoles[member.role]?.label;
+    roleBadge.textContent = roleLabel && ["Admin", "Member"].includes(member.role)
+      ? `${roleLabel} · Düzenleyebilir` : roleLabel ?? "Rol doğrulanamadı";
 
     top.append(idWrap, roleBadge);
 
@@ -295,7 +367,7 @@ function buildMembersInspector(state, actions) {
     );
 
     safetyWrap.append(safety, copyBtn);
-    card.append(devices, safetyWrap);
+    card.append(buildMemberAccess(member, canManage, hasOneAdmin && member.role === "Admin", actions), devices, safetyWrap);
     if (member.is_self) {
       card.append(buildProfileDraftForm(member, state, actions), buildProfileExchange(member, state, actions));
       if (member.profile_draft && (

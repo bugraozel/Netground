@@ -554,6 +554,7 @@ async fn encrypted_channels_inline_commit_refs_review_bridge_safety_numbers_and_
     assert!(channel_hits
         .iter()
         .any(|i| i.kind == "channel" && i.target == "duyurular"));
+    verify_member_role_changes(&alice, &bob, repo_id).await;
 }
 
 #[tokio::test]
@@ -1565,6 +1566,7 @@ async fn two_desktop_backends_sync_without_server_and_shutdown_with_live_clone()
             .unwrap()
             .verified
     );
+    verify_member_role_changes(&alice, &bob, repo.repo_id).await;
 
     let bridge = Arc::new(DesktopApprovalBridge::start(alice.data_dir()).unwrap());
     let (shutdown, _) = tokio::sync::watch::channel(false);
@@ -1592,6 +1594,69 @@ async fn two_desktop_backends_sync_without_server_and_shutdown_with_live_clone()
     ));
     probe.shutdown().await.unwrap();
     bob.shutdown_p2p().await.unwrap();
+}
+
+async fn verify_member_role_changes(
+    alice: &DesktopBackend,
+    bob: &DesktopBackend,
+    repo_id: uuid::Uuid,
+) {
+    let members = alice.list_repo_members(repo_id).unwrap();
+    let administrator = members.iter().find(|member| member.is_self).unwrap();
+    let teammate = members.iter().find(|member| !member.is_self).unwrap();
+    let target = &teammate.user_pubkey_hash;
+    assert!(alice
+        .set_member_role(repo_id, &administrator.user_pubkey_hash, Role::ReadOnly)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("en az bir yönetici"));
+    assert!(bob
+        .set_member_role(repo_id, target, Role::Admin)
+        .await
+        .is_err());
+    let downgraded_epoch = alice
+        .set_member_role(repo_id, target, Role::ReadOnly)
+        .await
+        .unwrap();
+    bob.fetch_repo(repo_id).await.unwrap();
+    let updated = bob
+        .list_repo_members(repo_id)
+        .unwrap()
+        .into_iter()
+        .find(|member| member.is_self)
+        .unwrap();
+    assert_eq!(updated.role, "ReadOnly");
+    assert_eq!(updated.member_tag, teammate.member_tag);
+    assert_eq!(updated.confirmed_profile, teammate.confirmed_profile);
+    assert_eq!(updated.last_role_change_epoch, Some(downgraded_epoch));
+    assert!(bob
+        .send_channel_message(repo_id, "genel", "read-only cannot post")
+        .await
+        .is_err());
+    assert!(!bob
+        .read_channel_messages(repo_id, None)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        alice
+            .set_member_role(repo_id, target, Role::ReadOnly)
+            .await
+            .unwrap(),
+        downgraded_epoch
+    );
+    assert!(
+        alice
+            .set_member_role(repo_id, target, Role::Member)
+            .await
+            .unwrap()
+            > downgraded_epoch
+    );
+    bob.fetch_repo(repo_id).await.unwrap();
+    bob.send_channel_message(repo_id, "genel", "restored publication permission")
+        .await
+        .unwrap();
 }
 
 async fn verify_profile_exchange(

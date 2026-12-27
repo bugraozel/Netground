@@ -183,6 +183,7 @@ pub struct MemberVerificationView {
     pub can_confirm_profiles: bool,
     pub profile_registry_problem: bool,
     pub role: String,
+    pub last_role_change_epoch: Option<u64>,
     pub device_count: usize,
     pub safety_number: String,
     pub is_self: bool,
@@ -1062,6 +1063,15 @@ impl DesktopBackend {
                 Role::Member => "Member",
                 Role::ReadOnly => "ReadOnly",
             };
+            let last_role_change_epoch = state.epochs.windows(2).rev().find_map(|pair| {
+                match (
+                    pair[0].member_role(&member.user_pubkey_hash),
+                    pair[1].member_role(&member.user_pubkey_hash),
+                ) {
+                    (Some(before), Some(after)) if before != after => Some(pair[1].epoch),
+                    _ => None,
+                }
+            });
             members.push(MemberVerificationView {
                 user_pubkey_hash: hex_encode(&member.user_pubkey_hash),
                 member_tag: state.member_tag(&member.user_pubkey_hash),
@@ -1077,6 +1087,7 @@ impl DesktopBackend {
                         .is_some_and(|device| registry.can_confirm(device)),
                 profile_registry_problem: is_self && profile_registry_problem,
                 role: role.to_owned(),
+                last_role_change_epoch,
                 device_count: member.devices.len(),
                 safety_number: format_safety_number(&self_root, &member.user_public),
                 is_self,
@@ -1495,6 +1506,22 @@ impl DesktopBackend {
         }
         let client = self.build_authenticated_client().await?;
         Ok(client.invite_member(&repo_path, &bundle, role).await?)
+    }
+
+    /// Assign a role using the same administrator and approval checks as membership changes.
+    pub async fn set_member_role(
+        &self,
+        repo_id: Uuid,
+        pubkey_hash_hex: &str,
+        role: Role,
+    ) -> Result<u64, DesktopBackendError> {
+        let target = parse_hex_32(pubkey_hash_hex)?;
+        let path = self.resolve_repo_path(repo_id)?;
+        if is_p2p(&path)? {
+            return self.set_p2p_member_role(&path, target, role).await;
+        }
+        let client = self.build_authenticated_client().await?;
+        Ok(client.set_member_role(&path, target, role).await?)
     }
 
     /// Revoke an active member by 64-character hex `pubkey_hash` and rotate epoch keys.
