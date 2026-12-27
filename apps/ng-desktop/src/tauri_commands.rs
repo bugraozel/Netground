@@ -553,6 +553,22 @@ pub async fn list_repo_members(
 }
 
 #[tauri::command]
+pub async fn save_member_profile_draft(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    display_name: String,
+    requested_username: String,
+) -> Result<ng_core::store::MemberProfileDraft, String> {
+    let backend = state.backend()?;
+    run_blocking(move || {
+        backend
+            .save_member_profile_draft(repo_id, &display_name, &requested_username)
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn search_palette(
     state: State<'_, AppState>,
     query: String,

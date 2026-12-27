@@ -497,6 +497,28 @@ async fn encrypted_channels_inline_commit_refs_review_bridge_safety_numbers_and_
     assert_eq!(bob_members.len(), 2);
     let alice_view_of_bob = alice_members.iter().find(|m| !m.is_self).unwrap();
     let bob_view_of_alice = bob_members.iter().find(|m| !m.is_self).unwrap();
+    let bob_self_view = bob_members.iter().find(|m| m.is_self).unwrap();
+    assert_eq!(alice_view_of_bob.member_tag, bob_self_view.member_tag);
+    assert_ne!(alice_view_of_bob.member_tag, bob_view_of_alice.member_tag);
+    assert_eq!(alice_view_of_bob.member_tag.len(), 33);
+    assert!(bob_self_view.profile_draft.is_none());
+    assert!(bob
+        .save_member_profile_draft(repo_id, "Deniz", "@bad name")
+        .is_err());
+    let profile = bob
+        .save_member_profile_draft(repo_id, " Deniz ", "Deniz_42")
+        .unwrap();
+    assert_eq!(profile.display_name, "Deniz");
+    assert_eq!(profile.requested_username, "deniz_42");
+    let bob_members = bob.list_repo_members(repo_id).unwrap();
+    let bob_self = bob_members.iter().find(|m| m.is_self).unwrap();
+    assert_eq!(bob_self.member_tag, bob_self_view.member_tag);
+    assert_eq!(bob_self.profile_draft.as_ref(), Some(&profile));
+    assert!(alice
+        .list_repo_members(repo_id)
+        .unwrap()
+        .iter()
+        .all(|member| member.profile_draft.is_none()));
     assert_eq!(
         alice_view_of_bob.safety_number,
         bob_view_of_alice.safety_number

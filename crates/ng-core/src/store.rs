@@ -127,6 +127,16 @@ impl From<LocalRepoStateV2> for LocalRepoState {
 }
 
 impl LocalRepoState {
+    /// A project-scoped reference for display. Authorization uses the member's full identity.
+    pub fn member_tag(&self, member_hash: &[u8; 32]) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"netground-member-tag-v1");
+        hasher.update(self.repo_id.as_bytes());
+        hasher.update(member_hash);
+        let hex = hasher.finalize().to_hex();
+        format!("#{}", &hex[..32])
+    }
+
     /// Construct initial local state for a newly initialized or cloned repository.
     pub fn new(repo_id: Uuid, repo_name: String, epochs: Vec<EpochBundle>) -> Self {
         Self {
@@ -167,7 +177,76 @@ pub struct LocalStore {
     base_dir: PathBuf,
 }
 
+/// A local profile edit awaiting a project username confirmation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberProfileDraft {
+    pub display_name: String,
+    pub requested_username: String,
+}
+
 impl LocalStore {
+    fn member_profile_draft_path(&self, repo_id: Uuid, member_hash: &[u8; 32]) -> PathBuf {
+        let identity = blake3::Hash::from(*member_hash).to_hex();
+        self.base_dir
+            .join("member-profile-drafts")
+            .join(repo_id.to_string())
+            .join(format!("{identity}.json"))
+    }
+
+    pub fn load_member_profile_draft(
+        &self,
+        repo_id: Uuid,
+        member_hash: &[u8; 32],
+    ) -> Result<Option<MemberProfileDraft>, CoreError> {
+        match std::fs::read(self.member_profile_draft_path(repo_id, member_hash)) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| CoreError::Store(format!("invalid member profile draft: {e}"))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn save_member_profile_draft(
+        &self,
+        repo_id: Uuid,
+        member_hash: &[u8; 32],
+        display_name: &str,
+        requested_username: &str,
+    ) -> Result<MemberProfileDraft, CoreError> {
+        let display_name = display_name.trim();
+        if display_name.is_empty()
+            || display_name.chars().count() > 64
+            || display_name.chars().any(char::is_control)
+        {
+            return Err(CoreError::InvalidArgument(
+                "Görünen ad 1–64 karakter olmalı.".into(),
+            ));
+        }
+        if !(3..=32).contains(&requested_username.len())
+            || !requested_username
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(CoreError::InvalidArgument(
+                "Kullanıcı adı 3–32 karakter olmalı. Harf, rakam ve alt çizgi kullanabilirsin."
+                    .into(),
+            ));
+        }
+        let draft = MemberProfileDraft {
+            display_name: display_name.to_owned(),
+            requested_username: requested_username.to_ascii_lowercase(),
+        };
+        let bytes = serde_json::to_vec(&draft)
+            .map_err(|e| CoreError::Store(format!("failed to encode member profile draft: {e}")))?;
+        write_file_atomic_with_mode(
+            &self.member_profile_draft_path(repo_id, member_hash),
+            &bytes,
+            Some(0o600),
+        )?;
+        Ok(draft)
+    }
+
     pub fn new(base_dir: impl Into<PathBuf>) -> Self {
         Self {
             base_dir: base_dir.into(),

@@ -23,6 +23,55 @@ function makeKvRow(key, value, mono = false) {
   return row;
 }
 
+function buildProfileDraftForm(member, state, actions) {
+  const details = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.textContent = "Profil taslağını düzenle";
+  const form = document.createElement("form");
+  const nameLabel = document.createElement("label");
+  nameLabel.textContent = "Görünen ad";
+  const name = document.createElement("input");
+  name.className = "input";
+  name.required = true;
+  name.value = member.profile_draft?.display_name ?? state.profileName;
+  nameLabel.appendChild(name);
+
+  const usernameLabel = document.createElement("label");
+  usernameLabel.textContent = "İstenen kullanıcı adı";
+  const username = document.createElement("input");
+  username.className = "input";
+  username.required = true;
+  username.maxLength = 32;
+  username.value = member.profile_draft?.requested_username ?? "";
+  usernameLabel.appendChild(username);
+
+  const note = document.createElement("p");
+  note.className = "text-xs text-muted";
+  note.textContent = "Taslak bu cihazda kalır. Kullanıcı adını ayırmaz.";
+  const feedback = document.createElement("div");
+  feedback.setAttribute("role", "status");
+  const save = document.createElement("button");
+  save.className = "btn";
+  save.type = "submit";
+  save.textContent = "Taslağı kaydet";
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    feedback.textContent = "Kaydediliyor…";
+    save.disabled = true;
+    try {
+      await actions.onSaveMemberProfileDraft(state.activeRepoId, name.value, username.value);
+      feedback.textContent = "Taslak kaydedildi.";
+    } catch (error) {
+      feedback.textContent = String(error);
+    } finally {
+      save.disabled = false;
+    }
+  });
+  form.append(nameLabel, usernameLabel, note, save, feedback);
+  details.append(summary, form);
+  return details;
+}
+
 function buildMembersInspector(state, actions) {
   const section = document.createElement("div");
   section.className = "inspector-section";
@@ -40,6 +89,18 @@ function buildMembersInspector(state, actions) {
     return section;
   }
 
+  const searchLabel = document.createElement("label");
+  searchLabel.textContent = "Üye ara";
+  const search = document.createElement("input");
+  search.type = "search";
+  search.className = "input";
+  searchLabel.appendChild(search);
+  const results = document.createElement("div");
+  results.setAttribute("role", "status");
+  results.className = "text-xs text-muted";
+  const entries = [];
+  section.append(searchLabel, results);
+
   for (const member of state.members) {
     const card = document.createElement("div");
     card.className = "member-row";
@@ -50,8 +111,9 @@ function buildMembersInspector(state, actions) {
     const idWrap = document.createElement("div");
     idWrap.className = "row";
     const id = document.createElement("span");
-    id.className = "mono text-xs font-semibold";
-    id.textContent = String(member.user_pubkey_hash ?? "").slice(0, 12);
+    id.className = "text-xs font-semibold";
+    const fallback = `Üye ${String(member.member_tag || member.user_pubkey_hash || "").slice(0, 9)}`;
+    id.textContent = member.is_self ? (state.profileName || fallback) : fallback;
     idWrap.appendChild(id);
     if (member.is_self) {
       const selfTag = document.createElement("span");
@@ -71,6 +133,21 @@ function buildMembersInspector(state, actions) {
       ?? String(member.role ?? "Üye");
 
     top.append(idWrap, roleBadge);
+
+    if (member.member_tag) {
+      const tag = document.createElement("button");
+      tag.type = "button";
+      tag.className = "btn btn-ghost";
+      tag.textContent = `Üye etiketi ${member.member_tag.slice(0, 9)}…`;
+      tag.title = member.member_tag;
+      tag.setAttribute("aria-label", `Üye etiketini kopyala ${member.member_tag}`);
+      tag.addEventListener("click", () =>
+        actions.onCopyText(member.member_tag, "Üye etiketi"),
+      );
+      card.append(top, tag);
+    } else {
+      card.appendChild(top);
+    }
 
     const devices = document.createElement("div");
     devices.className = "text-xs text-muted";
@@ -94,9 +171,26 @@ function buildMembersInspector(state, actions) {
     );
 
     safetyWrap.append(safety, copyBtn);
-    card.append(top, devices, safetyWrap);
+    card.append(devices, safetyWrap);
+    if (member.is_self) {
+      card.appendChild(buildProfileDraftForm(member, state, actions));
+    }
+    entries.push({
+      card,
+      searchable: [id.textContent, member.member_tag].filter(Boolean).join(" ").toLocaleLowerCase("tr"),
+    });
     section.appendChild(card);
   }
+
+  search.addEventListener("input", () => {
+    const query = search.value.trim().toLocaleLowerCase("tr");
+    let matches = 0;
+    for (const { card, searchable } of entries) {
+      card.hidden = !searchable.includes(query);
+      if (!card.hidden) matches += 1;
+    }
+    results.textContent = query ? `${matches} üye bulundu.` : "";
+  });
 
   const note = document.createElement("div");
   note.className = "status-banner status-banner--info";
@@ -266,7 +360,8 @@ export function renderInspector(container, activeRepo, state, actions) {
   else scroll.appendChild(buildRepoSummaryInspector(activeRepo));
 
   const details = document.createElement("details");
-  details.open = container.querySelector("details")?.open ?? (state.uiMode === "expert");
+  details.className = "inspector-verification-details";
+  details.open = container.querySelector(".inspector-verification-details")?.open ?? (state.uiMode === "expert");
   const summary = document.createElement("summary");
   summary.textContent = "Doğrulama ayrıntıları";
   const technical = document.createElement("div");

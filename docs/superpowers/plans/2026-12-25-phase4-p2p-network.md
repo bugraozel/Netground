@@ -1,4 +1,4 @@
-# Netground Phase 4 (4A / 4B / 4C) — Decentralized PQC P2P Network Implementation Plan
+# Netground Phase 4 (4A / 4B / 4C / 4D) — Decentralized PQC P2P Network Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -273,6 +273,8 @@ Expected: ALL FIVE commands exit `0` with 0 warnings, and both `target/debug/ng-
 
 ### Task 12 (4D-5): First-use usability, real network and release readiness
 
+Include Tasks 13–16 in the candidate review. Keep the Windows installer evidence below as validation of the earlier build.
+
 - [ ] Conduct a no-instructions first-use session with at least 3 representative people (new AI-assisted developer, casual collaborator, experienced developer). Each should independently create/open or join a project, locate chat and files, share/receive changes, locate history and initiate a safe recovery, and find AI settings. Target all core steps completed without terminal commands or needing to switch to a different mode, at least 90% overall task completion and no critical errors. Record help requests, failed steps, time-to-first-project (target ≤2 minutes excluding network/admin delays) and iterate; targets are acceptance criteria, not measured results.
 - [ ] Test real Windows builds with two independent physical devices and accounts on same LAN and different networks; direct/relay/seed path where available, invite verification, encrypted chat, bidirectional changes, offline/reconnect, concurrent changes, revocation and recovery. Record environment and results, no production personal data or unapproved external infrastructure. If a device or network is absent, mark this gate pending; loopback alone does not pass it.
 - [ ] Review permission boundaries, threat/failure scenarios, CSP/IPC parity, file-loss prevention, truthful labels, accessibility and performance on the supported Windows sizes; verify backup v1/v2 compatibility and clean-data startup/upgrade. Keep security findings explicit, not marketing claims.
@@ -319,3 +321,50 @@ All three install directories were gone. The tested NSIS package SHA-256 was `D9
 #### Pending beta gates
 
 Three representative first-use participants and two physical Windows devices on separate networks are currently unavailable. First-use success rates, direct/relay/seed behavior across devices, native 125%/150% scaling and hardware performance, and live third-party AI client connections remain unmeasured. A signed candidate and merge review remain pending.
+
+### Task 13 (4D-6): Member profiles and project usernames
+
+**Files:** `crates/ng-core/src/{lib,store,backup}.rs`, `apps/ng-desktop/src/{backend,tauri_commands,main}.rs`, roster and chat views under `apps/ng-desktop/ui/src/views/`.
+
+- [x] Add the project-scoped member reference tag, based on the project ID and the verified member identity. Verify that two independent clients see the same tag for the same project member. Expose search and copy in the roster.
+- [x] Store the current member's profile draft locally, scoped to the project and the verified identity. Validate the requested username and display name in the backend. Show the draft status with visible labels and inline validation in the roster.
+- [ ] Add a display name, a project-scoped `@username` and a stable project-scoped member tag. For example, two people can both display “Deniz” and have distinct handles and member tags. The member tag is a read-only reference on the member card and survives renames. Bind all three fields to the existing verified member identity. Keep invitations and verification tied to that identity.
+- [ ] Store the profile fields separately from the signed membership record. Validate usernames in the backend using 3–32 ASCII letters, digits or underscores, with lowercase comparison and no leading `@` in storage. Use a project registry with an authoritative claim decision tied to existing project administrators, including in P2P. While offline or awaiting confirmation, show the claim as pending and keep the last confirmed username active. Concurrent claims must resolve to at most one confirmed owner. Handle conflicts without changing membership, message attribution or access.
+- [ ] Preserve existing accounts, messages and invites. Use the existing name or safe identity fallback for older records. Members can choose a username without recreating their profile. Add field labels and inline conflict feedback. Show the display name in chat, and the username and copyable member tag in the member card and member search.
+- [ ] Test duplicate display names, case-insensitive collisions, simultaneous claims from two clients, offline status, renames, older profiles and backup restore. Confirm chat and invite attribution across a rename. Run targeted core and desktop tests and record results.
+
+**Checkpoint:** The local draft does not reserve a username or update another device. Existing Server and P2P sync paths carry membership epochs, content and chat. Task 13 still needs an authoritative, ordered claim record that each client can verify and replay, with a compatibility path for clients that do not understand it. Keep that record separate from role grants and use the existing member identity for chat and invitations. Tasks 14–16 follow the shared-profile acceptance tests.
+
+**Evidence for the local slice:** 44 desktop tests passed, including the 59-command IPC parity audit and the two-user integration test for shared member tags, local draft isolation and username normalization. The browser fixture passed member search, inline validation and saving after a rejected draft. Desktop Clippy and formatting passed.
+
+**Next implementation step:** Define a versioned project profile registry. Use a single authorized publisher at a time so two administrators on disconnected networks cannot each confirm the same name. Bind a confirmation to the project, member, current membership epoch and previous registry revision. An offline client can prepare a claim and keeps using its last confirmed name. Readers verify revisions against project membership, surface conflicting confirmations and keep the last unambiguous state. Test duplicate claims and authority handover before wiring confirmation into both transports. Keep the local draft separate from the shared profile in backup and restore.
+
+### Task 14 (4D-7): Project roles and read/edit permissions
+
+**Files:** membership checks in `crates/ng-core/src/lib.rs`, role checks in the relevant sync/social paths, `apps/ng-desktop/src/{backend,tauri_commands,main}.rs`, and the project member settings. Review current `Role::{Admin,Member,ReadOnly}` and its persisted and wire representations in `crates/ng-crypto/src/membership.rs` before implementation.
+
+| Project role shown in the UI | Read authorized project data | Publish project edits | Moderate team chat | Manage access and project security |
+| --- | --- | --- | --- | --- |
+| Administrator | Yes | Yes | Yes | Yes |
+| Moderator | Yes | Yes | Yes | No |
+| Member | Yes | Yes | Own messages under existing rules | No |
+| Read-only member | Yes | No | No | No |
+
+- [ ] Treat these roles as project-level presets. “Can view” and “Can edit” describe access to shared project content. Preserve existing history rules and local editing behavior. Moderator authority covers explicitly supported chat moderation operations only. Specify each operation and its effect before exposing it. Keep member admission, removal, role assignment and security policy changes under the existing administrator checks.
+- [ ] Enforce permissions in the backend and at remote acceptance, including requests from older clients, CLI and AI where applicable. Preserve all existing approval checks. Map existing roles to their equivalents and keep existing epoch and backup data readable. Gate moderator actions on version compatibility and confirmed authorization. Refuse unsupported changes with a clear status. Prevent removal or demotion of the last administrator.
+- [ ] Show the role and its effective permissions under **Access** in Member settings. Preview the effect of a role change, record successful changes in the audit trail, and show pending or failed updates explicitly. Granting and revoking access follow the existing membership and history policy.
+- [ ] Test each allowed and denied action, forged UI state, direct calls, stale or revoked membership and role upgrades/downgrades across Server and P2P paths that support the change. Verify that older clients do not gain unintended access and that a moderator cannot assign roles.
+
+### Task 15 (4D-8): Custom project task labels
+
+**Files:** `crates/ng-core/src/{lib,store,backup}.rs`, `apps/ng-desktop/src/{backend,tauri_commands,main}.rs`, and the roster and project settings UI.
+
+- [ ] Store a project label catalog and assignments separately from member profiles and role grants. Allow several labels per member, such as Backend, Frontend and Designer. Start with administrator-managed creation, assignment, rename and removal. Use stable label IDs so a rename preserves assignments.
+- [ ] Provide a separate **Task labels** control. Show labeled chips in the roster and support filtering by label. Keep the controls keyboard accessible and use text alongside color. The roster must still show the member's security role independently.
+- [ ] Keep labels out of permission evaluation. Renaming, assigning and removing a label must leave effective permissions and membership unchanged. Reject unauthorized edits to the label catalog and assignments.
+- [ ] Test multiple labels, duplicate label names within a project, rename and deletion, persistence and backup restore. Verify that a label called “Administrator” grants zero permissions, including when assigned to a read-only member.
+
+### Task 16 (4D-9): Membership workflow acceptance
+
+- [ ] Run the profile, invite, role-change and label workflows across two isolated identities and an upgraded existing project. Verify that chat, sharing, sync, recovery and existing AI restrictions still work. Check offline changes, reconnect and a restored profile.
+- [ ] Use the existing Netground UI components. Verify that name fields have visible labels, member cards are usable by keyboard, and users can identify who can edit without opening technical details. Record automated and Sandbox evidence in Task 12. Physical-device and first-use sessions remain pending until participants and devices are available.

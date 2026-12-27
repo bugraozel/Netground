@@ -40,6 +40,7 @@ export const COMMANDS = Object.freeze({
   SEND_COMMIT_PING: "send_commit_ping",
   SEND_REVIEW_COMMENT: "send_review_comment",
   LIST_REPO_MEMBERS: "list_repo_members",
+  SAVE_MEMBER_PROFILE_DRAFT: "save_member_profile_draft",
   SEARCH_PALETTE: "search_palette",
 
   // Backup & Security
@@ -274,6 +275,10 @@ export function sendReviewComment({
 
 export function listRepoMembers(repoId) {
   return invokeCommand(COMMANDS.LIST_REPO_MEMBERS, { repoId });
+}
+
+export function saveMemberProfileDraft(repoId, displayName, requestedUsername) {
+  return invokeCommand(COMMANDS.SAVE_MEMBER_PROFILE_DRAFT, { repoId, displayName, requestedUsername });
 }
 
 export function searchPalette(query = "") {

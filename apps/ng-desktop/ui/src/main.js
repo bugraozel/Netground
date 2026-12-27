@@ -43,6 +43,7 @@ import {
   listP2pEquivocations,
   listRepoFiles,
   listRepoMembers,
+  saveMemberProfileDraft,
   listSnapshots,
   listenEvent,
   pullRepo,
@@ -2427,6 +2428,16 @@ const actions = {
   },
   onCopyText(text, label) {
     copyToClipboard(text, label);
+  },
+  async onSaveMemberProfileDraft(repoId, displayName, requestedUsername) {
+    const draft = await saveMemberProfileDraft(repoId, displayName, requestedUsername);
+    const current = store.getState();
+    if (current.activeRepoId === repoId) {
+      store.setState({
+        members: current.members.map((member) => member.is_self ? { ...member, profile_draft: draft } : member),
+      });
+    }
+    store.pushToast({ kind: "success", message: "Profil taslağı bu cihaza kaydedildi." });
   },
 };
 

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gix::ObjectId;
+use ng_core::store::MemberProfileDraft;
 
 mod p2p;
 mod worktree_tools;
@@ -174,6 +175,8 @@ pub struct ChannelMessageView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberVerificationView {
     pub user_pubkey_hash: String,
+    pub member_tag: String,
+    pub profile_draft: Option<MemberProfileDraft>,
     pub role: String,
     pub device_count: usize,
     pub safety_number: String,
@@ -1017,9 +1020,11 @@ impl DesktopBackend {
             .load_root_public()?
             .ok_or(CoreError::IdentityNotInitialized)?;
         let self_hash = self_root.pubkey_hash();
+        let store = LocalStore::new(&self.data_dir);
 
         let mut members = Vec::with_capacity(current_epoch.members.len());
         for member in &current_epoch.members {
+            let is_self = member.user_pubkey_hash == self_hash;
             let role = match member.role {
                 Role::Admin => "Admin",
                 Role::Member => "Member",
@@ -1027,13 +1032,43 @@ impl DesktopBackend {
             };
             members.push(MemberVerificationView {
                 user_pubkey_hash: hex_encode(&member.user_pubkey_hash),
+                member_tag: state.member_tag(&member.user_pubkey_hash),
+                profile_draft: if is_self {
+                    store.load_member_profile_draft(repo_id, &self_hash)?
+                } else {
+                    None
+                },
                 role: role.to_owned(),
                 device_count: member.devices.len(),
                 safety_number: format_safety_number(&self_root, &member.user_public),
-                is_self: member.user_pubkey_hash == self_hash,
+                is_self,
             });
         }
         Ok(members)
+    }
+
+    /// Store only the current member's local draft. This never reserves a username.
+    pub fn save_member_profile_draft(
+        &self,
+        repo_id: Uuid,
+        display_name: &str,
+        requested_username: &str,
+    ) -> Result<MemberProfileDraft, DesktopBackendError> {
+        let state = load_repo_state(&self.resolve_repo_path(repo_id)?)?;
+        let hash = self
+            .vault
+            .load_root_public()?
+            .ok_or(CoreError::IdentityNotInitialized)?
+            .pubkey_hash();
+        if state.current_epoch()?.member_role(&hash).is_none() {
+            return Err(CoreError::InvalidArgument("Bu projede üye kaydın yok.".into()).into());
+        }
+        Ok(LocalStore::new(&self.data_dir).save_member_profile_draft(
+            repo_id,
+            &hash,
+            display_name,
+            requested_username,
+        )?)
     }
 
     /// Case-insensitive bounded Command Palette search across repos, files, commits, and channels.
