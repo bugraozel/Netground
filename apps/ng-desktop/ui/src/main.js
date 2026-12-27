@@ -2440,7 +2440,18 @@ const actions = {
     }
     store.pushToast({ kind: "success", message: "Profil taslağı bu cihaza kaydedildi." });
   },
-  onExchangeMemberProfile: exchangeMemberProfile,
+  async onExchangeMemberProfile(repoId, exchange) {
+    const code = await exchangeMemberProfile(repoId, exchange);
+    if (exchange.action !== "export" && hasTauriRuntime()) {
+      const project = store.getState().workspaces.find((item) => item.repo_id === repoId);
+      if (project?.sync_mode === "P2p") {
+        void syncP2pRepo(repoId).catch(() => fetchRepo(repoId)).catch(() => {});
+      } else {
+        void fetchRepo(repoId).catch(() => {});
+      }
+    }
+    return code;
+  },
   async onRefreshMemberProfiles(repoId) {
     const channel = store.getState().activeChannel;
     const [members, messages] = await Promise.all([
@@ -2775,7 +2786,7 @@ async function bootstrap() {
     const repoName = matchedRepo?.repo_name || signalRepoId.slice(0, 8);
     const toastKey = `${signalRepoId}:${signalKind}`;
 
-    if (shouldEmitSignalToast(toastKey, signalSeq)) {
+    if (signalKind !== "ProfilesUpdated" && shouldEmitSignalToast(toastKey, signalSeq)) {
       store.pushToast({
         kind: "info",
         message: formatRepoSignalToast(repoName, signalKind),

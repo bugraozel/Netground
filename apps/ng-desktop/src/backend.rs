@@ -839,7 +839,11 @@ impl DesktopBackend {
         };
         let items = self.feed_for_path(&repo_path).await?;
         let profiles = load_repo_state(&repo_path)
-            .and_then(|state| ProfileRegistry::new(&self.data_dir, &state.epochs)?.profiles())
+            .and_then(|state| {
+                let registry = ProfileRegistry::new(&self.data_dir, &state.epochs)?;
+                let _ = registry.merge_restored_snapshot(&repo_path);
+                registry.profiles()
+            })
             .unwrap_or_default();
         let mut views = Vec::with_capacity(items.len());
 
@@ -1044,8 +1048,9 @@ impl DesktopBackend {
         let self_hash = self_root.pubkey_hash();
         let store = LocalStore::new(&self.data_dir);
         let registry = ProfileRegistry::new(&self.data_dir, &state.epochs)?;
+        let restore_problem = registry.merge_restored_snapshot(&repo_path).is_err();
         let verified_profiles = registry.profiles();
-        let profile_registry_problem = verified_profiles.is_err();
+        let profile_registry_problem = restore_problem || verified_profiles.is_err();
         let profiles = verified_profiles.unwrap_or_default();
         let device = self.vault.load_device_identity()?;
 
@@ -1087,7 +1092,8 @@ impl DesktopBackend {
         display_name: &str,
         requested_username: &str,
     ) -> Result<MemberProfileDraft, DesktopBackendError> {
-        let state = load_repo_state(&self.resolve_repo_path(repo_id)?)?;
+        let repo_path = self.resolve_repo_path(repo_id)?;
+        let state = load_repo_state(&repo_path)?;
         let hash = self
             .vault
             .load_root_public()?
@@ -1111,7 +1117,8 @@ impl DesktopBackend {
         repo_id: Uuid,
         exchange: MemberProfileExchange,
     ) -> Result<Option<String>, DesktopBackendError> {
-        let state = load_repo_state(&self.resolve_repo_path(repo_id)?)?;
+        let repo_path = self.resolve_repo_path(repo_id)?;
+        let state = load_repo_state(&repo_path)?;
         let member_hash = self
             .vault
             .load_root_public()?
@@ -1135,6 +1142,7 @@ impl DesktopBackend {
             .into());
         }
         let registry = ProfileRegistry::new(&self.data_dir, &state.epochs)?;
+        registry.merge_restored_snapshot(&repo_path)?;
         let export = || {
             registry
                 .export()
@@ -1162,6 +1170,7 @@ impl DesktopBackend {
                     registry.confirm(&request, &device)?;
                     return Ok(None);
                 }
+                registry.queue_request(&request)?;
                 let data = postcard::to_allocvec(&request)
                     .map_err(|error| CoreError::Store(error.to_string()))?;
                 Ok(Some(format!("NGR1.{}", URL_SAFE_NO_PAD.encode(data))))

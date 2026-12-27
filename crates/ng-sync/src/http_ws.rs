@@ -305,6 +305,72 @@ impl HttpWsTransport {
 
 #[async_trait]
 impl SyncTransport for HttpWsTransport {
+    async fn fetch_profiles(
+        &self,
+        repo_id: Uuid,
+        author: [u8; 32],
+        epoch: u64,
+        revision: u64,
+        request: bool,
+    ) -> Result<Option<crate::profile_sync::ProfilePacket>, SyncError> {
+        use std::fmt::Write as _;
+        let mut hex = String::with_capacity(64);
+        for byte in author {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        let response = self
+            .client
+            .get(self.url(&format!("/repos/{repo_id}/profiles/{hex}")))
+            .query(&[
+                ("epoch", epoch),
+                ("after", revision),
+                ("request", u64::from(request)),
+            ])
+            .bearer_auth(self.require_token().await?)
+            .send()
+            .await
+            .map_err(|error| SyncError::Network(error.to_string()))?;
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::NO_CONTENT
+        ) {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(map_error_response(response).await);
+        }
+        let bytes =
+            read_capped_success_bytes(response, crate::profile_sync::MAX_PROFILE_PACKET_BYTES)
+                .await?;
+        postcard::from_bytes(&bytes)
+            .map(Some)
+            .map_err(|error| SyncError::Protocol(error.to_string()))
+    }
+
+    async fn publish_profiles(
+        &self,
+        packet: &crate::profile_sync::ProfilePacket,
+    ) -> Result<(), SyncError> {
+        let bytes =
+            postcard::to_stdvec(packet).map_err(|error| SyncError::Protocol(error.to_string()))?;
+        let response = self
+            .client
+            .put(self.url(&format!("/repos/{}/profiles", packet.repo_id)))
+            .bearer_auth(self.require_token().await?)
+            .header(CONTENT_TYPE, BLOB_CONTENT_TYPE)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|error| SyncError::Network(error.to_string()))?;
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            return Ok(());
+        }
+        check_empty_response(response).await
+    }
+
     async fn register_identity(
         &self,
         pubkey_hash: [u8; 32],

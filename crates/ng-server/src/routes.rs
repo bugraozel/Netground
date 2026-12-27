@@ -588,6 +588,97 @@ async fn authorize_read(
     Ok(())
 }
 
+#[derive(Deserialize)]
+pub struct ProfileQuery {
+    epoch: u64,
+    after: u64,
+    #[serde(default)]
+    request: u8,
+}
+
+pub async fn fetch_profiles(
+    State(state): State<AppState>,
+    Path((repo_id, author)): Path<(Uuid, String)>,
+    Query(query): Query<ProfileQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let user = auth::authenticate_headers(&state.db, &headers).await?;
+    let access = state
+        .db
+        .load_repo_access(repo_id, &user.pubkey_hash)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    require_role(
+        &access.latest_epoch,
+        access.role,
+        &user,
+        &[Role::Admin, Role::Member, Role::ReadOnly],
+    )?;
+    let author = blake3::Hash::from_hex(author)
+        .map_err(|_| ApiError::BadRequest("invalid profile author".into()))?;
+    if query.request > 1 {
+        return Err(ApiError::BadRequest("invalid profile mailbox".into()));
+    }
+    let request = query.request == 1;
+    if request && access.role != Some(Role::Admin) && author.as_bytes() != &user.pubkey_hash {
+        return Err(ApiError::Forbidden("profile request access denied".into()));
+    }
+    if access.latest_epoch.epoch != query.epoch {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let bytes = state
+        .db
+        .fetch_profile_packet(
+            repo_id,
+            *author.as_bytes(),
+            query.epoch,
+            query.after,
+            request,
+        )
+        .await?;
+    Ok(match bytes {
+        Some(bytes) => ([(CONTENT_TYPE, BLOB_CONTENT_TYPE)], bytes).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
+}
+
+pub async fn publish_profiles(
+    State(state): State<AppState>,
+    Path(repo_id): Path<Uuid>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let user = auth::authenticate_headers(&state.db, &headers).await?;
+    let packet: ng_sync::profile_sync::ProfilePacket = postcard::from_bytes(&bytes)
+        .map_err(|_| ApiError::BadRequest("invalid profile packet".into()))?;
+    if packet.repo_id != repo_id || packet.author != user.pubkey_hash {
+        return Err(ApiError::Forbidden("profile author mismatch".into()));
+    }
+    let mut tx = state.db.begin_immediate().await?;
+    let access = load_repo_access_on(&mut tx, repo_id, &user.pubkey_hash)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let allowed: &[_] = if packet.is_request() {
+        &[Role::Admin, Role::Member, Role::ReadOnly]
+    } else {
+        &[Role::Admin]
+    };
+    require_role(&access.latest_epoch, access.role, &user, allowed)?;
+    packet
+        .verify(&access.latest_epoch)
+        .map_err(|error| ApiError::Forbidden(error.to_string()))?;
+    let changed = crate::db::Database::store_profile_packet(&mut tx, &packet, &bytes).await?;
+    tx.commit().await.map_err(crate::db::db_err)?;
+    if changed {
+        state.signals.publish(RepoSignal {
+            repo_id,
+            kind: SignalKind::ProfilesUpdated,
+            seq: packet.revision,
+        });
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(crate) fn require_role<'a>(
     latest_epoch: &'a EpochBundle,
     db_role: Option<Role>,

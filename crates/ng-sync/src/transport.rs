@@ -191,6 +191,7 @@ pub enum SignalKind {
     ManifestUpdated,
     SocialEventAppended,
     SnapshotCreated,
+    ProfilesUpdated,
 }
 
 /// Real-time WebSocket notification frame emitted by `ng-server`.
@@ -204,6 +205,24 @@ pub struct RepoSignal {
 /// Transport abstraction separating Netground client logic from the underlying sync backend.
 #[async_trait]
 pub trait SyncTransport: Send + Sync {
+    async fn fetch_profiles(
+        &self,
+        _repo_id: Uuid,
+        _author: [u8; 32],
+        _epoch: u64,
+        _revision: u64,
+        _request: bool,
+    ) -> Result<Option<crate::profile_sync::ProfilePacket>, SyncError> {
+        Ok(None)
+    }
+
+    async fn publish_profiles(
+        &self,
+        _packet: &crate::profile_sync::ProfilePacket,
+    ) -> Result<(), SyncError> {
+        Ok(())
+    }
+
     async fn register_identity(
         &self,
         pubkey_hash: [u8; 32],

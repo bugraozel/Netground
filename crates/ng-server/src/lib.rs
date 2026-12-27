@@ -152,6 +152,16 @@ pub async fn build_router(config: ServerConfig) -> Result<Router, ServerError> {
             ROUTE_REPO_SNAPSHOTS,
             post(routes::create_snapshot).get(routes::list_snapshots),
         )
+        .route(
+            ng_sync::profile_sync::PROFILE_ROUTE,
+            get(routes::fetch_profiles),
+        )
+        .route(
+            ng_sync::profile_sync::PROFILE_UPLOAD_ROUTE,
+            axum::routing::put(routes::publish_profiles).layer(DefaultBodyLimit::max(
+                ng_sync::profile_sync::MAX_PROFILE_PACKET_BYTES,
+            )),
+        )
         .route(ROUTE_WS_REPO, get(ws::ws_handler))
         .layer(DefaultBodyLimit::max(MAX_DEFAULT_BODY_BYTES))
         .with_state(state);

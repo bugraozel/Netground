@@ -1,5 +1,6 @@
 //! One bidirectional QUIC stream per RPC. A leading byte selects the frame
-//! limit before allocation. Only signed blob pages may use the larger class.
+//! limit before allocation. Signed blob pages and signed profile packets may use
+//! the larger class.
 use crate::*;
 use futures_util::StreamExt;
 use iroh::{
@@ -72,12 +73,15 @@ trait Frame: Serialize + DeserializeOwned {
 }
 impl Frame for P2pRequest {
     fn blob(&self) -> bool {
-        matches!(self, Self::Push(Record::Blobs(_)))
+        matches!(self, Self::Push(Record::Blobs(_)) | Self::PushProfiles(_))
     }
 }
 impl Frame for P2pResponse {
     fn blob(&self) -> bool {
-        matches!(self, Self::Record(Record::Blobs(_)))
+        matches!(
+            self,
+            Self::Record(Record::Blobs(_)) | Self::Profiles(Some(_))
+        )
     }
 }
 async fn write(mut tx: SendStream, v: &impl Frame) -> P2pResult<()> {
@@ -154,8 +158,10 @@ impl Service {
             P2pRequest::GetRepoSummary { repo_id }
             | P2pRequest::FetchId { repo_id, .. }
             | P2pRequest::Has { repo_id, .. }
-            | P2pRequest::FetchRecord { repo_id, .. } => *repo_id,
+            | P2pRequest::FetchRecord { repo_id, .. }
+            | P2pRequest::FetchProfiles { repo_id, .. } => *repo_id,
             P2pRequest::Push(record) => record.repo_id(),
+            P2pRequest::PushProfiles(packet) => packet.repo_id,
         };
         if let Some(repos) = &self.inbound_repos {
             if !repos.read().await.contains(&requested_repo) {
@@ -166,8 +172,10 @@ impl Service {
             P2pRequest::GetRepoSummary { repo_id }
             | P2pRequest::FetchId { repo_id, .. }
             | P2pRequest::Has { repo_id, .. }
-            | P2pRequest::FetchRecord { repo_id, .. } => db.check_read(*repo_id).await?,
+            | P2pRequest::FetchRecord { repo_id, .. }
+            | P2pRequest::FetchProfiles { repo_id, .. } => db.check_read(*repo_id).await?,
             P2pRequest::Push(r) => db.check_admission(r)?,
+            P2pRequest::PushProfiles(packet) => db.check_read(packet.repo_id).await?,
         }
         Ok(match q {
             P2pRequest::GetRepoSummary { repo_id } => R::Summary {
@@ -181,6 +189,29 @@ impl Service {
             P2pRequest::Has { repo_id, hash } => R::Present(db.has(repo_id, hash).await?),
             P2pRequest::FetchRecord { repo_id, index } => {
                 R::Record(db.record(repo_id, index).await?)
+            }
+            P2pRequest::FetchProfiles {
+                repo_id,
+                author,
+                epoch,
+                after,
+                request,
+            } => R::Profiles(
+                db.profile_packet(repo_id, author, epoch, after, request)
+                    .await?,
+            ),
+            P2pRequest::PushProfiles(packet) => {
+                if db.store_profile_packet(&packet).await? {
+                    let _ = self.events.send(P2pEvent::Stored {
+                        repo_id: packet.repo_id,
+                    });
+                    let _ = self
+                        .notify(GossipAnnouncement::Updated {
+                            repo_id: packet.repo_id,
+                        })
+                        .await;
+                }
+                R::Ok
             }
             P2pRequest::Push(r) => {
                 let repo_id = r.repo_id();
@@ -566,6 +597,40 @@ impl P2pNode {
                 }
             }
         }
+        if let Some(epoch) = self.store().epochs(repo_id).await?.last() {
+            for (author, request) in profile_slots(epoch) {
+                let after = self
+                    .store()
+                    .profile_packet(repo_id, author, epoch.epoch, 0, request)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map_or(0, |packet| packet.revision);
+                match rpc(
+                    &conn,
+                    P2pRequest::FetchProfiles {
+                        repo_id,
+                        author,
+                        epoch: epoch.epoch,
+                        after,
+                        request,
+                    },
+                )
+                .await
+                {
+                    Ok(P2pResponse::Profiles(Some(packet)))
+                        if packet.repo_id == repo_id
+                            && packet.author == author
+                            && packet.is_request() == request =>
+                    {
+                        let _ = self.store().store_profile_packet(&packet).await;
+                    }
+                    Ok(P2pResponse::Profiles(_)) => {}
+                    // A peer on the previous protocol version closes the stream.
+                    _ => break,
+                }
+            }
+        }
         Ok(())
     }
     pub async fn push_record(&self, t: &PeerTicketPayload, r: Record) -> P2pResult<()> {
@@ -592,9 +657,35 @@ impl P2pNode {
             }
             push(&conn, self.store().record(repo_id, index).await?).await?;
         }
+        if let Some(epoch) = self.store().epochs(repo_id).await?.last() {
+            for (author, request) in profile_slots(epoch) {
+                if let Ok(Some(packet)) = self
+                    .store()
+                    .profile_packet(repo_id, author, epoch.epoch, 0, request)
+                    .await
+                {
+                    if !matches!(
+                        rpc(&conn, P2pRequest::PushProfiles(packet)).await,
+                        Ok(P2pResponse::Ok)
+                    ) {
+                        break;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
+
+fn profile_slots(epoch: &ng_crypto::EpochBundle) -> impl Iterator<Item = (Hash, bool)> + '_ {
+    epoch.members.iter().flat_map(|member| {
+        [true, false]
+            .into_iter()
+            .filter(|request| *request || member.role == ng_crypto::Role::Admin)
+            .map(|request| (member.user_pubkey_hash, request))
+    })
+}
+
 async fn push(conn: &Connection, r: Record) -> P2pResult<()> {
     if !matches!(rpc(conn, P2pRequest::Push(r)).await?, P2pResponse::Ok) {
         return Err(invalid());

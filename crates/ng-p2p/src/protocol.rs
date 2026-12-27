@@ -188,11 +188,30 @@ impl Record {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum P2pRequest {
-    GetRepoSummary { repo_id: Uuid },
-    FetchId { repo_id: Uuid, index: u64 },
-    Has { repo_id: Uuid, hash: Hash },
-    FetchRecord { repo_id: Uuid, index: u64 },
+    GetRepoSummary {
+        repo_id: Uuid,
+    },
+    FetchId {
+        repo_id: Uuid,
+        index: u64,
+    },
+    Has {
+        repo_id: Uuid,
+        hash: Hash,
+    },
+    FetchRecord {
+        repo_id: Uuid,
+        index: u64,
+    },
     Push(Record),
+    FetchProfiles {
+        repo_id: Uuid,
+        author: Hash,
+        epoch: u64,
+        after: u64,
+        request: bool,
+    },
+    PushProfiles(ng_sync::profile_sync::ProfilePacket),
 }
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +231,7 @@ pub enum P2pResponse {
         latest_epoch: u64,
     },
     Error(String),
+    Profiles(Option<ng_sync::profile_sync::ProfilePacket>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

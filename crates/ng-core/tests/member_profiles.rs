@@ -142,6 +142,27 @@ fn two_devices_request_the_same_project_username() {
     authority.confirm(&rename, &admin_device).unwrap();
     assert!(authority.confirm(&retry, &admin_device).is_err());
     let renamed = authority.export().unwrap();
+    let (_, epoch_key, _, _) =
+        ng_crypto::unwrap_epoch_keys_for_member(&epochs[1], &admin_device.kem).unwrap();
+    let sealed = authority.seal_snapshot(&epoch_key).unwrap().unwrap();
+    assert!(!sealed
+        .ciphertext
+        .windows(b"deniz_3".len())
+        .any(|bytes| bytes == b"deniz_3"));
+    let restored_path = tempdir().unwrap();
+    let backup_replica = ProfileRegistry::new(restored_path.path(), &epochs).unwrap();
+    assert!(backup_replica
+        .open_snapshot(
+            &sealed,
+            &ng_crypto::SocialEpochKey::generate(epoch_key.epoch),
+        )
+        .is_err());
+    let restored = backup_replica.open_snapshot(&sealed, &epoch_key).unwrap();
+    backup_replica.import(&restored).unwrap();
+    assert_eq!(
+        backup_replica.profiles().unwrap()[&loser].requested_username,
+        "deniz_3"
+    );
     let mut tampered = renamed.clone();
     *tampered.last_mut().unwrap() ^= 1;
     assert!(right_registry.import(&tampered).is_err());

@@ -334,6 +334,9 @@ impl DesktopBackend {
         push: bool,
     ) -> Result<Vec<String>, DesktopBackendError> {
         let peers = self.peers(state.repo_id)?;
+        if let Ok(path) = self.resolve_repo_path(state.repo_id) {
+            let _ = client.sync_member_profiles(&path, state).await;
+        }
         let mut failures = Vec::new();
         let mut received = false;
         let mut reachable = Vec::new();

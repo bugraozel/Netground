@@ -2,7 +2,8 @@
 //! Keep every signed page's original order, storing each ciphertext only once.
 use super::*;
 use ng_core::backup::{check_dest_dir_untouched, ArchivedRecord, ColdBackupArchiveV2};
-use ng_crypto::{HybridKemKeypair, RecoveryKit};
+use ng_core::member_profiles::ProfileRegistry;
+use ng_crypto::{unwrap_epoch_keys_for_member, HybridKemKeypair, RecoveryKit};
 use std::{collections::HashSet, fs};
 
 impl P2pClient {
@@ -61,6 +62,13 @@ impl P2pClient {
         }
         if store.count(id).await? != count {
             return Err(invalid("journal changed during backup"));
+        }
+        let latest = data.epochs.last().ok_or(P2pError::NotFound)?;
+        let (_, key, _, _) = unwrap_epoch_keys_for_member(latest, &self.device.kem)?;
+        let registry = ProfileRegistry::new(self.local.base_dir(), &data.epochs)?;
+        registry.merge_restored_snapshot(p)?;
+        if let Some(snapshot) = registry.seal_snapshot(&key)? {
+            data.journal.push(ArchivedRecord::Profiles(snapshot));
         }
         data.write(out, &self.device.signing)?;
         Ok(())
@@ -154,6 +162,9 @@ fn unpack(
             }
             Record::Blobs(page)
         }
+        ArchivedRecord::Profiles(_) => {
+            return Err(invalid("unexpected profile attachment position"))
+        }
     };
     if r.repo_id() != data.repo_id {
         return Err(invalid("mixed repository archive"));
@@ -173,6 +184,15 @@ async fn restore(
     let empty = check_dest_dir_untouched(dest)?;
     let (vcs, social) = unwrap_all_epoch_keys_for_kem(&data.epochs, kem)?;
     let latest = data.epochs.last().ok_or(P2pError::NotFound)?;
+    let snapshot = if matches!(data.journal.last(), Some(ArchivedRecord::Profiles(_))) {
+        let Some(ArchivedRecord::Profiles(snapshot)) = data.journal.pop() else {
+            return Err(invalid("invalid profile attachment"));
+        };
+        let key = social.get(&latest.epoch).ok_or(P2pError::Denied)?;
+        Some(ProfileRegistry::new(local.base_dir(), &data.epochs)?.open_snapshot(&snapshot, key)?)
+    } else {
+        None
+    };
     enforce_strict_mode(
         &latest.policy,
         gate,
@@ -235,6 +255,10 @@ async fn restore(
         let refs = P2pClient::import_records(&staged, work.path(), &mut state, &vcs).await?;
         checkout_admin(work.path(), &state, &refs)?;
         save_repo_state(work.path(), &state)?;
+        if let Some(snapshot) = snapshot.as_deref() {
+            ProfileRegistry::new(local.base_dir(), &state.epochs)?
+                .stage_restored_snapshot(work.path(), snapshot)?;
+        }
         let pending = store.stage_restore(&staged, id).await?;
         if empty {
             if let Err(e) = fs::remove_dir(dest) {

@@ -4,6 +4,7 @@ use thiserror::Error;
 
 pub mod http_ws;
 pub mod pin;
+pub mod profile_sync;
 pub mod transport;
 
 pub use http_ws::{validate_server_url, HttpWsTransport};

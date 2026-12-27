@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ng_crypto::{
-    unwrap_epoch_keys_for_member, verify_epoch_bundle, EpochBundle, HybridKemKeypair,
-    HybridSignature, HybridSigningKeypair, HybridVerifyingKey, MemberEntry, RecoveryKit,
-    SocialEpochKey, VcsEpochKey,
+    unwrap_epoch_keys_for_member, verify_epoch_bundle, EncryptedEnvelope, EpochBundle,
+    HybridKemKeypair, HybridSignature, HybridSigningKeypair, HybridVerifyingKey, MemberEntry,
+    RecoveryKit, SocialEpochKey, VcsEpochKey,
 };
 use ng_social::{verify_and_decrypt_event, SignedSocialEvent};
 use ng_sync::LocalStatePin;
@@ -17,11 +17,14 @@ use ng_vcs::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::member_profiles::ProfileRegistry;
 use crate::store::{save_repo_state, write_file_atomic, LocalRepoState, RepoSyncMode};
 use crate::{CoreError, DecryptedFeedItem};
 
 /// Fixed 8-byte header identifying Netground `.ngbak` cold backup archives.
 pub const COLD_BACKUP_MAGIC: &[u8; 8] = b"NGBAK001";
+const PROFILE_BACKUP_MAGIC: &[u8; 8] = b"NGBAK003";
+const PROFILE_BACKUP_DOMAIN: &str = "netground-v1-server-backup-profiles";
 
 /// Domain separator for hybrid PQC signatures covering `.ngbak` cold backup archives.
 pub const COLD_BACKUP_SIG_DOMAIN: &str = "netground-v1-cold-backup";
@@ -107,6 +110,7 @@ pub(crate) fn build_and_write_cold_backup(
     exporter_signer: &HybridSigningKeypair,
     exporter_pubkey_hash: [u8; 32],
     out_file: &Path,
+    profiles: Option<EncryptedEnvelope>,
 ) -> Result<BackupSummary, CoreError> {
     let latest_epoch = epochs
         .last()
@@ -141,8 +145,17 @@ pub(crate) fn build_and_write_cold_backup(
         .map_err(|e| CoreError::Store(format!("failed to encode cold backup archive: {e}")))?;
 
     let mut out_bytes = Vec::with_capacity(COLD_BACKUP_MAGIC.len() + encoded_archive.len());
-    out_bytes.extend_from_slice(COLD_BACKUP_MAGIC);
+    out_bytes.extend_from_slice(if profiles.is_some() {
+        PROFILE_BACKUP_MAGIC
+    } else {
+        COLD_BACKUP_MAGIC
+    });
     out_bytes.extend_from_slice(&encoded_archive);
+    if let Some(profiles) = profiles {
+        postcard::to_io(&profiles, &mut out_bytes).map_err(bad_archive)?;
+        let signature = exporter_signer.sign(PROFILE_BACKUP_DOMAIN, &out_bytes);
+        postcard::to_io(&signature, &mut out_bytes).map_err(bad_archive)?;
+    }
 
     write_file_atomic(out_file, &out_bytes)?;
 
@@ -160,9 +173,14 @@ pub(crate) fn build_and_write_cold_backup(
 /// Parse a `.ngbak` archive, reject trailing bytes, verify the full `EpochBundle` chain, and
 /// verify the exporter's Hybrid PQC signature against the latest verified epoch.
 pub fn parse_and_verify_cold_backup(bytes: &[u8]) -> Result<ColdBackupArchive, CoreError> {
-    if bytes.len() < COLD_BACKUP_MAGIC.len()
-        || &bytes[..COLD_BACKUP_MAGIC.len()] != COLD_BACKUP_MAGIC
-    {
+    parse_with_profiles(bytes).map(|(archive, _)| archive)
+}
+
+pub(crate) fn parse_with_profiles(
+    bytes: &[u8],
+) -> Result<(ColdBackupArchive, Option<EncryptedEnvelope>), CoreError> {
+    let has_profiles = bytes.starts_with(PROFILE_BACKUP_MAGIC);
+    if !has_profiles && !bytes.starts_with(COLD_BACKUP_MAGIC) {
         return Err(CoreError::BackupIntegrityFailed(
             "invalid .ngbak magic header".into(),
         ));
@@ -172,11 +190,24 @@ pub fn parse_and_verify_cold_backup(bytes: &[u8]) -> Result<ColdBackupArchive, C
         postcard::take_from_bytes::<ColdBackupArchive>(&bytes[COLD_BACKUP_MAGIC.len()..]).map_err(
             |e| CoreError::BackupIntegrityFailed(format!("corrupt .ngbak archive encoding: {e}")),
         )?;
-    if !rest.is_empty() {
+    let profiles = if has_profiles {
+        let (profiles, tail) =
+            postcard::take_from_bytes::<EncryptedEnvelope>(rest).map_err(bad_archive)?;
+        let (signature, extra) =
+            postcard::take_from_bytes::<HybridSignature>(tail).map_err(bad_archive)?;
+        if !extra.is_empty()
+            || profiles.ciphertext.len() > crate::member_profiles::MAX_PROFILE_ENVELOPE_BYTES
+        {
+            return Err(bad_archive("invalid profile backup extension"));
+        }
+        Some((profiles, signature, &bytes[..bytes.len() - tail.len()]))
+    } else if !rest.is_empty() {
         return Err(CoreError::BackupIntegrityFailed(
             "unexpected trailing bytes in .ngbak archive".into(),
         ));
-    }
+    } else {
+        None
+    };
 
     if archive.epochs.is_empty() {
         return Err(CoreError::BackupIntegrityFailed(
@@ -237,7 +268,14 @@ pub fn parse_and_verify_cold_backup(bytes: &[u8]) -> Result<ColdBackupArchive, C
     )
     .map_err(|_| CoreError::BackupIntegrityFailed("invalid backup archive signature".into()))?;
 
-    Ok(archive)
+    let profiles = profiles
+        .map(|(profiles, signature, signed)| {
+            verify_member_sig(exporter, PROFILE_BACKUP_DOMAIN, signed, &signature)
+                .map_err(|_| bad_archive("invalid profile backup signature"))?;
+            Ok::<_, CoreError>(profiles)
+        })
+        .transpose()?;
+    Ok((archive, profiles))
 }
 
 /// Restore a `.ngbak` cold backup completely offline using any active member's `RecoveryKit`.
@@ -255,13 +293,14 @@ pub fn restore_cold_backup(
     let dest_existed_empty = check_dest_dir_untouched(dest_dir)?;
 
     let bytes = std::fs::read(backup_file)?;
-    let archive = parse_and_verify_cold_backup(&bytes)?;
+    let (archive, profiles) = parse_with_profiles(&bytes)?;
     restore_verified_archive(
         archive,
         recovery_kit_bytes,
         passphrase,
         dest_dir,
         dest_existed_empty,
+        profiles,
     )
 }
 
@@ -271,6 +310,7 @@ pub(crate) fn restore_verified_archive(
     passphrase: &str,
     dest_dir: &Path,
     dest_existed_empty: bool,
+    profiles: Option<EncryptedEnvelope>,
 ) -> Result<RestoredRepoSummary, CoreError> {
     let root = RecoveryKit::open(recovery_kit_bytes, passphrase)?;
     let root_hash = root.pubkey_hash();
@@ -434,6 +474,14 @@ pub(crate) fn restore_verified_archive(
         sync_mode: RepoSyncMode::Server,
     };
     save_repo_state(staging.path(), &state)?;
+    if let Some(envelope) = profiles {
+        let key = social_keys
+            .get(&state.current_epoch()?.epoch)
+            .ok_or_else(|| bad_archive("missing profile epoch key"))?;
+        let registry = ProfileRegistry::new(staging.path(), &state.epochs)?;
+        let snapshot = registry.open_snapshot(&envelope, key)?;
+        registry.stage_restored_snapshot(staging.path(), &snapshot)?;
+    }
 
     if dest_existed_empty {
         std::fs::remove_dir(dest_dir)?;
@@ -862,6 +910,7 @@ pub enum ArchivedRecord {
         header: Vec<u8>,
         hashes: Vec<[u8; 32]>,
     },
+    Profiles(EncryptedEnvelope),
 }
 fn bad_archive(reason: impl ToString) -> CoreError {
     CoreError::BackupIntegrityFailed(reason.to_string())

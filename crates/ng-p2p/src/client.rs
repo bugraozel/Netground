@@ -130,6 +130,58 @@ impl P2pClient {
     fn keys(&self, s: &LocalRepoState) -> P2pResult<EpochKeyMaps> {
         Ok(unwrap_all_epoch_keys_for_kem(&s.epochs, &self.device.kem)?)
     }
+
+    pub async fn sync_member_profiles(&self, path: &Path, state: &LocalRepoState) -> P2pResult<()> {
+        let epoch = state.current_epoch()?;
+        let (_, keys) = self.keys(state)?;
+        let Some(key) = keys.get(&epoch.epoch) else {
+            return Ok(());
+        };
+        let registry =
+            ng_core::member_profiles::ProfileRegistry::new(self.local.base_dir(), &state.epochs)?;
+        registry.merge_restored_snapshot(path)?;
+        let store = self.node.store();
+        for member in &epoch.members {
+            if member.role == Role::Admin {
+                if let Some(packet) = store
+                    .profile_packet(
+                        state.repo_id,
+                        member.user_pubkey_hash,
+                        epoch.epoch,
+                        registry.revision()?,
+                        false,
+                    )
+                    .await?
+                {
+                    let _ = registry.receive_packet(&packet, key);
+                }
+            }
+        }
+        let author = self.identity.pubkey_hash();
+        if registry.can_confirm(&self.device) {
+            for member in &epoch.members {
+                if let Some(packet) = store
+                    .profile_packet(state.repo_id, member.user_pubkey_hash, epoch.epoch, 0, true)
+                    .await?
+                {
+                    let _ = registry.receive_request(&packet, key, &self.device);
+                }
+            }
+        } else if let Some(packet) = registry.pending_request_packet(author, &self.device, key)? {
+            store.store_profile_packet(&packet).await?;
+        }
+        if let Some(packet) = registry.publish_packet(author, &self.device, key)? {
+            if store.store_profile_packet(&packet).await? {
+                let _ = self
+                    .node
+                    .broadcast_announcement(GossipAnnouncement::Updated {
+                        repo_id: state.repo_id,
+                    })
+                    .await;
+            }
+        }
+        Ok(())
+    }
     async fn refresh(
         &self,
         p: &Path,
@@ -193,7 +245,9 @@ impl P2pClient {
         Ok(heads)
     }
     async fn materialize(&self, p: &Path, s: &mut LocalRepoState) -> P2pResult<Refs> {
-        Self::import_records(self.node.store(), p, s, &self.keys(s)?.0).await
+        let refs = Self::import_records(self.node.store(), p, s, &self.keys(s)?.0).await?;
+        let _ = self.sync_member_profiles(p, s).await;
+        Ok(refs)
     }
     async fn import_records(
         store: &P2pRepoStore,

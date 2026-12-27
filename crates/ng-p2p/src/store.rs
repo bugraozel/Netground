@@ -95,7 +95,10 @@ impl P2pRepoStore {
  CREATE INDEX IF NOT EXISTS streams ON journal(repo,kind,stream,seq);
  CREATE TABLE IF NOT EXISTS chunks(repo BLOB,page BLOB, pos INTEGER,logical BLOB,cipher BLOB,PRIMARY KEY(repo,page,pos));
  CREATE INDEX IF NOT EXISTS logical ON chunks(repo,logical);
- CREATE TABLE IF NOT EXISTS quarantine(repo BLOB,stream BLOB,PRIMARY KEY(repo,stream));").execute(&db).await?;
+ CREATE TABLE IF NOT EXISTS quarantine(repo BLOB,stream BLOB,PRIMARY KEY(repo,stream));
+ CREATE TABLE IF NOT EXISTS profile_packets(
+ repo BLOB, author BLOB, epoch INTEGER, revision INTEGER, request INTEGER, packet BLOB,
+ PRIMARY KEY(repo,author,request));").execute(&db).await?;
         Ok(Self {
             db,
             base: dir.join("p2p-blobs"),
@@ -103,9 +106,118 @@ impl P2pRepoStore {
             additional: None,
         })
     }
+    pub(crate) async fn profile_packet(
+        &self,
+        repo: Uuid,
+        author: Hash,
+        epoch: u64,
+        after: u64,
+        request: bool,
+    ) -> P2pResult<Option<ng_sync::profile_sync::ProfilePacket>> {
+        self.check_read(repo).await?;
+        let bytes: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT packet FROM profile_packets
+            WHERE repo=? AND author=? AND epoch=? AND revision>? AND request=?
+            AND epoch=(SELECT MAX(seq) FROM journal WHERE repo=? AND kind='epoch')
+            AND NOT EXISTS(SELECT 1 FROM quarantine WHERE repo=? AND stream=X'')",
+        )
+        .bind(repo.as_bytes().as_slice())
+        .bind(author.as_slice())
+        .bind(epoch as i64)
+        .bind(i64::try_from(after).unwrap_or(i64::MAX))
+        .bind(request)
+        .bind(repo.as_bytes().as_slice())
+        .bind(repo.as_bytes().as_slice())
+        .fetch_optional(&self.db)
+        .await?;
+        bytes
+            .map(|bytes| postcard::from_bytes(&bytes).map_err(P2pError::from))
+            .transpose()
+    }
+
+    pub(crate) async fn store_profile_packet(
+        &self,
+        packet: &ng_sync::profile_sync::ProfilePacket,
+    ) -> P2pResult<bool> {
+        self.check_read(packet.repo_id).await?;
+        let repo = packet.repo_id.as_bytes().as_slice();
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let bytes: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM journal
+            WHERE repo=? AND kind='epoch' AND NOT EXISTS(SELECT 1 FROM quarantine WHERE repo=? AND stream=X'')
+            ORDER BY seq DESC LIMIT 1")
+            .bind(repo).bind(repo).fetch_optional(&mut *tx).await?;
+        let Record::Epoch(epoch) = metadata(&bytes.ok_or(P2pError::Denied)?)? else {
+            return Err(P2pError::Denied);
+        };
+        packet.verify(&epoch).map_err(|_| P2pError::Denied)?;
+        let bytes = postcard::to_stdvec(packet)?;
+        if bytes.len() > ng_sync::profile_sync::MAX_PROFILE_PACKET_BYTES {
+            return Err(P2pError::Quota);
+        }
+        sqlx::query("DELETE FROM profile_packets WHERE repo=? AND epoch<?")
+            .bind(repo)
+            .bind(packet.epoch as i64)
+            .execute(&mut *tx)
+            .await?;
+        let result = sqlx::query(
+            "INSERT INTO profile_packets VALUES(?,?,?,?,?,?) ON CONFLICT(repo,author,request) DO UPDATE
+            SET epoch=excluded.epoch, revision=excluded.revision, packet=excluded.packet
+            WHERE excluded.epoch>profile_packets.epoch OR
+            (excluded.epoch=profile_packets.epoch AND excluded.revision>profile_packets.revision)",
+        )
+        .bind(repo)
+        .bind(packet.author.as_slice())
+        .bind(packet.epoch as i64)
+        .bind(packet.revision as i64)
+        .bind(packet.is_request())
+        .bind(bytes)
+        .execute(&mut *tx)
+        .await?;
+        let changed = result.rows_affected() != 0;
+        if changed {
+            let first: Vec<u8> =
+                sqlx::query_scalar("SELECT data FROM journal WHERE repo=? AND idx=0")
+                    .bind(repo)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            let Record::Epoch(root) = metadata(&first)? else {
+                return Err(P2pError::Denied);
+            };
+            self.check_storage_quota(&mut tx, packet.repo_id, epoch_bundle_hash(&root), 0)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(changed)
+    }
     pub fn with_additional_policy(mut self, policy: PinningPolicy) -> Self {
         self.additional = Some(Arc::new(LocalPolicyGate::new(policy)));
         self
+    }
+
+    async fn check_storage_quota(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        repo: Uuid,
+        pin: Hash,
+        added: u64,
+    ) -> P2pResult<()> {
+        let totals = sqlx::query(
+            "SELECT COUNT(DISTINCT repo), SUM(CASE WHEN repo=? THEN size END), COALESCE(SUM(size),0)
+             FROM (SELECT repo,size FROM journal UNION ALL SELECT repo,length(packet) FROM profile_packets)",
+        )
+        .bind(repo)
+        .fetch_one(conn).await?;
+        for gate in std::iter::once(&self.gate).chain(self.additional.iter()) {
+            gate.check(
+                repo,
+                pin,
+                totals.try_get::<i64, _>(0)? as u64,
+                totals.try_get::<Option<i64>, _>(1)?.map(|size| size as u64),
+                totals.try_get::<i64, _>(2)? as u64,
+                added,
+            )?;
+        }
+        Ok(())
     }
     fn file(&self, id: Uuid, h: Hash) -> PathBuf {
         self.base
@@ -451,17 +563,8 @@ impl P2pRepoStore {
                 _ => None,
             })
             .ok_or(P2pError::NotFound)?;
-        let totals=sqlx::query("SELECT COUNT(DISTINCT repo),SUM(CASE WHEN repo=? THEN size END),COALESCE(SUM(size),0),COUNT(CASE WHEN repo=? THEN 1 END) FROM journal").bind(id).bind(id).fetch_one(&mut *tx).await?;
-        for gate in std::iter::once(&self.gate).chain(self.additional.iter()) {
-            gate.check(
-                id,
-                epoch_bundle_hash(root),
-                totals.try_get::<i64, _>(0)? as u64,
-                totals.try_get::<Option<i64>, _>(1)?.map(|v| v as u64),
-                totals.try_get::<i64, _>(2)? as u64,
-                size as u64,
-            )?;
-        }
+        self.check_storage_quota(tx, id, epoch_bundle_hash(root), size as u64)
+            .await?;
         match &mut r {
             Record::Blobs(page) => {
                 tokio::fs::create_dir_all(self.base.join(id.to_string())).await?;
@@ -521,9 +624,13 @@ impl P2pRepoStore {
             }
             _ => {}
         }
+        let journal_len: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM journal WHERE repo=?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
         sqlx::query("INSERT INTO journal VALUES(?,?,?,?,?,?,?,?)")
             .bind(id)
-            .bind(totals.try_get::<i64, _>(3)?)
+            .bind(journal_len)
             .bind(hash)
             .bind(kind(&r))
             .bind(stream)

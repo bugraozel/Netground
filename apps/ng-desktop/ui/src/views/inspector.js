@@ -96,15 +96,17 @@ function buildProfileExchange(member, state, actions) {
   handoverLabel.appendChild(handoverInput);
   const handoverNote = document.createElement("p");
   handoverNote.className = "text-xs text-muted";
-  handoverNote.textContent = "Devirden sonra onayları yeni cihaz yapar. Çıkan onay kodunu yeni yöneticiye gönder.";
+  handoverNote.textContent = "Devir eşitlenince onayları yeni cihaz yapar.";
   handover.append(handoverTitle, handoverNote, handoverLabel);
   const feedback = document.createElement("p");
   feedback.setAttribute("role", "status");
   const note = document.createElement("p");
   note.className = "text-xs text-muted";
-  note.textContent = member.can_confirm_profiles
-    ? "Onay kodunu yalnızca proje üyeleriyle paylaş."
-    : "İstek kodunu proje yöneticine gönder. Mevcut kullanıcı adın yeni bir onay gelene kadar aktif kalır.";
+  note.textContent = "İstekler proje eşitlenirken iletilir. Mevcut kullanıcı adın yeni bir onay gelene kadar aktif kalır.";
+  const manual = document.createElement("details");
+  const manualTitle = document.createElement("summary");
+  manualTitle.textContent = "Elle kod aktar";
+  manual.append(manualTitle, label);
   const buttons = document.createElement("div");
   buttons.className = "row";
   const copy = document.createElement("button");
@@ -154,6 +156,7 @@ function buildProfileExchange(member, state, actions) {
           result.hidden = false;
           copy.textContent = action === "request" ? "İstek kodunu kopyala" : "Onay kodunu kopyala";
           copy.hidden = false;
+          if (action !== "request") manual.open = true;
           feedback.textContent = action === "request"
             ? "İstek hazır. Yönetici onayı bekleniyor."
             : "Onay kodu hazır.";
@@ -171,10 +174,10 @@ function buildProfileExchange(member, state, actions) {
   }
 
   addAction(member.can_confirm_profiles ? "Profilimi onayla" : "Kullanıcı adını iste", "request");
-  addAction(member.can_confirm_profiles ? "İsteği onayla" : "Onayı uygula", member.can_confirm_profiles ? "confirm" : "import", buttons, input);
-  addAction("Onay kodu hazırla", "export");
-  buttons.appendChild(copy);
-  details.append(summary, note, label, buttons);
+  addAction(member.can_confirm_profiles ? "İsteği onayla" : "Onayı uygula", member.can_confirm_profiles ? "confirm" : "import", manual, input);
+  addAction("Onay kodu hazırla", "export", manual);
+  manual.append(result, copy);
+  details.append(summary, note, buttons, manual);
   if (member.can_confirm_profiles) {
     addAction("Bu cihaza devret", "handover", handover, handoverInput);
     details.appendChild(handover);
@@ -182,7 +185,7 @@ function buildProfileExchange(member, state, actions) {
   if (member.profile_registry_problem) {
     feedback.textContent = "Profil kaydı doğrulanamadı. Üye kimlikleri ve erişim izinleri kullanılabilir.";
   }
-  details.append(result, feedback);
+  details.append(feedback);
   return details;
 }
 

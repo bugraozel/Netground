@@ -1265,6 +1265,13 @@ impl<T: SyncTransport> NetgroundClient<T> {
             }
         }
 
+        let profile_key = social_keys
+            .get(&snapshot_state.current_epoch()?.epoch)
+            .ok_or(CoreError::NotAuthorizedInBackup)?;
+        let registry =
+            member_profiles::ProfileRegistry::new(self.state_dir(), &snapshot_state.epochs)?;
+        registry.merge_restored_snapshot(path)?;
+        let profiles = registry.seal_snapshot(profile_key)?;
         backup::build_and_write_cold_backup(
             snapshot_state.repo_id,
             snapshot_state.epochs,
@@ -1274,6 +1281,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
             &device.signing,
             root_public.pubkey_hash(),
             out_file,
+            profiles,
         )
     }
 
@@ -1288,7 +1296,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
     ) -> Result<RestoredRepoSummary, CoreError> {
         let dest_existed_empty = backup::check_dest_dir_untouched(dest_dir)?;
         let bytes = std::fs::read(backup_file)?;
-        let archive = parse_and_verify_cold_backup(&bytes)?;
+        let (archive, profiles) = backup::parse_with_profiles(&bytes)?;
         let latest_policy = archive
             .epochs
             .last()
@@ -1308,6 +1316,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
             passphrase,
             dest_dir,
             dest_existed_empty,
+            profiles,
         )
     }
 
@@ -1631,7 +1640,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
         path: &Path,
         state: &mut LocalRepoState,
     ) -> Result<(FetchSummary, Option<BTreeMap<String, String>>), CoreError> {
-        let (_root_public, device) = self.load_identity_keys()?;
+        let (root_public, device) = self.load_identity_keys()?;
         self.sync_epochs(state).await?;
         let (vcs_keys, social_keys) =
             backup::unwrap_all_epoch_keys_for_kem(&state.epochs, &device.kem)?;
@@ -1700,6 +1709,12 @@ impl<T: SyncTransport> NetgroundClient<T> {
         }
 
         let new_social_events = self.sync_social_events(state, &social_keys).await?;
+        // Older servers and offline profile mailboxes must not block repository fetch.
+        if let Some(key) = social_keys.get(&state.current_epoch()?.epoch) {
+            let _ = self
+                .sync_member_profiles(path, state, root_public.pubkey_hash(), &device, key)
+                .await;
+        }
         let summary = FetchSummary {
             repo_id: state.repo_id,
             epoch: state.current_epoch()?.epoch,
@@ -1708,6 +1723,57 @@ impl<T: SyncTransport> NetgroundClient<T> {
             state_root_fingerprint: state.state_root_fingerprint(),
         };
         Ok((summary, remote_refs))
+    }
+
+    async fn sync_member_profiles(
+        &self,
+        path: &Path,
+        state: &LocalRepoState,
+        author: [u8; 32],
+        device: &DeviceIdentity,
+        key: &SocialEpochKey,
+    ) -> Result<(), CoreError> {
+        let registry = member_profiles::ProfileRegistry::new(self.state_dir(), &state.epochs)?;
+        registry.merge_restored_snapshot(path)?;
+        for member in &state.current_epoch()?.members {
+            if member.role != Role::Admin || member.user_pubkey_hash == author {
+                continue;
+            }
+            if let Ok(Some(packet)) = self
+                .transport
+                .fetch_profiles(
+                    state.repo_id,
+                    member.user_pubkey_hash,
+                    key.epoch,
+                    registry.revision()?,
+                    false,
+                )
+                .await
+            {
+                if packet.author == member.user_pubkey_hash {
+                    let _ = registry.receive_packet(&packet, key);
+                }
+            }
+        }
+        if registry.can_confirm(device) {
+            for member in &state.current_epoch()?.members {
+                if let Ok(Some(packet)) = self
+                    .transport
+                    .fetch_profiles(state.repo_id, member.user_pubkey_hash, key.epoch, 0, true)
+                    .await
+                {
+                    if packet.author == member.user_pubkey_hash && packet.is_request() {
+                        let _ = registry.receive_request(&packet, key, device);
+                    }
+                }
+            }
+        } else if let Some(packet) = registry.pending_request_packet(author, device, key)? {
+            self.transport.publish_profiles(&packet).await?;
+        }
+        if let Some(packet) = registry.publish_packet(author, device, key)? {
+            self.transport.publish_profiles(&packet).await?;
+        }
+        Ok(())
     }
 
     async fn pull_into_state(

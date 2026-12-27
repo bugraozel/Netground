@@ -1636,6 +1636,23 @@ async fn verify_profile_exchange(
         .iter()
         .all(|member| member.confirmed_profile.is_none()));
 
+    if bob.server_url().unwrap().is_some() {
+        bob.fetch_repo(repo_id).await.unwrap();
+    } else {
+        bob.sync_p2p_repo(repo_id).await.unwrap();
+    }
+    alice.fetch_repo(repo_id).await.unwrap();
+    bob.fetch_repo(repo_id).await.unwrap();
+    let members = bob.list_repo_members(repo_id).unwrap();
+    assert!(members.iter().any(|member| !member.is_self
+        && member
+            .confirmed_profile
+            .as_ref()
+            .is_some_and(|profile| { profile.requested_username == requested.to_lowercase() })));
+    assert!(members
+        .iter()
+        .any(|member| member.is_self && member.confirmed_profile.is_none()));
+
     let snapshot = alice
         .exchange_member_profile(repo_id, Export)
         .unwrap()
@@ -1689,16 +1706,14 @@ async fn verify_profile_exchange(
 
     bob.save_member_profile_draft(repo_id, "Deniz Yeni", "deniz_yeni")
         .unwrap();
-    let rename = bob
-        .exchange_member_profile(repo_id, Request)
-        .unwrap()
-        .unwrap();
-    let snapshot = alice
-        .exchange_member_profile(repo_id, Confirm { code: rename })
-        .unwrap()
-        .unwrap();
-    bob.exchange_member_profile(repo_id, Import { code: snapshot })
-        .unwrap();
+    bob.exchange_member_profile(repo_id, Request).unwrap();
+    if bob.server_url().unwrap().is_some() {
+        bob.fetch_repo(repo_id).await.unwrap();
+    } else {
+        bob.sync_p2p_repo(repo_id).await.unwrap();
+    }
+    alice.fetch_repo(repo_id).await.unwrap();
+    bob.fetch_repo(repo_id).await.unwrap();
     assert_eq!(bob.export_invite_bundle(None).unwrap(), invite);
     let renamed = bob
         .list_repo_members(repo_id)
@@ -1718,6 +1733,43 @@ async fn verify_profile_exchange(
         .unwrap();
     assert_eq!(updated.author_pubkey_hash, authored.author_pubkey_hash);
     assert_eq!(updated.author_hint, "Deniz Yeni");
+
+    let tmp = TempDir::new().unwrap();
+    let archive = tmp.path().join("profiles.ngbak");
+    let kit = tmp.path().join("alice.recovery");
+    let restored = tmp.path().join("restored");
+    let passphrase = "correct-horse-battery-staple";
+    alice.export_recovery_kit(passphrase, &kit).unwrap();
+    alice.export_cold_backup(repo_id, &archive).await.unwrap();
+    let mut archive_bytes = std::fs::read(&archive).unwrap();
+    assert!(!archive_bytes
+        .windows(b"deniz_yeni".len())
+        .any(|window| window == b"deniz_yeni"));
+    *archive_bytes.last_mut().unwrap() ^= 1;
+    let tampered = tmp.path().join("tampered.ngbak");
+    std::fs::write(&tampered, archive_bytes).unwrap();
+    let (fresh, _) = make_backend(tmp.path().join("fresh-identity-store"));
+    let fresh = fresh.with_p2p_loopback();
+    assert!(fresh
+        .restore_cold_backup(&tampered, &kit, passphrase, &restored)
+        .await
+        .is_err());
+    assert!(!restored.exists());
+    fresh
+        .restore_cold_backup(&archive, &kit, passphrase, &restored)
+        .await
+        .unwrap();
+    let state = ng_core::load_repo_state(&restored).unwrap();
+    let registry =
+        ng_core::member_profiles::ProfileRegistry::new(fresh.data_dir(), &state.epochs).unwrap();
+    assert!(registry.profiles().unwrap().is_empty());
+    registry.merge_restored_snapshot(&restored).unwrap();
+    let profiles = registry.profiles().unwrap();
+    assert_eq!(profiles.len(), 2);
+    assert!(profiles
+        .values()
+        .any(|profile| profile.requested_username == "deniz_yeni"));
+    fresh.shutdown_p2p().await.unwrap();
 }
 
 #[test]

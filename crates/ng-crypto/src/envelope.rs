@@ -40,6 +40,8 @@ pub enum ObjectType {
     KeyBag = 4,
     ColdBackup = 5,
     AuditLog = 6,
+    ProjectProfiles = 7,
+    ProjectProfileRequest = 8,
 }
 
 /// Mandatory authenticated associated data binding every ciphertext to its context.

@@ -70,6 +70,11 @@ impl Database {
 
     async fn init_schema(&self) -> Result<(), ServerError> {
         let statements = [
+            "CREATE TABLE IF NOT EXISTS profile_packets (
+                repo TEXT NOT NULL, author BLOB NOT NULL, epoch INTEGER NOT NULL,
+                revision INTEGER NOT NULL, request INTEGER NOT NULL, packet BLOB NOT NULL,
+                PRIMARY KEY(repo, author, request)
+            )",
             r#"CREATE TABLE IF NOT EXISTS identities (
                 pubkey_hash BLOB PRIMARY KEY NOT NULL CHECK(length(pubkey_hash) = 32),
                 verifying_key_bytes BLOB NOT NULL,
@@ -163,6 +168,50 @@ impl Database {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(db_err)
+    }
+
+    pub(crate) async fn fetch_profile_packet(
+        &self,
+        repo: Uuid,
+        author: [u8; 32],
+        epoch: u64,
+        after: u64,
+        request: bool,
+    ) -> Result<Option<Vec<u8>>, ApiError> {
+        sqlx::query_scalar("SELECT packet FROM profile_packets WHERE repo=? AND author=? AND epoch=? AND revision>? AND request=?
+            AND epoch=(SELECT current_epoch FROM repos WHERE repo_id=?)")
+            .bind(repo.to_string()).bind(author.to_vec()).bind(epoch as i64)
+            .bind(i64::try_from(after).unwrap_or(i64::MAX)).bind(request).bind(repo.to_string())
+            .fetch_optional(&self.pool).await.map_err(db_err)
+    }
+
+    pub(crate) async fn store_profile_packet(
+        tx: &mut Transaction<'_, Sqlite>,
+        packet: &ng_sync::profile_sync::ProfilePacket,
+        bytes: &[u8],
+    ) -> Result<bool, ApiError> {
+        sqlx::query("DELETE FROM profile_packets WHERE repo=? AND epoch<?")
+            .bind(packet.repo_id.to_string())
+            .bind(packet.epoch as i64)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        let result = sqlx::query(
+            "INSERT INTO profile_packets VALUES(?,?,?,?,?,?) ON CONFLICT(repo,author,request) DO UPDATE
+            SET epoch=excluded.epoch, revision=excluded.revision, packet=excluded.packet
+            WHERE excluded.epoch>profile_packets.epoch OR
+            (excluded.epoch=profile_packets.epoch AND excluded.revision>profile_packets.revision)",
+        )
+        .bind(packet.repo_id.to_string())
+        .bind(packet.author.to_vec())
+        .bind(packet.epoch as i64)
+        .bind(packet.revision as i64)
+        .bind(packet.is_request())
+        .bind(bytes)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected() != 0)
     }
 
     /// Register a pseudonymous identity; idempotent only when the verifying key matches byte-for-byte.
@@ -805,6 +854,6 @@ fn to_hash32(bytes: Vec<u8>) -> Result<[u8; 32], ApiError> {
         .map_err(|_| ApiError::Internal("corrupt 32-byte hash in SQLite".into()))
 }
 
-fn db_err(err: sqlx::Error) -> ApiError {
+pub(crate) fn db_err(err: sqlx::Error) -> ApiError {
     ApiError::Internal(format!("database error: {err}"))
 }

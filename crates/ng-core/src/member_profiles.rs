@@ -6,8 +6,11 @@ use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 
 use ng_crypto::{
-    DeviceIdentity, DevicePublicBundle, EpochBundle, HybridSignature, HybridVerifyingKey, Role,
+    open_envelope, seal_envelope, AadContext, DeviceIdentity, DevicePublicBundle,
+    EncryptedEnvelope, EpochBundle, HybridSignature, HybridVerifyingKey, ObjectType, Role,
+    SocialEpochKey, PROTOCOL_VERSION,
 };
+use ng_sync::profile_sync::{ProfilePacket, MAX_PROFILE_REQUEST_BYTES};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -17,6 +20,7 @@ use crate::CoreError;
 const REQUEST_DOMAIN: &str = "netground-v1-project-profile-request";
 const CONFIRM_DOMAIN: &str = "netground-v1-project-profile-confirmation";
 const MAX_REGISTRY_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_PROFILE_ENVELOPE_BYTES: usize = MAX_REGISTRY_BYTES as usize + 256;
 
 type Digest = [u8; 32];
 
@@ -208,18 +212,206 @@ impl<'a> ProfileRegistry<'a> {
     }
 
     pub fn import(&self, bytes: &[u8]) -> Result<(), CoreError> {
+        self.merge_snapshot(bytes, false)
+    }
+
+    pub fn merge_snapshot(&self, bytes: &[u8], accept_ancestor: bool) -> Result<(), CoreError> {
         let incoming = decode(bytes)?;
         let _lock = self.lock()?;
         let stored = self.read()?;
         self.replay(&stored)?;
+        self.replay(&incoming)?;
+        if accept_ancestor && stored.history.starts_with(&incoming.history) {
+            return Ok(());
+        }
         if !incoming.history.starts_with(&stored.history) {
             return Err(invalid("Profil kaydı eski veya yerel kayıtla çakışıyor."));
         }
-        self.replay(&incoming)?;
         if incoming == stored {
             return Ok(());
         }
         self.write(&incoming)
+    }
+
+    pub fn seal_snapshot(
+        &self,
+        key: &SocialEpochKey,
+    ) -> Result<Option<EncryptedEnvelope>, CoreError> {
+        let snapshot = self.read()?;
+        self.replay(&snapshot)?;
+        if snapshot.history.is_empty() {
+            return Ok(None);
+        }
+        let aad = profile_aad(
+            self.project,
+            self.current_epoch().epoch,
+            ObjectType::ProjectProfiles,
+        );
+        if key.epoch != aad.epoch {
+            return Err(invalid("Profil kaydı için güncel proje anahtarı gerekli."));
+        }
+        Ok(Some(seal_envelope(
+            key.secret_bytes(),
+            aad,
+            &encode(&snapshot)?,
+        )?))
+    }
+
+    pub fn open_snapshot(
+        &self,
+        envelope: &EncryptedEnvelope,
+        key: &SocialEpochKey,
+    ) -> Result<Vec<u8>, CoreError> {
+        let aad = profile_aad(self.project, key.epoch, ObjectType::ProjectProfiles);
+        if key.epoch > self.current_epoch().epoch
+            || envelope.ciphertext.len() > MAX_PROFILE_ENVELOPE_BYTES
+        {
+            return Err(invalid("Şifreli profil kaydının biçimi geçersiz."));
+        }
+        let bytes = open_envelope(key.secret_bytes(), &aad, envelope)?;
+        self.replay(&decode(&bytes)?)?;
+        Ok(bytes)
+    }
+
+    pub fn revision(&self) -> Result<u64, CoreError> {
+        Ok(self.read()?.history.len() as u64)
+    }
+
+    pub fn queue_request(&self, request: &ProfileRequest) -> Result<(), CoreError> {
+        let _lock = self.lock()?;
+        let path = self.request_path(request.claim.member);
+        let previous = self
+            .read_request(request.claim.member)?
+            .map_or(0, |(revision, _)| revision);
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let revision = now.max(previous.saturating_add(1));
+        write_file_atomic_with_mode(&path, &encode(&(revision, request))?, Some(0o600))
+    }
+
+    fn request_path(&self, author: Digest) -> PathBuf {
+        self.path.with_file_name(format!(
+            "request-{}.bin",
+            blake3::Hash::from(author).to_hex()
+        ))
+    }
+
+    fn read_request(&self, author: Digest) -> Result<Option<(u64, ProfileRequest)>, CoreError> {
+        let mut bytes = Vec::new();
+        match File::open(self.request_path(author)) {
+            Ok(file) => file
+                .take(MAX_PROFILE_REQUEST_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if bytes.len() > MAX_PROFILE_REQUEST_BYTES {
+            return Err(invalid("Profil isteği çok uzun."));
+        }
+        decode(&bytes).map(Some)
+    }
+
+    pub fn pending_request_packet(
+        &self,
+        author: Digest,
+        device: &DeviceIdentity,
+        key: &SocialEpochKey,
+    ) -> Result<Option<ProfilePacket>, CoreError> {
+        let Some((revision, request)) = self.read_request(author)? else {
+            return Ok(None);
+        };
+        let epoch = self.current_epoch();
+        if request.claim.epoch != epoch.epoch
+            || key.epoch != epoch.epoch
+            || request.claim.device != device.device_id
+        {
+            return Ok(None);
+        }
+        let state = self.replay(&self.read()?)?;
+        if self.check_request(&state, &request, epoch).is_err()
+            || state.profiles.get(&author) == Some(&request.claim.profile)
+        {
+            return Ok(None);
+        }
+        let aad = profile_aad(self.project, key.epoch, ObjectType::ProjectProfileRequest);
+        let envelope = seal_envelope(key.secret_bytes(), aad, &encode(&request)?)?;
+        Ok(Some(ProfilePacket::sign(
+            epoch, author, device, revision, envelope,
+        )?))
+    }
+
+    pub fn receive_request(
+        &self,
+        packet: &ProfilePacket,
+        key: &SocialEpochKey,
+        publisher: &DeviceIdentity,
+    ) -> Result<(), CoreError> {
+        packet.verify(self.current_epoch())?;
+        let aad = profile_aad(self.project, key.epoch, ObjectType::ProjectProfileRequest);
+        let bytes = open_envelope(key.secret_bytes(), &aad, &packet.envelope)?;
+        let request: ProfileRequest = decode(&bytes)?;
+        if request.claim.member != packet.author || request.claim.device != packet.device {
+            return Err(invalid("Profil isteği gönderen cihazla eşleşmiyor."));
+        }
+        self.confirm(&request, publisher)
+    }
+
+    pub fn publish_packet(
+        &self,
+        author: Digest,
+        device: &DeviceIdentity,
+        key: &SocialEpochKey,
+    ) -> Result<Option<ProfilePacket>, CoreError> {
+        let epoch = self.current_epoch();
+        if !epoch.members.iter().any(|member| {
+            member.user_pubkey_hash == author
+                && member.role == Role::Admin
+                && member.devices.iter().any(|entry| {
+                    entry.device_id == device.device_id
+                        && &entry.signing_vk == device.signing.verifying_key()
+                })
+        }) {
+            return Ok(None);
+        }
+        let _lock = self.lock()?;
+        let revision = self.revision()?;
+        self.seal_snapshot(key)?
+            .map(|envelope| {
+                ProfilePacket::sign(epoch, author, device, revision, envelope)
+                    .map_err(CoreError::from)
+            })
+            .transpose()
+    }
+
+    pub fn receive_packet(
+        &self,
+        packet: &ProfilePacket,
+        key: &SocialEpochKey,
+    ) -> Result<(), CoreError> {
+        packet.verify(self.current_epoch())?;
+        let bytes = self.open_snapshot(&packet.envelope, key)?;
+        if decode::<Snapshot>(&bytes)?.history.len() as u64 != packet.revision {
+            return Err(invalid("Profil kaydının sürüm numarası geçersiz."));
+        }
+        self.merge_snapshot(&bytes, true)
+    }
+
+    /// Place a verified snapshot inside the staged worktree so it travels atomically with restore.
+    pub fn stage_restored_snapshot(&self, worktree: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+        self.replay(&decode(bytes)?)?;
+        write_file_atomic_with_mode(&restored_snapshot_path(worktree), bytes, Some(0o600))
+    }
+
+    pub fn merge_restored_snapshot(&self, worktree: &Path) -> Result<(), CoreError> {
+        let path = restored_snapshot_path(worktree);
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_REGISTRY_BYTES + 1).read_to_end(&mut bytes)?;
+        self.merge_snapshot(&bytes, true)?;
+        Ok(())
     }
 
     fn current_epoch(&self) -> &EpochBundle {
@@ -476,6 +668,19 @@ fn invalid(message: &str) -> CoreError {
     CoreError::InvalidArgument(message.into())
 }
 
+fn profile_aad(repo_id: Uuid, epoch: u64, object_type: ObjectType) -> AadContext {
+    AadContext {
+        protocol_version: PROTOCOL_VERSION,
+        repo_id,
+        epoch,
+        object_type,
+    }
+}
+
+fn restored_snapshot_path(worktree: &Path) -> PathBuf {
+    worktree.join(".netground").join("restored-profiles.bin")
+}
+
 fn encode(value: &impl Serialize) -> Result<Vec<u8>, CoreError> {
     postcard::to_allocvec(value).map_err(|error| CoreError::Store(error.to_string()))
 }
@@ -487,7 +692,7 @@ fn check_size(bytes: &[u8]) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn decode(bytes: &[u8]) -> Result<Snapshot, CoreError> {
+fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, CoreError> {
     check_size(bytes)?;
     let (snapshot, remaining) =
         postcard::take_from_bytes(bytes).map_err(|error| CoreError::Store(error.to_string()))?;
