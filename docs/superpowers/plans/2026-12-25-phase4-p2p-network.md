@@ -296,7 +296,25 @@ Tauri CLI 2.13.1 built a private unsigned x64 NSIS debug bundle. In Windows Sand
 
 - [x] Verify recovery in the installed app on a fresh offline guest. Save two file versions, add unsaved edits, preview recovery, cancel and check the edits on disk. Confirm recovery and verify that the first file contents return. Both file checks passed.
 
-One immediate uninstall after project use failed its 30-second removal check. The full rerun passed after waiting for WebView2 child processes to exit before uninstalling. The immediate-close timing issue remains open for release testing. The separate Evergreen configuration, signed release build and upgrade with a populated profile still need validation. Local evidence is in the project progress directory under `package-smoke/offline-results` (including `run.log`, `startup.png`, `uia2.log` and `restore.log`) and `offline-workspace.log`.
+One immediate uninstall after project use failed its 30-second removal check. The full rerun passed after waiting for WebView2 child processes to exit before uninstalling. Local evidence is in the project progress directory under `package-smoke/offline-results` (including `run.log`, `startup.png`, `uia2.log` and `restore.log`) and `offline-workspace.log`.
+
+#### Immediate uninstall and Windows console follow-up (2026-12-27)
+
+- [x] Reproduce the race on the previous unsigned offline package. Hold the installed `msedgewebview2.exe` open with read-only sharing for four seconds after starting silent uninstall. The launcher returned zero but the browser executable remained. The previous debug desktop used PE subsystem 3 and had one console child (`before-lock.log`).
+- [x] Add an offline NSIS pre-uninstall check for the desktop, browser and `msedge.dll`. Keep Tauri's running-app check and allow up to 150 retries at 100 ms intervals across the three images before aborting. Retain Tauri's per-file cleanup. Build the desktop as a Windows GUI executable in both profiles. Desktop tests, the 18-test static audit including the PE header check, formatting and strict workspace Clippy passed.
+- [x] Repeat the four-second lock on the new x64 unsigned debug package. A separate guest check confirmed the installation directory and processes were gone. The first test script stalled enumerating an absent directory and did not record the launcher exit code. Subsequent runs check directory existence first (`close-lock.log`, `inspection.txt`).
+
+- [x] Run three more fresh Windows Sandbox sessions with networking and clipboard disabled and no installed WebView2 (`0x80070002`). Install in a path containing spaces, launch the bundled runtime, create an identity and project, reload chat, save twice, prepare sharing locally and cancel then confirm recovery. Request a normal window close and immediately launch `uninstall.exe /S` without waiting for any process. All three runs used PE subsystem 2 with no direct console children. The following times measure launch after the close request, not total removal time.
+
+| Local evidence | Launcher started within | App / launcher exit codes | Files left | Project file |
+| --- | ---: | --- | ---: | --- |
+| `close-use1.log` | 116 ms | 0 / 0 | 0 | Preserved |
+| `close-use2.log` | 81 ms | 0 / 0 | 0 | Preserved |
+| `close-use3.log` | 99 ms | 0 / 0 | 0 | Preserved |
+
+All three install directories were gone. The tested NSIS package SHA-256 was `D91EB4C250FDA82F363AE2C69DF71E42EF7933958E106E517C12E2AF4F924603`. The separate Evergreen configuration, signed release build and upgrade with a populated profile still need validation.
+
+- [x] Hold the browser lock for 23 seconds in a further fresh guest. The first uninstall stopped with the app, runtime and uninstaller intact. Retry while still locked and release the handle four seconds into the retry. The launcher exited with zero and the install directory disappeared (`close-timeout.log`).
 
 #### Pending beta gates
 

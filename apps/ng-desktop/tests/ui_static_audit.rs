@@ -203,6 +203,24 @@ fn check_script_tags_external_only(html: &str, rel: &str) {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_desktop_uses_gui_subsystem_even_in_debug_builds() {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut exe = fs::File::open(env!("CARGO_BIN_EXE_ng-desktop")).unwrap();
+    // e_lfanew points to the PE signature. Subsystem is at offset 68
+    // in both PE32 and PE32+ optional headers, after the 20-byte COFF header.
+    exe.seek(SeekFrom::Start(0x3c)).unwrap();
+    let mut offset = [0; 4];
+    exe.read_exact(&mut offset).unwrap();
+    let pe = u64::from(u32::from_le_bytes(offset));
+    exe.seek(SeekFrom::Start(pe + 4 + 20 + 68)).unwrap();
+    let mut subsystem = [0; 2];
+    exe.read_exact(&mut subsystem).unwrap();
+    assert_eq!(u16::from_le_bytes(subsystem), 2, "expected Windows GUI");
+}
+
 #[test]
 fn windows_installer_has_no_bootstrapper_dependency() {
     let config: serde_json::Value =
@@ -216,6 +234,11 @@ fn windows_installer_has_no_bootstrapper_dependency() {
     let mode = &offline["bundle"]["windows"]["webviewInstallMode"];
     assert_eq!(mode["type"], "fixedRuntime");
     assert_eq!(mode["path"], "gen/WebView2");
+    let hook = offline["bundle"]["windows"]["nsis"]["installerHooks"]
+        .as_str()
+        .expect("offline uninstall must handle WebView2 shutdown");
+    let source = fs::read_to_string(app_root().join(hook)).unwrap();
+    assert!(source.contains("!macro NSIS_HOOK_PREUNINSTALL"));
 }
 
 #[test]

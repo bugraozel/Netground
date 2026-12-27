@@ -6,7 +6,10 @@
         "type": "fixedRuntime",
         "path": "gen/WebView2"
       },
-      "nsis": { "compression": "zlib" }
+      "nsis": {
+        "compression": "zlib",
+        "installerHooks": "windows/installer-hooks.nsh"
+      }
     }
   }
 }
