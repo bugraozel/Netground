@@ -49,6 +49,9 @@ import {
   listInviteGrants,
   revokeInviteGrant,
   admitMemberWithInvite,
+  createPrivateChannel,
+  updatePrivateChannelMembers,
+  listPrivateChannels,
   listChannels,
   listMcpGrants,
   listPendingApprovals,
@@ -2617,7 +2620,7 @@ const actions = {
     };
     const channel = current();
     if (!channel) return;
-    openActionModal({ title: "#" + channel.name, icon: "hash", buildBody(body, close) {
+    openActionModal({ title: channel.is_private ? channel.name : "#" + channel.name, icon: channel.is_private ? "lock" : "hash", buildBody(body, close) {
       const list = document.createElement("div");
       list.className = "stack";
       body.append(list);
@@ -2633,13 +2636,244 @@ const actions = {
         };
         list.append(button);
       }
-      action(t("Kanalı aç"), "hash", () => actions.onSelectChannel(id));
+      action(t("Kanalı aç"), channel.is_private ? "lock" : "hash", () => actions.onSelectChannel(id));
+      if (channel.is_private) {
+        if (store.getState().members.some(m => m.is_self && m.role === "Admin")) {
+          action(t("Özel kanal üyeleri"), "users", ch => actions.onOpenPrivateChannelMembers(ch));
+        }
+        return;
+      }
       if (!canManageChatChannels(store.getState()) || ["genel", "sistem-olaylari"].includes(id)) return;
       if (channel.archived) action(t("Kanalı geri aç"), "history", ch => actions.onOpenChannelEditor(ch));
       else {
         action(t("Kanalı düzenle"), "settings", ch => actions.onOpenChannelEditor(ch));
         action(t("Kanalı arşivle"), "archive", ch => actions.onOpenChannelEditor(ch, true));
       }
+    }});
+  },
+
+  onOpenPrivateChannelCreator() {
+    const repo = store.selectActiveRepo();
+    const state = store.getState();
+    if (!repo || !state.members.some(m => m.is_self && m.role === "Admin")) return;
+    openActionModal({ title: t("Yeni özel kanal"), icon: "lock", buildBody(body, close) {
+      const form = document.createElement("form");
+      form.className = "stack";
+
+      const titleLabel = document.createElement("label");
+      titleLabel.htmlFor = "priv-ch-title";
+      titleLabel.textContent = t("Özel kanal adı");
+      const titleInput = document.createElement("input");
+      titleInput.id = titleLabel.htmlFor;
+      titleInput.className = "input";
+      titleInput.required = true;
+      titleInput.maxLength = 64;
+
+      const topicLabel = document.createElement("label");
+      topicLabel.htmlFor = "priv-ch-topic";
+      topicLabel.textContent = t("Kanal konusu");
+      const topicInput = document.createElement("input");
+      topicInput.id = topicLabel.htmlFor;
+      topicInput.className = "input";
+      topicInput.maxLength = 240;
+
+      const policyLabel = document.createElement("label");
+      policyLabel.htmlFor = "priv-ch-policy";
+      policyLabel.textContent = t("Geçmiş erişimi");
+      const policySelect = document.createElement("select");
+      policySelect.id = policyLabel.htmlFor;
+      policySelect.className = "input";
+      const fromJoinOpt = document.createElement("option");
+      fromJoinOpt.value = "from_join";
+      fromJoinOpt.textContent = t("Katılım sonrası (Yeni üyeler geçmişi göremez)");
+      const fullOpt = document.createElement("option");
+      fullOpt.value = "full";
+      fullOpt.textContent = t("Tam geçmiş (Yeni üyeler geçmişi görebilir)");
+      policySelect.append(fromJoinOpt, fullOpt);
+
+      const membersHeading = document.createElement("span");
+      membersHeading.className = "text-sm font-semibold";
+      membersHeading.textContent = t("Özel kanal üyeleri");
+      const memberList = document.createElement("div");
+      memberList.className = "private-member-list";
+      const checkboxes = [];
+      for (const member of state.members) {
+        const row = document.createElement("label");
+        row.className = "private-member-option";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.value = member.user_pubkey_hash;
+        cb.checked = member.is_self;
+        if (member.is_self) cb.disabled = true;
+        checkboxes.push(cb);
+        const text = document.createElement("span");
+        const name = member.confirmed_profile?.display_name || member.display_name || member.user_pubkey_hash.slice(0, 10);
+        text.textContent = `${name} (${member.role})`;
+        row.append(cb, text);
+        memberList.append(row);
+      }
+
+      const note = document.createElement("p");
+      note.className = "text-xs text-muted private-channel-note";
+      note.textContent = t("Özel kanal mesajları ve başlıkları ayrı bir anahtarla şifrelenir. Çıkarılan üyeler yeni anahtar dönemindeki mesajları okuyamaz; ancak daha önce eriştikleri geçmiş mesajlar cihazlarında kalmış olabilir.");
+
+      const error = document.createElement("div");
+      error.setAttribute("role", "alert");
+
+      const toolbar = document.createElement("div");
+      toolbar.className = "row-wrap";
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "btn";
+      cancel.textContent = t("Vazgeç");
+      cancel.addEventListener("click", close);
+      const submit = document.createElement("button");
+      submit.type = "submit";
+      submit.className = "btn btn-primary";
+      submit.textContent = t("Özel kanalı oluştur");
+      toolbar.append(cancel, submit);
+
+      form.append(titleLabel, titleInput, topicLabel, topicInput, policyLabel, policySelect, membersHeading, memberList, note, error, toolbar);
+      form.addEventListener("submit", async event => {
+        event.preventDefault();
+        submit.disabled = true;
+        cancel.disabled = true;
+        error.textContent = "";
+        try {
+          const selected = checkboxes.filter(cb => cb.checked).map(cb => cb.value);
+          const created = await createPrivateChannel(repo.repo_id, titleInput.value.trim(), topicInput.value.trim(), selected, policySelect.value);
+          close();
+          if (store.getState().activeRepoId === repo.repo_id) {
+            const channels = await listChannels(repo.repo_id);
+            store.setState({ channels });
+            await actions.onSelectChannel(created.id);
+          }
+          store.pushToast({ kind: "success", message: t("Özel kanal oluşturuldu.") });
+        } catch (err) {
+          error.textContent = String(err?.message || err);
+        } finally {
+          submit.disabled = false;
+          cancel.disabled = false;
+        }
+      });
+      body.append(form);
+    }});
+  },
+
+  async onOpenPrivateChannelMembers(channel) {
+    const repo = store.selectActiveRepo();
+    const state = store.getState();
+    if (!repo || !channel?.is_private || !state.members.some(m => m.is_self && m.role === "Admin")) return;
+    let activeChannel = channel;
+    try {
+      const fresh = await listPrivateChannels(repo.repo_id);
+      const match = Array.isArray(fresh) ? fresh.find(item => item.id === channel.id) : null;
+      if (match) {
+        activeChannel = {
+          ...channel,
+          name: match.title,
+          channel_epoch: match.channel_epoch,
+          private_members: match.member_hashes,
+          details: { ...(channel.details || {}), topic: match.topic },
+        };
+      }
+    } catch {
+      // Fall back to the cached channel view if refresh fails offline.
+    }
+    openActionModal({ title: t("Özel kanal üyeleri"), icon: "lock", buildBody(body, close) {
+      const form = document.createElement("form");
+      form.className = "stack";
+
+      const metaBadge = document.createElement("p");
+      metaBadge.className = "text-xs text-muted";
+      metaBadge.textContent = t("Özel kanal · Epoch {epoch}", { epoch: activeChannel.channel_epoch ?? 0 });
+
+      const titleLabel = document.createElement("label");
+      titleLabel.htmlFor = "priv-edit-title";
+      titleLabel.textContent = t("Özel kanal adı");
+      const titleInput = document.createElement("input");
+      titleInput.id = titleLabel.htmlFor;
+      titleInput.className = "input";
+      titleInput.required = true;
+      titleInput.maxLength = 64;
+      titleInput.value = activeChannel.name || "";
+
+      const topicLabel = document.createElement("label");
+      topicLabel.htmlFor = "priv-edit-topic";
+      topicLabel.textContent = t("Kanal konusu");
+      const topicInput = document.createElement("input");
+      topicInput.id = topicLabel.htmlFor;
+      topicInput.className = "input";
+      topicInput.maxLength = 240;
+      topicInput.value = activeChannel.details?.topic || "";
+
+      const currentMembers = new Set(activeChannel.private_members || []);
+      const memberList = document.createElement("div");
+      memberList.className = "private-member-list";
+      const checkboxes = [];
+      for (const member of state.members) {
+        const row = document.createElement("label");
+        row.className = "private-member-option";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.value = member.user_pubkey_hash;
+        cb.checked = currentMembers.has(member.user_pubkey_hash);
+        if (member.is_self && member.role === "Admin") {
+          cb.checked = true;
+          cb.disabled = true;
+        }
+        checkboxes.push(cb);
+        const text = document.createElement("span");
+        const name = member.confirmed_profile?.display_name || member.display_name || member.user_pubkey_hash.slice(0, 10);
+        text.textContent = `${name} (${member.role})`;
+        row.append(cb, text);
+        memberList.append(row);
+      }
+
+      const note = document.createElement("p");
+      note.className = "text-xs text-muted private-channel-note";
+      note.textContent = t("Üye listesi değiştiğinde kanal anahtarı otomatik olarak yenilenir. Çıkarılan üyeler yeni mesajları ve başlık değişikliklerini göremez.");
+
+      const error = document.createElement("div");
+      error.setAttribute("role", "alert");
+
+      const toolbar = document.createElement("div");
+      toolbar.className = "row-wrap";
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "btn";
+      cancel.textContent = t("Vazgeç");
+      cancel.addEventListener("click", close);
+      const submit = document.createElement("button");
+      submit.type = "submit";
+      submit.className = "btn btn-primary";
+      submit.textContent = t("Üyeleri ve anahtarı yenile");
+      toolbar.append(cancel, submit);
+
+      form.append(metaBadge, titleLabel, titleInput, topicLabel, topicInput, memberList, note, error, toolbar);
+      form.addEventListener("submit", async event => {
+        event.preventDefault();
+        submit.disabled = true;
+        cancel.disabled = true;
+        error.textContent = "";
+        try {
+          const selected = checkboxes.filter(cb => cb.checked).map(cb => cb.value);
+          await updatePrivateChannelMembers(repo.repo_id, channel.id, selected, titleInput.value.trim(), topicInput.value.trim());
+          close();
+          if (store.getState().activeRepoId === repo.repo_id) {
+            const channels = await listChannels(repo.repo_id);
+            store.setState({ channels });
+            await actions.onSelectChannel(channel.id);
+          }
+          store.pushToast({ kind: "success", message: t("Özel kanal anahtarı yenilendi.") });
+        } catch (err) {
+          error.textContent = String(err?.message || err);
+        } finally {
+          submit.disabled = false;
+          cancel.disabled = false;
+        }
+      });
+      body.append(form);
     }});
   },
 

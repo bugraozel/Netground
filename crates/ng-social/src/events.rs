@@ -62,6 +62,28 @@ pub enum SocialEventKind {
     InviteLifecycle {
         change: InviteLedgerChange,
     },
+    PrivateChannelEpoch {
+        bundle: Box<ng_crypto::ChannelEpochBundle>,
+    },
+    PrivateChannelMessage {
+        channel_id: String,
+        channel_epoch: u64,
+        sealed: EncryptedEnvelope,
+    },
+    PrivateChannelCarry {
+        bundles: Vec<ng_crypto::ChannelEpochBundle>,
+    },
+}
+
+/// Plaintext payload sealed inside a [`SocialEventKind::PrivateChannelMessage`] under a
+/// private channel's `ChannelEpochKey`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateChannelMessagePayload {
+    pub channel_id: String,
+    pub channel_epoch: u64,
+    pub author_display_hint: String,
+    pub created_at_unix: i64,
+    pub message: String,
 }
 
 impl SocialEventKind {
@@ -74,6 +96,10 @@ impl SocialEventKind {
                 change: InviteLedgerChange::Revoke { .. },
             } => ObjectType::InviteRevocation,
             Self::InviteLifecycle { .. } => ObjectType::InviteGrant,
+            Self::PrivateChannelEpoch { .. } | Self::PrivateChannelCarry { .. } => {
+                ObjectType::ChannelEpochBundle
+            }
+            Self::PrivateChannelMessage { .. } => ObjectType::ChannelMessage,
             _ => ObjectType::SocialEvent,
         }
     }
@@ -81,11 +107,12 @@ impl SocialEventKind {
 
 pub fn role_allows_event(role: ng_crypto::Role, object_type: ObjectType) -> bool {
     match object_type {
-        ObjectType::SocialEvent => role.can_write(),
+        ObjectType::SocialEvent | ObjectType::ChannelMessage => role.can_write(),
         ObjectType::ChatModeration | ObjectType::ProjectChatChannels => role.can_moderate(),
-        ObjectType::ProjectTaskLabels | ObjectType::InviteGrant | ObjectType::InviteRevocation => {
-            role == ng_crypto::Role::Admin
-        }
+        ObjectType::ProjectTaskLabels
+        | ObjectType::InviteGrant
+        | ObjectType::InviteRevocation
+        | ObjectType::ChannelEpochBundle => role == ng_crypto::Role::Admin,
         _ => false,
     }
 }
@@ -190,6 +217,8 @@ impl SignedSocialEvent {
                 | ObjectType::ProjectChatChannels
                 | ObjectType::InviteGrant
                 | ObjectType::InviteRevocation
+                | ObjectType::ChannelEpochBundle
+                | ObjectType::ChannelMessage
         ) && aad.protocol_version == PROTOCOL_VERSION
             && aad.repo_id == self.repo_id
             && aad.epoch == self.epoch

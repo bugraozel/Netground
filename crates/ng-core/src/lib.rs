@@ -31,6 +31,7 @@ pub mod backup;
 pub mod chat;
 pub mod invites;
 pub mod member_profiles;
+pub mod private_channels;
 pub mod store;
 pub mod task_labels;
 pub mod vault;
@@ -1316,6 +1317,53 @@ impl<T: SyncTransport> NetgroundClient<T> {
             path,
             SocialEventKind::InviteLifecycle { change },
             preview.into(),
+        )
+        .await
+    }
+
+    pub async fn publish_private_channel_epoch(
+        &self,
+        path: &Path,
+        bundle: ng_crypto::ChannelEpochBundle,
+    ) -> Result<u64, CoreError> {
+        self.send_social_event(
+            path,
+            SocialEventKind::PrivateChannelEpoch {
+                bundle: Box::new(bundle),
+            },
+            "Özel kanal anahtarlarını güncelle".into(),
+        )
+        .await
+    }
+
+    pub async fn publish_private_channel_message(
+        &self,
+        path: &Path,
+        channel_id: String,
+        channel_epoch: u64,
+        sealed: ng_crypto::EncryptedEnvelope,
+    ) -> Result<u64, CoreError> {
+        self.send_social_event(
+            path,
+            SocialEventKind::PrivateChannelMessage {
+                channel_id,
+                channel_epoch,
+                sealed,
+            },
+            "Özel kanal mesajı gönder".into(),
+        )
+        .await
+    }
+
+    pub async fn publish_private_channel_carry(
+        &self,
+        path: &Path,
+        bundles: Vec<ng_crypto::ChannelEpochBundle>,
+    ) -> Result<u64, CoreError> {
+        self.send_social_event(
+            path,
+            SocialEventKind::PrivateChannelCarry { bundles },
+            "Özel kanal paketlerini aktar".into(),
         )
         .await
     }

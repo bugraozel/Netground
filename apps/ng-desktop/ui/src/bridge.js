@@ -42,6 +42,9 @@ export const COMMANDS = Object.freeze({
   SAVE_CONVERSATION: "save_conversation",
   LIST_CHANNELS: "list_channels",
   UPDATE_CHAT_CHANNEL: "update_chat_channel",
+  CREATE_PRIVATE_CHANNEL: "create_private_channel",
+  UPDATE_PRIVATE_CHANNEL_MEMBERS: "update_private_channel_members",
+  LIST_PRIVATE_CHANNELS: "list_private_channels",
   READ_CHANNEL_MESSAGES: "read_channel_messages",
   SET_MESSAGE_MARK: "set_message_mark",
   SEND_CHANNEL_MESSAGE: "send_channel_message",
@@ -564,4 +567,40 @@ export function restoreTimeMachineCommit(repoId, commitOid) {
 
 export function getAiChangeSummary(repoId) {
   return invokeCommand(COMMANDS.GET_AI_CHANGE_SUMMARY, { repoId });
+}
+
+export function createPrivateChannel(
+  repoId,
+  title,
+  topic,
+  memberHashes,
+  historyPolicy = "from_join",
+) {
+  return invokeCommand(COMMANDS.CREATE_PRIVATE_CHANNEL, {
+    repoId,
+    title,
+    topic,
+    memberHashes,
+    historyPolicy,
+  });
+}
+
+export function updatePrivateChannelMembers(
+  repoId,
+  channelId,
+  memberHashes,
+  title = null,
+  topic = null,
+) {
+  return invokeCommand(COMMANDS.UPDATE_PRIVATE_CHANNEL_MEMBERS, {
+    repoId,
+    channelId,
+    memberHashes,
+    title,
+    topic,
+  });
+}
+
+export function listPrivateChannels(repoId) {
+  return invokeCommand(COMMANDS.LIST_PRIVATE_CHANNELS, { repoId });
 }

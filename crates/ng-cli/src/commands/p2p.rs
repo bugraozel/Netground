@@ -396,7 +396,10 @@ async fn run(
                     SocialEventKind::ChatVisibility { .. }
                     | SocialEventKind::TaskLabels { .. }
                     | SocialEventKind::ChatChannels { .. }
-                    | SocialEventKind::InviteLifecycle { .. } => continue,
+                    | SocialEventKind::InviteLifecycle { .. }
+                    | SocialEventKind::PrivateChannelEpoch { .. }
+                    | SocialEventKind::PrivateChannelMessage { .. }
+                    | SocialEventKind::PrivateChannelCarry { .. } => continue,
                     SocialEventKind::ReviewComment {
                         file_path, body, ..
                     } => format!("review {file_path} {body}"),

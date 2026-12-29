@@ -13,6 +13,7 @@ pub mod hybrid_sig;
 pub mod identity;
 pub mod invite;
 pub mod membership;
+pub mod private_channel;
 
 pub use envelope::{
     open_envelope, seal_envelope, unwrap_secret, wrap_secret_for_recipient, AadContext,
@@ -34,6 +35,13 @@ pub use invite::{
 pub use membership::{
     create_initial_epoch, rotate_epoch, unwrap_epoch_keys_for_member, verify_epoch_bundle,
     EpochBundle, MemberEntry, RepoPolicy, Role, EPOCH_TRANSITION_SIG_DOMAIN,
+};
+pub use private_channel::{
+    create_private_channel_epoch, open_private_channel_message, open_private_channel_metadata,
+    rotate_private_channel_epoch, seal_private_channel_message, unwrap_channel_epoch_keys,
+    validate_private_channel_id, verify_channel_epoch_bundle, ChannelEpochBundle, ChannelEpochKey,
+    PrivateChannelMetadata, CHANNEL_EPOCH_SIG_DOMAIN, MAX_PRIVATE_CHANNEL_ID_LEN,
+    MAX_PRIVATE_CHANNEL_TITLE_CHARS, MAX_PRIVATE_CHANNEL_TOPIC_CHARS,
 };
 
 pub const PROTOCOL_VERSION: u16 = 1;

@@ -642,7 +642,10 @@ async fn from_join_social_history_isolation_holds_across_multiple_invites() {
                 SocialEventKind::ChatVisibility { .. }
                 | SocialEventKind::TaskLabels { .. }
                 | SocialEventKind::ChatChannels { .. }
-                | SocialEventKind::InviteLifecycle { .. } => {
+                | SocialEventKind::InviteLifecycle { .. }
+                | SocialEventKind::PrivateChannelEpoch { .. }
+                | SocialEventKind::PrivateChannelMessage { .. }
+                | SocialEventKind::PrivateChannelCarry { .. } => {
                     panic!("unexpected project metadata in message-only history")
                 }
             })

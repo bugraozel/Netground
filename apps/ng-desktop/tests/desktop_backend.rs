@@ -3687,3 +3687,414 @@ async fn signed_invite_grants_expiry_revocation_and_audit() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_channels_cryptographic_isolation_rotation_and_offline_restore() {
+    use ng_core::private_channels::PrivateChannelLedger;
+    use ng_crypto::RecoveryKit;
+
+    for hosted in [false, true] {
+        let t = TempDir::new().unwrap();
+        let (owner, owner_vault) = make_backend(t.path().join("owner"));
+        let (bob, _) = make_backend(t.path().join("bob"));
+        let (carol, _) = make_backend(t.path().join("carol"));
+        let (owner, bob, carol) = if hosted {
+            (owner, bob, carol)
+        } else {
+            (
+                owner.with_p2p_loopback(),
+                bob.with_p2p_loopback(),
+                carol.with_p2p_loopback(),
+            )
+        };
+        let mut _server = None;
+        let server_db_path = t.path().join("db.sqlite");
+        let repo_id = if hosted {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let router = ng_server::build_router(ng_server::ServerConfig {
+                bind_addr: addr,
+                db_url: format!("sqlite://{}", server_db_path.display()),
+                blob_dir: t.path().join("blobs"),
+                registration_invite_code: None,
+            })
+            .await
+            .unwrap();
+            _server = Some(tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap()
+            }));
+            let url = format!("http://{addr}");
+            owner.init_identity(&url, None).await.unwrap();
+            bob.init_identity(&url, None).await.unwrap();
+            carol.init_identity(&url, None).await.unwrap();
+            let mut policy = default_full_policy();
+            policy.social_history = SocialHistoryPolicy::Full;
+            owner
+                .init_repo(&t.path().join("a"), "PrivChat", policy)
+                .await
+                .unwrap()
+                .repo_id
+        } else {
+            owner.init_identity_p2p().await.unwrap();
+            bob.init_identity_p2p().await.unwrap();
+            carol.init_identity_p2p().await.unwrap();
+            let mut policy = default_full_policy();
+            policy.social_history = SocialHistoryPolicy::Full;
+            owner
+                .init_repo_p2p(&t.path().join("a"), "PrivChat", policy)
+                .await
+                .unwrap()
+                .repo_id
+        };
+
+        let owner_hash = owner
+            .get_overview()
+            .await
+            .unwrap()
+            .identity
+            .unwrap()
+            .pubkey_hash;
+        let bob_bundle = bob.export_invite_bundle(None).unwrap();
+        let bob_hash = bob
+            .get_overview()
+            .await
+            .unwrap()
+            .identity
+            .unwrap()
+            .pubkey_hash;
+        let carol_bundle = carol.export_invite_bundle(None).unwrap();
+        let carol_hash = carol
+            .get_overview()
+            .await
+            .unwrap()
+            .identity
+            .unwrap()
+            .pubkey_hash;
+
+        owner
+            .invite_member(repo_id, &bob_bundle, Role::Member)
+            .await
+            .unwrap();
+        owner
+            .invite_member(repo_id, &carol_bundle, Role::Member)
+            .await
+            .unwrap();
+
+        if hosted {
+            bob.clone_repo(repo_id, &t.path().join("b")).await.unwrap();
+            carol
+                .clone_repo(repo_id, &t.path().join("c"))
+                .await
+                .unwrap();
+        } else {
+            let ticket = owner.get_repo_p2p_ticket(repo_id, None).await.unwrap();
+            bob.clone_repo_p2p(&ticket, &t.path().join("b"))
+                .await
+                .unwrap();
+            carol
+                .clone_repo_p2p(&ticket, &t.path().join("c"))
+                .await
+                .unwrap();
+        }
+
+        // Non-admin cannot create a private channel.
+        assert!(bob
+            .create_private_channel(
+                repo_id,
+                "Yetkisiz",
+                "Denied",
+                std::slice::from_ref(&bob_hash),
+                Some("from_join"),
+            )
+            .await
+            .is_err());
+
+        // Alice creates FromJoin private channel for {Alice, Bob} (Carol excluded).
+        let created = owner
+            .create_private_channel(
+                repo_id,
+                "Gizli Tasarım",
+                "Sadece çekirdek ekip",
+                &[owner_hash.clone(), bob_hash.clone()],
+                Some("from_join"),
+            )
+            .await
+            .unwrap();
+        let priv_id = created.id.clone();
+        assert_eq!(created.channel_epoch, 0);
+        assert!(priv_id.starts_with("priv-"));
+        owner
+            .send_channel_message(repo_id, &priv_id, "gizli-epoch0")
+            .await
+            .unwrap();
+
+        // Sync Bob & Carol.
+        if !hosted {
+            bob.sync_p2p_repo(repo_id).await.unwrap();
+            carol.sync_p2p_repo(repo_id).await.unwrap();
+        } else {
+            bob.fetch_repo(repo_id).await.unwrap();
+            carol.fetch_repo(repo_id).await.unwrap();
+        }
+
+        // Blind server / P2P store must contain ZERO plaintext of title, topic, or message.
+        let needle_bytes = [
+            "Gizli Tasarım".as_bytes(),
+            "Sadece çekirdek ekip".as_bytes(),
+            "gizli-epoch0".as_bytes(),
+        ];
+        if hosted {
+            let db_bytes = std::fs::read(&server_db_path).unwrap();
+            for needle in needle_bytes {
+                assert!(
+                    !db_bytes.windows(needle.len()).any(|w| w == needle),
+                    "plaintext leaked into server sqlite"
+                );
+            }
+        } else {
+            let p2p_db = t.path().join("owner").join("p2p").join("node.sqlite");
+            if p2p_db.exists() {
+                let db_bytes = std::fs::read(&p2p_db).unwrap();
+                for needle in needle_bytes {
+                    assert!(
+                        !db_bytes.windows(needle.len()).any(|w| w == needle),
+                        "plaintext leaked into p2p sqlite"
+                    );
+                }
+            }
+        }
+
+        // Bob reads title, topic, and epoch 0 message.
+        let bob_privs = bob.list_private_channels(repo_id).await.unwrap();
+        assert_eq!(bob_privs.len(), 1);
+        assert_eq!(bob_privs[0].title, "Gizli Tasarım");
+        assert_eq!(bob_privs[0].topic, "Sadece çekirdek ekip");
+        assert!(bob_privs[0].can_send);
+        let bob_msgs0 = bob
+            .read_channel_messages(repo_id, Some(&priv_id))
+            .await
+            .unwrap();
+        assert_eq!(bob_msgs0.len(), 1);
+        assert_eq!(bob_msgs0[0].message, "gizli-epoch0");
+
+        // Carol does NOT see the private channel, gets empty messages, and cannot send.
+        assert!(carol
+            .list_private_channels(repo_id)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!carol
+            .list_channels(repo_id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.id == priv_id));
+        assert!(carol
+            .read_channel_messages(repo_id, Some(&priv_id))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(carol
+            .send_channel_message(repo_id, &priv_id, "carol-sneak")
+            .await
+            .is_err());
+
+        // Public channel stays clean (zero private messages leaked).
+        assert!(owner
+            .read_channel_messages(repo_id, Some("genel"))
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Rotate to epoch 1: remove Bob, add Carol.
+        let rotated = owner
+            .update_private_channel_members(
+                repo_id,
+                &priv_id,
+                &[owner_hash.clone(), carol_hash.clone()],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rotated.channel_epoch, 1);
+        owner
+            .send_channel_message(repo_id, &priv_id, "gizli-epoch1")
+            .await
+            .unwrap();
+
+        if !hosted {
+            bob.sync_p2p_repo(repo_id).await.unwrap();
+            carol.sync_p2p_repo(repo_id).await.unwrap();
+        } else {
+            bob.fetch_repo(repo_id).await.unwrap();
+            carol.fetch_repo(repo_id).await.unwrap();
+        }
+
+        // Carol (FromJoin) sees epoch 1 ONLY (NOT epoch 0).
+        let carol_msgs = carol
+            .read_channel_messages(repo_id, Some(&priv_id))
+            .await
+            .unwrap();
+        assert_eq!(
+            carol_msgs
+                .iter()
+                .map(|m| m.message.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gizli-epoch1"]
+        );
+
+        // Bob cannot read epoch 1 and cannot send after removal.
+        let bob_msgs1 = bob
+            .read_channel_messages(repo_id, Some(&priv_id))
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_msgs1
+                .iter()
+                .map(|m| m.message.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gizli-epoch0"]
+        );
+        assert!(bob
+            .send_channel_message(repo_id, &priv_id, "bob-after-removal")
+            .await
+            .is_err());
+
+        // Auto-rotation on project-level revoke_member(Carol).
+        owner.revoke_member(repo_id, &carol_hash).await.unwrap();
+        let after_revoke = owner.list_private_channels(repo_id).await.unwrap();
+        assert_eq!(after_revoke[0].channel_epoch, 2);
+        owner
+            .send_channel_message(repo_id, &priv_id, "post-revoke-secret")
+            .await
+            .unwrap();
+        if !hosted {
+            let _ = carol.sync_p2p_repo(repo_id).await;
+        }
+        let owner_msgs = owner
+            .read_channel_messages(repo_id, Some(&priv_id))
+            .await
+            .unwrap();
+        assert_eq!(
+            owner_msgs
+                .iter()
+                .map(|m| m.message.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gizli-epoch0", "gizli-epoch1", "post-revoke-secret"]
+        );
+
+        // P2P .ngbak v2 offline restore + RecoveryKit-only PrivateChannelLedger unwrap.
+        if !hosted {
+            let archive = t.path().join("priv.ngbak");
+            let kit_path = t.path().join("owner.ngkit");
+            let pass = "correct horse battery staple";
+            owner.export_recovery_kit(pass, &kit_path).unwrap();
+            owner.export_cold_backup(repo_id, &archive).await.unwrap();
+
+            let restored = DesktopBackend::new(
+                t.path().join("restored"),
+                owner_vault.clone(),
+                Arc::new(AllowAllGate),
+            )
+            .with_p2p_loopback();
+            restored
+                .restore_cold_backup(&archive, &kit_path, pass, &t.path().join("r"))
+                .await
+                .unwrap();
+
+            let restored_privs = restored.list_private_channels(repo_id).await.unwrap();
+            assert_eq!(restored_privs.len(), 1);
+            assert_eq!(restored_privs[0].title, "Gizli Tasarım");
+            assert_eq!(restored_privs[0].channel_epoch, 2);
+            let restored_msgs = restored
+                .read_channel_messages(repo_id, Some(&priv_id))
+                .await
+                .unwrap();
+            assert_eq!(
+                restored_msgs
+                    .iter()
+                    .map(|m| m.message.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["gizli-epoch0", "gizli-epoch1", "post-revoke-secret"]
+            );
+
+            // Verify direct offline RecoveryKit-only unwrap straight from the .ngbak v2 archive
+            // (zero original device KEM needed for either outer SocialEpochKeys or inner ChannelEpochKeys).
+            let kit_bytes = std::fs::read(&kit_path).unwrap();
+            let recovered_root = RecoveryKit::open(&kit_bytes, pass).unwrap();
+            let v2_archive = ng_core::backup::ColdBackupArchiveV2::read(&archive).unwrap();
+            let mut social_keys = std::collections::HashMap::new();
+            for ep in &v2_archive.epochs {
+                if let Ok((_, soc, _, soc_hist)) =
+                    ng_crypto::unwrap_epoch_keys_for_member(ep, &recovered_root.recovery_kem)
+                {
+                    social_keys.insert(soc.epoch, soc);
+                    for h in soc_hist {
+                        social_keys.entry(h.epoch).or_insert(h);
+                    }
+                }
+            }
+            let mut raw_feed = Vec::new();
+            for entry in v2_archive.journal {
+                if let ng_core::backup::ArchivedRecord::Control(bytes) = entry {
+                    if let Ok(ng_p2p::Record::Social(m)) =
+                        postcard::from_bytes::<ng_p2p::Record>(&bytes)
+                    {
+                        let ev = &m.event;
+                        let ep = &v2_archive.epochs[ev.epoch as usize];
+                        let member = ep
+                            .members
+                            .iter()
+                            .find(|mb| mb.user_pubkey_hash == m.stream().author_pubkey_hash)
+                            .unwrap();
+                        let dev_vk = &member
+                            .devices
+                            .iter()
+                            .find(|d| d.device_id == m.stream().device_id)
+                            .unwrap()
+                            .signing_vk;
+                        if let Some(payload) = ng_social::verify_and_decrypt_event(
+                            ev,
+                            &social_keys,
+                            dev_vk,
+                            ev.prev_event_hash,
+                        )
+                        .unwrap()
+                        {
+                            raw_feed.push(ng_core::DecryptedFeedItem {
+                                event_hash: ev.event_hash(),
+                                epoch: ev.epoch,
+                                seq: ev.seq,
+                                author_pubkey_hash: ev.author_pubkey_hash,
+                                payload,
+                            });
+                        }
+                    }
+                }
+            }
+            let rec_ledger = PrivateChannelLedger::from_feed(
+                repo_id,
+                &v2_archive.epochs,
+                &raw_feed,
+                &[&recovered_root.recovery_kem],
+            );
+            let rec_ch = rec_ledger.channels.get(&priv_id).unwrap();
+            assert_eq!(rec_ch.metadata.as_ref().unwrap().title, "Gizli Tasarım");
+            assert_eq!(rec_ch.current_epoch, 2);
+            assert_eq!(
+                rec_ch
+                    .messages
+                    .iter()
+                    .map(|m| m.message.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["gizli-epoch0", "gizli-epoch1", "post-revoke-secret"]
+            );
+
+            restored.shutdown_p2p().await.unwrap();
+            owner.shutdown_p2p().await.unwrap();
+            bob.shutdown_p2p().await.unwrap();
+            carol.shutdown_p2p().await.unwrap();
+        }
+    }
+}

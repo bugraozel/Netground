@@ -1359,3 +1359,247 @@ fn invite_grant_and_revocation_enforce_roles_bounds_audience_and_expiry() {
     bad_rev.reason = InviteRevocationReason::Manual;
     assert!(verify_invite_revocation(&bad_rev, &e1).is_err());
 }
+
+#[test]
+fn private_channel_epoch_keys_rotation_isolation_and_recovery_unwrap() {
+    use ng_crypto::{
+        create_private_channel_epoch, open_private_channel_message, open_private_channel_metadata,
+        rotate_private_channel_epoch, seal_private_channel_message, unwrap_channel_epoch_keys,
+        verify_channel_epoch_bundle, ChannelEpochBundle, PrivateChannelMetadata,
+        CHANNEL_EPOCH_SIG_DOMAIN,
+    };
+
+    assert_eq!(ObjectType::ChannelEpochBundle as u8, 15);
+    assert_eq!(ObjectType::ChannelMessage as u8, 16);
+    assert_eq!(ObjectType::ChannelHistoryBag as u8, 17);
+
+    let admin = UserRootIdentity::generate();
+    let admin_dev = DeviceIdentity::generate();
+    let bob = UserRootIdentity::generate();
+    let bob_dev = DeviceIdentity::generate();
+    let carol = UserRootIdentity::generate();
+    let carol_dev = DeviceIdentity::generate();
+    let outsider = UserRootIdentity::generate();
+    let outsider_dev = DeviceIdentity::generate();
+
+    let repo_id = Uuid::new_v4();
+    let policy = RepoPolicy::default();
+    let (e0, vcs0, soc0) = create_initial_epoch(repo_id, &admin, &admin_dev, policy).unwrap();
+    let (e1, _vcs1, _soc1) = rotate_epoch(
+        &e0,
+        &[vcs0],
+        &[soc0],
+        vec![
+            MemberEntry::from_identities(&admin, &admin_dev, Role::Admin),
+            MemberEntry::from_identities(&bob, &bob_dev, Role::Member),
+            MemberEntry::from_identities(&carol, &carol_dev, Role::Member),
+        ],
+        policy,
+        &admin.signing,
+        admin.pubkey_hash(),
+        &[],
+    )
+    .unwrap();
+
+    let meta0 = PrivateChannelMetadata {
+        title: "Gizli Tasarım".into(),
+        topic: "Sadece çekirdek ekip".into(),
+    };
+
+    // Non-admin cannot create a private channel epoch bundle.
+    assert!(create_private_channel_epoch(
+        &e1,
+        "priv-design",
+        SocialHistoryPolicy::FromJoin,
+        &[admin.pubkey_hash(), bob.pubkey_hash()],
+        &meta0,
+        &bob.signing,
+        bob.pubkey_hash(),
+    )
+    .is_err());
+
+    // Invalid IDs fail validation.
+    assert!(create_private_channel_epoch(
+        &e1,
+        "design",
+        SocialHistoryPolicy::FromJoin,
+        &[admin.pubkey_hash()],
+        &meta0,
+        &admin.signing,
+        admin.pubkey_hash(),
+    )
+    .is_err());
+
+    // Admin creates FromJoin private channel for {admin, bob} (carol excluded).
+    let (cb0, ck0) = create_private_channel_epoch(
+        &e1,
+        "priv-design",
+        SocialHistoryPolicy::FromJoin,
+        &[bob.pubkey_hash(), admin.pubkey_hash()],
+        &meta0,
+        &admin_dev.signing,
+        admin.pubkey_hash(),
+    )
+    .unwrap();
+    verify_channel_epoch_bundle(&cb0, None, &e1).unwrap();
+    assert!(cb0.members.windows(2).all(|w| w[0] < w[1]));
+
+    // Admin and Bob (both device & offline recovery KEM) can unwrap & read metadata.
+    let (admin_ck0, admin_hist0) = unwrap_channel_epoch_keys(&cb0, &admin.recovery_kem).unwrap();
+    assert!(admin_hist0.is_empty());
+    assert_eq!(
+        open_private_channel_metadata(&cb0, &admin_ck0).unwrap(),
+        meta0
+    );
+    let (bob_ck0, _) = unwrap_channel_epoch_keys(&cb0, &bob_dev.kem).unwrap();
+    assert_eq!(
+        open_private_channel_metadata(&cb0, &bob_ck0).unwrap(),
+        meta0
+    );
+
+    // Carol (project member, not in channel) and outsider cannot unwrap.
+    assert_eq!(
+        unwrap_channel_epoch_keys(&cb0, &carol_dev.kem).unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+    assert_eq!(
+        unwrap_channel_epoch_keys(&cb0, &outsider_dev.kem).unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+
+    // Message sealing & cross-channel transplant rejection.
+    let msg0 =
+        seal_private_channel_message(repo_id, "priv-design", &ck0, b"gizli plan v1").unwrap();
+    assert_eq!(
+        open_private_channel_message(repo_id, "priv-design", &bob_ck0, &msg0).unwrap(),
+        b"gizli plan v1"
+    );
+    assert_eq!(
+        open_private_channel_message(repo_id, "priv-other", &bob_ck0, &msg0).unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+
+    // Rogue extra slot appended & re-signed by admin fails verify_channel_epoch_bundle.
+    let mut rogue = cb0.clone();
+    rogue.channel_key_slots.push(
+        ng_crypto::wrap_secret_for_recipient(
+            repo_id,
+            0,
+            outsider.recovery_kem.public_key(),
+            ck0.secret_bytes(),
+        )
+        .unwrap(),
+    );
+    // Resign helper inline to assert structural rejection even with valid admin signature.
+    let resign = |b: &mut ChannelEpochBundle| {
+        #[derive(serde::Serialize)]
+        struct SigView<'a> {
+            object_type: ObjectType,
+            repo_id: Uuid,
+            channel_id: &'a str,
+            channel_epoch: u64,
+            prev_channel_transition_hash: Option<[u8; 32]>,
+            project_epoch_ref: u64,
+            history_policy: SocialHistoryPolicy,
+            members: &'a [[u8; 32]],
+            channel_key_slots: &'a [ng_crypto::WrappedKeySlot],
+            channel_history_key_slots: &'a [ng_crypto::WrappedKeySlot],
+            encrypted_history_bag: &'a Option<ng_crypto::EncryptedEnvelope>,
+            encrypted_metadata: &'a ng_crypto::EncryptedEnvelope,
+            author_pubkey_hash: [u8; 32],
+        }
+        let bytes = postcard::to_stdvec(&SigView {
+            object_type: ObjectType::ChannelEpochBundle,
+            repo_id: b.repo_id,
+            channel_id: &b.channel_id,
+            channel_epoch: b.channel_epoch,
+            prev_channel_transition_hash: b.prev_channel_transition_hash,
+            project_epoch_ref: b.project_epoch_ref,
+            history_policy: b.history_policy,
+            members: &b.members,
+            channel_key_slots: &b.channel_key_slots,
+            channel_history_key_slots: &b.channel_history_key_slots,
+            encrypted_history_bag: &b.encrypted_history_bag,
+            encrypted_metadata: &b.encrypted_metadata,
+            author_pubkey_hash: b.author_pubkey_hash,
+        })
+        .unwrap();
+        b.signature = admin.signing.sign(CHANNEL_EPOCH_SIG_DOMAIN, &bytes);
+    };
+    resign(&mut rogue);
+    assert!(verify_channel_epoch_bundle(&rogue, None, &e1).is_err());
+
+    // Rotate FromJoin channel: remove bob, add carol -> bob cannot unwrap epoch 1;
+    // carol cannot read epoch 0 message or obtain history bag.
+    let meta1 = PrivateChannelMetadata {
+        title: "Gizli Tasarım".into(),
+        topic: "Güncel ekip".into(),
+    };
+    let (cb1, ck1) = rotate_private_channel_epoch(
+        &cb0,
+        std::slice::from_ref(&ck0),
+        &e1,
+        &[admin.pubkey_hash(), carol.pubkey_hash()],
+        &meta1,
+        &admin.signing,
+        admin.pubkey_hash(),
+    )
+    .unwrap();
+    verify_channel_epoch_bundle(&cb1, Some(&cb0), &e1).unwrap();
+    assert!(cb1.encrypted_history_bag.is_none());
+    assert!(cb1.channel_history_key_slots.is_empty());
+
+    assert_eq!(
+        unwrap_channel_epoch_keys(&cb1, &bob_dev.kem).unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+    let (carol_ck1, carol_hist1) = unwrap_channel_epoch_keys(&cb1, &carol_dev.kem).unwrap();
+    assert!(carol_hist1.is_empty());
+    let msg1 =
+        seal_private_channel_message(repo_id, "priv-design", &ck1, b"yeni karar v2").unwrap();
+    assert_eq!(
+        open_private_channel_message(repo_id, "priv-design", &carol_ck1, &msg1).unwrap(),
+        b"yeni karar v2"
+    );
+    assert_eq!(
+        open_private_channel_message(repo_id, "priv-design", &bob_ck0, &msg1).unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+
+    // Full history policy carries history bag to newly added member.
+    let (fb0, fk0) = create_private_channel_epoch(
+        &e1,
+        "priv-full",
+        SocialHistoryPolicy::Full,
+        &[admin.pubkey_hash(), bob.pubkey_hash()],
+        &meta0,
+        &admin.signing,
+        admin.pubkey_hash(),
+    )
+    .unwrap();
+    let (fb1, _fk1) = rotate_private_channel_epoch(
+        &fb0,
+        std::slice::from_ref(&fk0),
+        &e1,
+        &[admin.pubkey_hash(), carol.pubkey_hash()],
+        &meta1,
+        &admin.signing,
+        admin.pubkey_hash(),
+    )
+    .unwrap();
+    verify_channel_epoch_bundle(&fb1, Some(&fb0), &e1).unwrap();
+    assert!(fb1.encrypted_history_bag.is_some());
+    let (_carol_fk1, carol_fhist) = unwrap_channel_epoch_keys(&fb1, &carol.recovery_kem).unwrap();
+    assert_eq!(carol_fhist.len(), 1);
+    assert_eq!(carol_fhist[0].channel_epoch, 0);
+    assert_eq!(
+        unwrap_channel_epoch_keys(&fb1, &bob.recovery_kem).unwrap_err(),
+        CryptoError::AuthenticationFailed
+    );
+    // FromJoin bundle forged with encrypted_history_bag is rejected.
+    let mut forged_fromjoin = cb1;
+    forged_fromjoin.encrypted_history_bag = fb1.encrypted_history_bag;
+    forged_fromjoin.channel_history_key_slots = fb1.channel_history_key_slots;
+    resign(&mut forged_fromjoin);
+    assert!(verify_channel_epoch_bundle(&forged_fromjoin, Some(&cb0), &e1).is_err());
+}

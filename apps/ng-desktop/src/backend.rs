@@ -14,8 +14,10 @@ use ng_core::task_labels::TaskLabels;
 mod channel_details;
 mod invites;
 mod marks;
+mod private_channels;
 mod work;
 pub use invites::{InviteAuditView, InviteGrantView, InviteOverviewView};
+pub use private_channels::PrivateChannelView;
 pub use work::{WorkCard, WorkChange, WorkDraft, WorkStatus};
 mod project_status;
 pub use marks::MessageMarks;
@@ -178,6 +180,16 @@ pub struct ChannelInfo {
     #[serde(default)]
     pub unread: usize,
     pub is_default: bool,
+    #[serde(default)]
+    pub is_private: bool,
+    #[serde(default)]
+    pub channel_epoch: Option<u64>,
+    #[serde(default)]
+    pub private_members: Vec<String>,
+    #[serde(default)]
+    pub private_history_policy: Option<String>,
+    #[serde(default)]
+    pub private_can_send: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -851,7 +863,43 @@ impl DesktopBackend {
     ) -> Result<Vec<ChannelInfo>, DesktopBackendError> {
         let repo_path = self.resolve_repo_path(repo_id)?;
         let items = self.feed_for_path(&repo_path).await?;
-        self.with_conversations(repo_id, items)
+        let mut channels = self.with_conversations(repo_id, items.clone())?;
+        let state = load_repo_state(&repo_path)?;
+        let me = self
+            .vault
+            .load_root_public()?
+            .ok_or(CoreError::IdentityNotInitialized)?
+            .pubkey_hash();
+        let ledger = self.project_private_ledger(&state, &items)?;
+        for ch in ledger.channels.values().filter(|ch| ch.is_visible()) {
+            let meta = ch.metadata.as_ref();
+            channels.push(ChannelInfo {
+                id: ch.channel_id.clone(),
+                details: ChannelDetails {
+                    topic: meta.map_or_else(String::new, |m| m.topic.clone()),
+                    category: String::new(),
+                    position: u16::MAX,
+                },
+                archived: false,
+                name: meta.map_or_else(|| ch.channel_id.clone(), |m| m.title.clone()),
+                message_count: ch.messages.len(),
+                resume: Conversation::default(),
+                unread: 0,
+                is_default: false,
+                is_private: true,
+                channel_epoch: Some(ch.current_epoch),
+                private_members: ch.members.iter().map(|h| hex_encode(h)).collect(),
+                private_history_policy: Some(
+                    match ch.history_policy {
+                        SocialHistoryPolicy::FromJoin => "from_join",
+                        SocialHistoryPolicy::Full => "full",
+                    }
+                    .to_owned(),
+                ),
+                private_can_send: ch.can_send(&me),
+            });
+        }
+        Ok(channels)
     }
 
     /// Publish a channel change using the signed project membership.
@@ -926,6 +974,14 @@ impl DesktopBackend {
         let (channels, version) = channel_catalog(&self.feed_for_path(&path).await?);
         let name = name.map(channel_details::display).transpose()?;
         let channel = channel.map(normalize_channel_name).transpose()?;
+        if channel
+            .as_deref()
+            .is_some_and(private_channels::is_private_channel_id)
+        {
+            return Err(DesktopBackendError::InvalidArgument(
+                "Özel kanallar üye ve anahtar yöneticisinden güncellenmelidir.".into(),
+            ));
+        }
         let route = name.as_deref().map(channel_details::route);
         let id = channel
             .as_deref()
@@ -951,6 +1007,11 @@ impl DesktopBackend {
                 resume: Conversation::default(),
                 unread: 0,
                 is_default: false,
+                is_private: false,
+                channel_epoch: None,
+                private_members: Vec::new(),
+                private_history_policy: None,
+                private_can_send: false,
             },
             _ => return Err(invalid("Arşivlenecek kanalı seçin.")),
         };
@@ -1043,6 +1104,11 @@ impl DesktopBackend {
     ) -> Result<Vec<ChannelMessageView>, DesktopBackendError> {
         let repo_path = self.resolve_repo_path(repo_id)?;
         self.require_conversation_access(repo_id)?;
+        if channel_filter.is_some_and(private_channels::is_private_channel_id) {
+            return self
+                .read_private_channel_messages(repo_id, channel_filter.unwrap_or_default())
+                .await;
+        }
         let items = self.feed_for_path(&repo_path).await?;
         let state = load_repo_state(&repo_path)?;
         let marks = marks::Index::read(&state, &items);
@@ -1117,7 +1183,10 @@ impl DesktopBackend {
                     SocialEventKind::ChatVisibility { .. }
                     | SocialEventKind::TaskLabels { .. }
                     | SocialEventKind::ChatChannels { .. }
-                    | SocialEventKind::InviteLifecycle { .. } => continue,
+                    | SocialEventKind::InviteLifecycle { .. }
+                    | SocialEventKind::PrivateChannelEpoch { .. }
+                    | SocialEventKind::PrivateChannelMessage { .. }
+                    | SocialEventKind::PrivateChannelCarry { .. } => continue,
                     SocialEventKind::ReviewComment {
                         commit_oid,
                         file_path,
@@ -1329,6 +1398,11 @@ impl DesktopBackend {
         }
         let repo_path = self.resolve_repo_path(repo_id)?;
         let _write = self.channel_write.lock().await;
+        if private_channels::is_private_channel_id(&normalized) {
+            return self
+                .send_private_channel_message(&repo_path, &normalized, message)
+                .await;
+        }
         self.require_open_chat_channel(&repo_path, &normalized)
             .await?;
         let mut mentions = Vec::new();
@@ -2011,6 +2085,10 @@ impl DesktopBackend {
         let carried_invites =
             ng_core::invites::InviteLedger::from_feed(repo_id, &before.epochs, &feed)
                 .carry_records();
+        let carried_private_bundles = self
+            .project_private_ledger(&before, &feed)
+            .map(|ledger| ledger.carry_bundles())
+            .unwrap_or_default();
         let labels: Vec<_> = TaskLabels::from_feed(&feed).labels().cloned().collect();
         let managed_channels: BTreeSet<_> = feed
             .iter()
@@ -2080,6 +2158,19 @@ impl DesktopBackend {
         {
             return Err(DesktopBackendError::InvalidArgument(
                 "Üye eklendi. Mevcut davet kayıtları paylaşılamadı.".into(),
+            ));
+        }
+        if self
+            .carry_private_channels_if_needed(
+                &repo_path,
+                before.current_policy()?.social_history,
+                carried_private_bundles,
+            )
+            .await
+            .is_err()
+        {
+            return Err(DesktopBackendError::InvalidArgument(
+                "Üye eklendi. Mevcut özel kanal paketleri paylaşılamadı.".into(),
             ));
         }
         Ok(epoch)
@@ -2213,11 +2304,16 @@ impl DesktopBackend {
     ) -> Result<u64, DesktopBackendError> {
         let target_hash = parse_hex_32(pubkey_hash_hex)?;
         let repo_path = self.resolve_repo_path(repo_id)?;
-        if is_p2p(&repo_path)? {
-            return self.revoke_p2p(&repo_path, target_hash).await;
-        }
-        let client = self.build_authenticated_client().await?;
-        Ok(client.revoke_member(&repo_path, target_hash).await?)
+        let epoch = if is_p2p(&repo_path)? {
+            self.revoke_p2p(&repo_path, target_hash).await?
+        } else {
+            let client = self.build_authenticated_client().await?;
+            client.revoke_member(&repo_path, target_hash).await?
+        };
+        let _lock = self.channel_write.lock().await;
+        self.rotate_private_channels_after_removal(&repo_path, target_hash)
+            .await?;
+        Ok(epoch)
     }
 
     /// Generate a secret-free MCP client configuration snippet for Claude, Codex, Antigravity, or Generic.
@@ -2657,6 +2753,11 @@ fn channel_catalog(items: &[ng_core::DecryptedFeedItem]) -> (Vec<ChannelInfo>, (
         resume: Conversation::default(),
         unread: 0,
         archived: false,
+        is_private: false,
+        channel_epoch: None,
+        private_members: Vec::new(),
+        private_history_policy: None,
+        private_can_send: false,
     };
     for id in default_channel_names() {
         catalog.insert(id.clone(), channel(id));

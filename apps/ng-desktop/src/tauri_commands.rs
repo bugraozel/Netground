@@ -1445,3 +1445,68 @@ pub async fn get_ai_change_summary(
     let backend = state.backend()?;
     run_blocking(move || backend.get_ai_change_summary(repo_id).map_err(err_str)).await
 }
+
+#[tauri::command]
+pub async fn create_private_channel(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    title: String,
+    topic: String,
+    member_hashes: Vec<String>,
+    history_policy: Option<String>,
+) -> Result<crate::backend::PrivateChannelView, String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .create_private_channel(
+                repo_id,
+                &title,
+                &topic,
+                &member_hashes,
+                history_policy.as_deref(),
+            )
+            .await
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn update_private_channel_members(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    channel_id: String,
+    member_hashes: Vec<String>,
+    title: Option<String>,
+    topic: Option<String>,
+) -> Result<crate::backend::PrivateChannelView, String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .update_private_channel_members(
+                repo_id,
+                &channel_id,
+                &member_hashes,
+                title.as_deref(),
+                topic.as_deref(),
+            )
+            .await
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_private_channels(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+) -> Result<Vec<crate::backend::PrivateChannelView>, String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .list_private_channels(repo_id)
+            .await
+            .map_err(err_str)
+    })
+    .await
+}

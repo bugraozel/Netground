@@ -660,7 +660,9 @@ export function renderChatView(container, activeRepo, state, actions) {
   countBadge.textContent = t("{count} mesaj", {count: state.messages.length});
   const e2eeNote = document.createElement("span");
   e2eeNote.className = "text-xs text-muted";
-  e2eeNote.textContent = t("Şifreli sohbet");
+  e2eeNote.textContent = channel?.is_private
+    ? t("Özel kanal · Epoch {epoch}", {epoch: channel.channel_epoch ?? 0})
+    : t("Şifreli sohbet");
   leftHead.append(e2eeNote, countBadge);
 
   const fetchBtn = document.createElement("button");
@@ -675,7 +677,15 @@ export function renderChatView(container, activeRepo, state, actions) {
 
   const controls = document.createElement("div");
   controls.className = "row-wrap";
-  if (channel && canManageChatChannels(state) &&
+  if (channel?.is_private && state.members.some(m => m.is_self && m.role === "Admin")) {
+    const membersBtn = document.createElement("button");
+    membersBtn.type = "button";
+    membersBtn.className = "btn btn-sm";
+    membersBtn.dataset.action = "private-channel-members";
+    membersBtn.append(createIcon("users", { size: 14 }), t("Özel kanal üyeleri"));
+    membersBtn.addEventListener("click", () => actions.onOpenPrivateChannelMembers(channel));
+    controls.append(membersBtn);
+  } else if (channel && !channel.is_private && canManageChatChannels(state) &&
       !["genel", "sistem-olaylari"].includes(state.activeChannel)) {
     const edit = document.createElement("button");
     edit.type = "button";
@@ -726,8 +736,9 @@ export function renderChatView(container, activeRepo, state, actions) {
   msgList.className = "chat-messages";
   msgList.dataset.scrollKey = scrollKey;
   const readOnly = state.members.some(member => member.is_self && member.role === "ReadOnly");
+  const privateLocked = Boolean(channel?.is_private && !channel.private_can_send);
   const chat = {
-    writable: !channel?.archived && !readOnly,
+    writable: !channel?.archived && !readOnly && !privateLocked,
     sources: new Map(state.messages.filter(m => m.kind === "chat_note" && !m.hidden && !m.retracted && m.message_id)
       .map(m => [m.message_id, m])),
     rows: new Map(),
@@ -966,6 +977,7 @@ export function renderChatView(container, activeRepo, state, actions) {
   const summary = document.createElement("summary");
   summary.textContent = t("Değişiklik paylaş");
   share.open = Boolean(oidInput.value);
+  share.hidden = Boolean(channel?.is_private);
   const fields = document.createElement("div");
   fields.className = "row-wrap";
   fields.append(oidInput, pingBtn);
@@ -1002,6 +1014,15 @@ export function renderChatView(container, activeRepo, state, actions) {
     archived.className = "chat-composer text-muted";
     archived.append(createIcon("archive", { size: 16 }), t(" Kanal arşivlendi. Mesaj geçmişini okuyabilirsiniz."));
     chatPane.append(archived);
+  } else if (privateLocked) {
+    const locked = document.createElement("div");
+    locked.className = "chat-composer text-muted";
+    locked.append(
+      createIcon("lock", { size: 16 }),
+      " ",
+      t("Bu özel kanala artık erişiminiz yok. Yalnızca daha önce yetkiniz olan geçmiş mesajları görebilirsiniz."),
+    );
+    chatPane.append(locked);
   } else {
     chatPane.append(composer);
   }

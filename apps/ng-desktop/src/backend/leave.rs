@@ -87,18 +87,20 @@ impl DesktopBackend {
             return Err(invalid());
         }
         let expected = epoch.transition_hash();
-        if is_p2p(&path)? {
+        let next_epoch = if is_p2p(&path)? {
             self.fetch_repo(id).await?;
-            return Ok(self
-                .p2p_client()
+            self.p2p_client()
                 .await?
                 .revoke_at_transition(&path, target, expected)
-                .await?);
-        }
-        Ok(self
-            .build_authenticated_client()
-            .await?
-            .revoke_at_transition(&path, target, expected)
-            .await?)
+                .await?
+        } else {
+            self.build_authenticated_client()
+                .await?
+                .revoke_at_transition(&path, target, expected)
+                .await?
+        };
+        self.rotate_private_channels_after_removal(&path, target)
+            .await?;
+        Ok(next_epoch)
     }
 }

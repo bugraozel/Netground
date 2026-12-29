@@ -2278,3 +2278,28 @@
   box-shadow: inset 3px 0 var(--accent-blue-border);
   color: var(--text-primary);
 }
+.invite-grants-card th {
+  white-space: nowrap;
+}
+.private-member-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-sidebar);
+}
+.private-member-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+.private-channel-note {
+  margin: 0;
+  line-height: 1.45;
+}

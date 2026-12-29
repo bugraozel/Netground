@@ -733,6 +733,15 @@ impl P2pClient {
                                 "Davet kayıtlarını aktar".into()
                             }
                         },
+                        SocialEventKind::PrivateChannelEpoch { .. } => {
+                            "Özel kanal anahtarlarını güncelle".into()
+                        }
+                        SocialEventKind::PrivateChannelMessage { .. } => {
+                            "Özel kanal mesajı gönder".into()
+                        }
+                        SocialEventKind::PrivateChannelCarry { .. } => {
+                            "Özel kanal paketlerini aktar".into()
+                        }
                         _ => format!("{kind:?}"),
                     },
                 },

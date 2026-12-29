@@ -249,7 +249,8 @@ export function renderSidebar(container, state, actions) {
       (repo.channels?.length ? repo.channels : DEFAULT_CHANNEL_NAMES).map(name => ({ name }));
     function channelLink(group, ch) {
       const id = ch.id ?? ch.name;
-      const button = group(ch.archived ? "archive" : "hash", ch.name, () => actions.onSelectChannel(id),
+      const icon = ch.archived ? "archive" : ch.is_private ? "lock" : "hash";
+      const button = group(icon, ch.name, () => actions.onSelectChannel(id),
         state.activeMode === "chat" && state.activeChannel === id,
         ch.resume?.draft ? t("Taslak") : !ch.resume?.muted && ch.unread ? String(ch.unread) : null);
       const row = document.createElement("div");
@@ -287,7 +288,11 @@ export function renderSidebar(container, state, actions) {
       }
     }
     if (canManageChatChannels(state)) team("plus", t("Kanal ekle"), () => actions.onOpenChannelEditor());
-    if (state.members.some(m => m.is_self && m.role === "Admin")) team("user-plus", LABELS.invite, actions.onOpenMemberAdmission);
+    if (state.members.some(m => m.is_self && m.role === "Admin")) {
+      const privBtn = team("lock", t("Özel kanal"), actions.onOpenPrivateChannelCreator);
+      privBtn.dataset.navKey = "new-private-channel";
+      team("user-plus", LABELS.invite, actions.onOpenMemberAdmission);
+    }
     const archived = channels.filter(ch => ch.archived);
     if (archived.length) {
       const archive = group(t("Arşivlenen kanallar"), true);

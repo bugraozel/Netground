@@ -47,6 +47,7 @@ const server = http.createServer(async (req, res) => {
       const signalListeners = new Map();
       let releaseProjectName;
       if (location.search === '?reader') members[0].role = 'ReadOnly';
+      if (location.search === '?member') members[0].role = 'Member';
       if (location.hash === '#leave' && members[0].role !== 'Admin') members[2].role='Admin';
       window.emitSignal = (kind,seq) => signalListeners.get('netground://repo-signal')({
         payload: { repo_id: repo.repo_id, kind, seq },
@@ -142,7 +143,8 @@ const server = http.createServer(async (req, res) => {
                 const text = {...chat,message:'Türkiye 日本',created_at_unix:1767268800};
                 return [text,{...text,hidden:true,message:'secret 日本',message_id:'e'.repeat(64)}];
               }
-              return args.channelFilter === 'genel' ? structuredClone([chat,...(window.responses || [])]) : [];
+              return args.channelFilter === 'genel' ? structuredClone([chat,...(window.responses || [])]) :
+                structuredClone((window.privateMessages && window.privateMessages[args.channelFilter]) || []);
             case 'set_message_mark':
               if(location.hash==='#review' && args.kind==='resolved' && args.target===chat.message_id && args.channel==='genel'){
                 window.done=args.enabled;return 1;
@@ -158,6 +160,23 @@ const server = http.createServer(async (req, res) => {
             case 'send_channel_message':
               if (args.repoId !== repo.repo_id) throw Error('Wrong chat project');
               window.sentArgs = args;
+              if (String(args.channel || '').startsWith('priv-')) {
+                window.privateMessages ??= {};
+                window.privateMessages[args.channel] ??= [];
+                window.privateMessages[args.channel].push({
+                  ...chat,
+                  kind: 'private_message',
+                  channel: args.channel,
+                  message: args.message,
+                  message_id: String(window.privateMessages[args.channel].length + 1).padStart(64, 'a'),
+                  can_edit: false,
+                  can_retract: false,
+                  can_moderate: false,
+                });
+                const pch = channels.find(item => item.id === args.channel);
+                if (pch) pch.message_count = window.privateMessages[args.channel].length;
+                return window.privateMessages[args.channel].length;
+              }
               if (args.revision) {
                 const {target,generation,retract} = args.revision;
                 if (target !== chat.message_id || generation !== chat.generation) throw Error('stale edit');
@@ -253,6 +272,67 @@ const server = http.createServer(async (req, res) => {
             };
             return { added: [], modified: [], deleted: [], untracked: [],
               ...(location.hash === '#sync' ? {head_branch:'main', head_oid:'a'.repeat(40), sync_state:location.search.slice(1)} : {}) };
+            case 'list_private_channels':
+              return structuredClone(channels.filter(item => item.is_private).map(item => ({
+                id: item.id,
+                title: item.name,
+                topic: item.details?.topic || '',
+                channel_epoch: item.channel_epoch ?? 0,
+                history_policy: item.private_history_policy || 'from_join',
+                member_hashes: item.private_members || [],
+                can_send: Boolean(item.private_can_send),
+                is_admin: members[0].role === 'Admin',
+                message_count: item.message_count || 0,
+              })));
+            case 'create_private_channel': {
+              const id = 'priv-gizli-tasarim';
+              const pch = {
+                id,
+                name: args.title,
+                details: { topic: args.topic || '', category: '', position: 65535 },
+                archived: false,
+                message_count: 0,
+                resume: {},
+                unread: 0,
+                is_default: false,
+                is_private: true,
+                channel_epoch: 0,
+                private_members: [...(args.memberHashes || [])],
+                private_history_policy: args.historyPolicy || 'from_join',
+                private_can_send: true,
+              };
+              channels.push(pch);
+              return {
+                id,
+                title: pch.name,
+                topic: pch.details.topic,
+                channel_epoch: 0,
+                history_policy: pch.private_history_policy,
+                member_hashes: pch.private_members,
+                can_send: true,
+                is_admin: true,
+                message_count: 0,
+              };
+            }
+            case 'update_private_channel_members': {
+              const pch = channels.find(item => item.id === args.channelId);
+              if (!pch) throw Error('missing private channel');
+              pch.channel_epoch = (pch.channel_epoch ?? 0) + 1;
+              if (args.title) pch.name = args.title;
+              if (typeof args.topic === 'string') pch.details = { ...(pch.details || {}), topic: args.topic };
+              pch.private_members = [...(args.memberHashes || [])];
+              return {
+                id: pch.id,
+                title: pch.name,
+                topic: pch.details?.topic || '',
+                channel_epoch: pch.channel_epoch,
+                history_policy: pch.private_history_policy || 'from_join',
+                member_hashes: pch.private_members,
+                can_send: true,
+                is_admin: true,
+                message_count: pch.message_count || 0,
+              };
+            }
             case 'list_invite_grants': {
               const admin = location.search !== '?member';
               return { is_admin: admin, grants: window.inviteGrants || [], audit: window.inviteAudit || [] };
@@ -321,6 +401,31 @@ const server = http.createServer(async (req, res) => {
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     const url = 'http://127.0.0.1:' + server.address().port;
+    if(process.env.NG_TEST_PRIVATE_CHANNELS==='1'){
+      await page.setViewportSize({width:1024,height:680});
+      await page.goto(url+'/#private');
+      await page.locator('.chat-composer textarea').waitFor();
+      await page.locator('[data-nav-key="new-private-channel"]').click();
+      const createModal=page.getByRole('dialog');
+      await createModal.locator('#priv-ch-title').fill('Gizli Tasarım');
+      await createModal.locator('#priv-ch-topic').fill('Sadece çekirdek ekip');
+      await createModal.getByRole('button',{name:'Özel kanalı oluştur',exact:true}).click();
+      await page.getByText('Özel kanal · Epoch 0').waitFor();
+      await page.locator('.chat-composer textarea').fill('Gizli mesaj test');
+      await page.locator('.chat-composer button[type="submit"]').click();
+      await page.getByText('Gizli mesaj test').waitFor();
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>document.documentElement.clientWidth),false,'unexpected horizontal overflow at 1024x680');
+      await page.locator('[data-action="private-channel-members"]').click();
+      const membersModal=page.getByRole('dialog');
+      await membersModal.getByRole('button',{name:'Üyeleri ve anahtarı yenile',exact:true}).click();
+      await page.getByText('Özel kanal · Epoch 1').waitFor();
+      await page.goto(url+'/?member#private');
+      await page.locator('.chat-composer textarea').waitFor();
+      assert.equal(await page.locator('[data-nav-key="new-private-channel"]').count(),0);
+      assert.deepEqual(errors,[]);
+      console.log('PASS private channel create, epoch 0 send, key rotation to epoch 1, no overflow and non-admin gating');
+      return;
+    }
     if(process.env.NG_TEST_INVITES==='1'){
       await page.setViewportSize({width:1024,height:680});
       await page.goto(url+'/#invites');

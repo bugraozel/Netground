@@ -48,6 +48,9 @@ pub enum ObjectType {
     LocalConversation = 12,
     InviteGrant = 13,
     InviteRevocation = 14,
+    ChannelEpochBundle = 15,
+    ChannelMessage = 16,
+    ChannelHistoryBag = 17,
 }
 
 /// Mandatory authenticated associated data binding every ciphertext to its context.
