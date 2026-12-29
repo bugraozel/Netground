@@ -1,3 +1,4 @@
+import { t } from "./i18n.js";
 /**
  * Zero-Trust cryptographic verification badge and popover card.
  *
@@ -27,7 +28,7 @@ export function formatUnixTime(unixSeconds) {
   if (Number.isNaN(date.getTime())) {
     return "—";
   }
-  return date.toLocaleString("tr-TR", {
+  return date.toLocaleString(globalThis.document?.documentElement.lang || "tr", {
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -41,27 +42,27 @@ function classifyProof(proof) {
     return {
       variant: "unsigned",
       icon: "shield-alert",
-      label: STATUS_UNSIGNED_LOCAL,
+      label: t(STATUS_UNSIGNED_LOCAL),
     };
   }
   if (proof.verified === true) {
     return {
       variant: "verified",
       icon: "shield-check",
-      label: proof.status_label || STATUS_VERIFIED,
+      label: t(STATUS_VERIFIED),
     };
   }
   if (proof.status_label === STATUS_UNSIGNED_LOCAL) {
     return {
       variant: "unsigned",
       icon: "shield-alert",
-      label: STATUS_UNSIGNED_LOCAL,
+      label: t(STATUS_UNSIGNED_LOCAL),
     };
   }
   return {
     variant: "failed",
     icon: "shield-x",
-    label: proof.status_label || STATUS_FAILED,
+    label: t(STATUS_FAILED),
   };
 }
 
@@ -115,7 +116,7 @@ export function openSecurityPopover(proof, triggerEl = null, options = {}) {
       ? "zt-popover zt-popover--bottom-left"
       : "zt-popover zt-popover--top-right";
   card.setAttribute("role", "dialog");
-  card.setAttribute("aria-label", "Sıfır Güven Kriptografik Doğrulama Özeti");
+  card.setAttribute("aria-label", t("Sıfır Güven Kriptografik Doğrulama Özeti"));
 
   const header = document.createElement("div");
   header.className = "zt-popover-header";
@@ -130,7 +131,7 @@ export function openSecurityPopover(proof, triggerEl = null, options = {}) {
   const closeBtn = document.createElement("button");
   closeBtn.type = "button";
   closeBtn.className = "btn btn-ghost btn-icon";
-  closeBtn.setAttribute("aria-label", "Doğrulama özetini kapat");
+  closeBtn.setAttribute("aria-label", t("Doğrulama özetini kapat"));
   closeBtn.appendChild(createIcon("x", { size: 15 }));
   closeBtn.addEventListener("click", () => closeSecurityPopover());
 
@@ -140,26 +141,26 @@ export function openSecurityPopover(proof, triggerEl = null, options = {}) {
   body.className = "zt-popover-body";
 
   const rows = [
-    ["Durum", info.label],
-    ["İmza Şeması", proof?.signature_scheme || "Ed25519 + ML-DSA-65"],
+    [t("Durum"), info.label],
+    [t("İmza Şeması"), proof?.signature_scheme || "Ed25519 + ML-DSA-65"],
     [
-      "CMT-4 Anahtar Taahhüdü",
-      proof?.key_commitment_verified === true ? "Doğrulandı" : "Doğrulanmadı",
+      t("CMT-4 Anahtar Taahhüdü"),
+      proof?.key_commitment_verified === true ? t("Doğrulandı") : t("Doğrulanmadı"),
     ],
     ["Epoch", proof && typeof proof.epoch === "number" ? `Epoch ${proof.epoch}` : "—"],
     [
-      "Manifest Sırası",
+      t("Manifest Sırası"),
       proof && typeof proof.manifest_seq === "number" ? `#${proof.manifest_seq}` : "—",
     ],
-    ["Durum Kökü (state_root)", proof?.state_root_fingerprint || "—"],
-    ["Yazar Anahtar Özeti", proof?.author_pubkey_hash || "—"],
+    [t("Durum Kökü (state_root)"), proof?.state_root_fingerprint || "—"],
+    [t("Yazar Anahtar Özeti"), proof?.author_pubkey_hash || "—"],
     [
       "Commit",
       proof?.commit_oid ? `#${String(proof.commit_oid).slice(0, 8)}` : "—",
     ],
-    ["Zaman Damgası", formatUnixTime(proof?.timestamp_unix)],
+    [t("Zaman Damgası"), formatUnixTime(proof?.timestamp_unix)],
     [
-      "Satır Değişimi",
+      t("Satır Değişimi"),
       `+${Number(proof?.changed_lines_added ?? 0)} / -${Number(proof?.changed_lines_removed ?? 0)}`,
     ],
   ];
@@ -183,11 +184,12 @@ export function openSecurityPopover(proof, triggerEl = null, options = {}) {
   const footer = document.createElement("div");
   footer.className = "zt-popover-footer";
   const footerLeft = document.createElement("span");
-  footerLeft.textContent = "Canlı ng-crypto / ng-core doğrulaması";
+  footerLeft.textContent = t("Canlı ng-crypto / ng-core doğrulaması");
   const footerRight = document.createElement("span");
   footerRight.className = "mono";
   footerRight.textContent = "ML-KEM-768 + ML-DSA-65";
   footer.append(footerLeft, footerRight);
+  if (proof?.status_label && proof.status_label !== info.label) footerLeft.title = proof.status_label;
 
   card.append(header, body, footer);
   root.replaceChildren(card);
@@ -258,10 +260,10 @@ export function createVerificationBadge(proof, options = {}) {
   if (compact) {
     text.textContent =
       info.variant === "verified"
-        ? "Doğrulandı"
+        ? t("Doğrulandı")
         : info.variant === "unsigned"
-          ? "İmzalanmadı"
-          : "Başarısız";
+          ? t("İmzalanmadı")
+          : t("Başarısız");
   } else {
     text.textContent = info.label;
   }

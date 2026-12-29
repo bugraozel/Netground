@@ -398,8 +398,8 @@ async fn mcp_agent_reads_diff_and_feed_and_pushes_only_with_human_approval_while
     assert!(list_out.contains(&repo_id_str));
     assert!(list_out.contains("write-guarded"));
 
-    // Grant & revoke using tracked repo path via LocalStore.
-    run_cli(
+    // Grant and revoke full access using the tracked local path.
+    let full_grant = run_cli(
         &alice_ctx,
         &[
             "ng",
@@ -411,10 +411,11 @@ async fn mcp_agent_reads_diff_and_feed_and_pushes_only_with_human_approval_while
             "--repo",
             alice_repo.to_str().unwrap(),
             "--tier",
-            "read",
+            "project-full",
         ],
     )
     .await;
+    assert!(full_grant.contains("project-full"));
     let revoke_out = run_cli(
         &alice_ctx,
         &[

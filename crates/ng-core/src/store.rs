@@ -42,6 +42,19 @@ pub struct RepoRegistryEntry {
     pub sync_mode: RepoSyncMode,
 }
 
+impl RepoRegistryEntry {
+    /// A moved checkout may have been replaced by an unrelated project.
+    pub fn verified_state(&self) -> Result<LocalRepoState, CoreError> {
+        let state = load_repo_state(&self.local_path)?;
+        if state.repo_id != self.repo_id || state.sync_mode != self.sync_mode {
+            return Err(CoreError::Store(
+                "project folder no longer matches registry".into(),
+            ));
+        }
+        Ok(state)
+    }
+}
+
 /// Per-repository local metadata stored at `<repo_path>/.netground/repo.bin`.
 ///
 /// Stores ONLY public/encrypted data (`EpochBundle`s, `SignedManifest`, `SignedSocialEvent`s),

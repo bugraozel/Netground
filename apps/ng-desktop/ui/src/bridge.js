@@ -1,3 +1,4 @@
+import { t } from "./i18n.js";
 /**
  * Canonical Tauri 2 IPC bridge for `ng-desktop`.
  *
@@ -12,6 +13,7 @@
 export const COMMANDS = Object.freeze({
   // Overview & Identity
   GET_OVERVIEW: "get_overview",
+  PROJECT_MENU_ACTION: "project_menu_action",
   SET_SERVER_URL: "set_server_url",
   INIT_IDENTITY: "init_identity",
   EXPORT_INVITE_BUNDLE: "export_invite_bundle",
@@ -23,6 +25,9 @@ export const COMMANDS = Object.freeze({
   LIST_REPO_FILES: "list_repo_files",
   READ_REPO_FILE: "read_repo_file",
   GET_REPO_STATUS: "get_repo_status",
+  SWITCH_BRANCH: "switch_branch",
+  LIST_WORK: "list_work",
+  CHANGE_WORK: "change_work",
   GET_REPO_DIFF: "get_repo_diff",
   GET_COMMIT_DIFF: "get_commit_diff",
   GET_COMMIT_HISTORY: "get_commit_history",
@@ -34,9 +39,13 @@ export const COMMANDS = Object.freeze({
   PULL_REPO: "pull_repo",
 
   // Encrypted Channels & Chat-Code Bridge
+  SAVE_CONVERSATION: "save_conversation",
   LIST_CHANNELS: "list_channels",
+  UPDATE_CHAT_CHANNEL: "update_chat_channel",
   READ_CHANNEL_MESSAGES: "read_channel_messages",
+  SET_MESSAGE_MARK: "set_message_mark",
   SEND_CHANNEL_MESSAGE: "send_channel_message",
+  SET_CHAT_MESSAGE_HIDDEN: "set_chat_message_hidden",
   SEND_COMMIT_PING: "send_commit_ping",
   SEND_REVIEW_COMMENT: "send_review_comment",
   LIST_REPO_MEMBERS: "list_repo_members",
@@ -51,7 +60,12 @@ export const COMMANDS = Object.freeze({
   RESTORE_COLD_BACKUP: "restore_cold_backup",
   UPDATE_REPO_POLICY: "update_repo_policy",
   INVITE_MEMBER: "invite_member",
+  ACCEPT_LEAVE: "accept_leave",
+  LEAVE_REQUEST: "leave_request",
+  TRANSFER_ADMIN: "transfer_admin",
   SET_MEMBER_ROLE: "set_member_role",
+  LIST_TASK_LABELS: "list_task_labels",
+  UPDATE_TASK_LABELS: "update_task_labels",
   REVOKE_MEMBER: "revoke_member",
 
   // MCP & Live Approvals
@@ -121,7 +135,7 @@ export function hasTauriRuntime() {
 export async function invokeCommand(command, args = {}) {
   const invoke = getTauriInvoke();
   if (!invoke) {
-    throw new Error(`Tauri çalışma zamanı bulunamadı: ${command}`);
+    throw new Error(t("Tauri çalışma zamanı bulunamadı: {command}", {command}));
   }
   return invoke(command, args);
 }
@@ -144,6 +158,10 @@ export async function listenEvent(eventName, handler) {
 }
 
 // --- Overview & Identity ---
+
+export function projectMenuAction(repoId, action, fields = {}) {
+  return invokeCommand(COMMANDS.PROJECT_MENU_ACTION, { repoId, action, expected: fields.expected, name: fields.name });
+}
 
 export function getOverview() {
   return invokeCommand(COMMANDS.GET_OVERVIEW);
@@ -181,6 +199,18 @@ export function listRepoFiles(repoId, rev = null) {
 
 export function readRepoFile(repoId, relPath, rev = null) {
   return invokeCommand(COMMANDS.READ_REPO_FILE, { repoId, relPath, rev });
+}
+
+export function listWork(repoId) {
+  return invokeCommand(COMMANDS.LIST_WORK, {repoId});
+}
+
+export function changeWork(repoId, change) {
+  return invokeCommand(COMMANDS.CHANGE_WORK, {repoId, change});
+}
+
+export function switchBranch(repoId, current, expectedHead, target, expectedTip) {
+  return invokeCommand(COMMANDS.SWITCH_BRANCH, { repoId, current, expectedHead, target, expectedTip });
 }
 
 export function getRepoStatus(repoId) {
@@ -231,8 +261,16 @@ export function pullRepo(repoId, remoteRef = null) {
 
 // --- Encrypted Channels & Chat-Code Bridge ---
 
+export function saveConversation(repoId, channel, value) {
+  return invokeCommand(COMMANDS.SAVE_CONVERSATION, { repoId, channel, value });
+}
+
 export function listChannels(repoId) {
   return invokeCommand(COMMANDS.LIST_CHANNELS, { repoId });
+}
+
+export function updateChatChannel(repoId, channel, name, archive, restore = false, details = null) {
+  return invokeCommand(COMMANDS.UPDATE_CHAT_CHANNEL, { repoId, channel, name, archive, restore, details });
 }
 
 export function readChannelMessages(repoId, channelFilter = null) {
@@ -247,8 +285,16 @@ export function publishSavedChanges(repoId, expectedHead, pingMessage) {
   return invokeCommand(COMMANDS.PUBLISH_SAVED_CHANGES, { repoId, expectedHead, pingMessage });
 }
 
-export function sendChannelMessage(repoId, channel, message) {
-  return invokeCommand(COMMANDS.SEND_CHANNEL_MESSAGE, { repoId, channel, message });
+export function setChatMessageHidden(repoId, messageId, hidden) {
+  return invokeCommand(COMMANDS.SET_CHAT_MESSAGE_HIDDEN, { repoId, messageId, hidden });
+}
+
+export function setMessageMark(repoId, channel, target, kind, enabled) {
+  return invokeCommand(COMMANDS.SET_MESSAGE_MARK, { repoId, channel, target, kind, enabled });
+}
+
+export function sendChannelMessage(repoId, channel, message, replyTo = null, revision = null, mentions = []) {
+  return invokeCommand(COMMANDS.SEND_CHANNEL_MESSAGE, { repoId, channel, message, replyTo, revision, mentions });
 }
 
 export function sendCommitPing(repoId, message, commitOid = null) {
@@ -329,6 +375,26 @@ export function inviteMember(repoId, inviteJson, role = "Member") {
 
 export function revokeMember(repoId, pubkeyHashHex) {
   return invokeCommand(COMMANDS.REVOKE_MEMBER, { repoId, pubkeyHashHex });
+}
+
+export function listTaskLabels(repoId) {
+  return invokeCommand(COMMANDS.LIST_TASK_LABELS, { repoId });
+}
+
+export function updateTaskLabels(repoId, change) {
+  return invokeCommand(COMMANDS.UPDATE_TASK_LABELS, { repoId, change });
+}
+
+export function leaveRequest(repoId, expected) {
+  return invokeCommand(COMMANDS.LEAVE_REQUEST, { repoId, expected });
+}
+
+export function acceptLeave(repoId, target, request) {
+  return invokeCommand(COMMANDS.ACCEPT_LEAVE, { repoId, target, request });
+}
+
+export function transferAdmin(repoId, target, expected) {
+  return invokeCommand(COMMANDS.TRANSFER_ADMIN, {repoId, target, expected});
 }
 
 export function setMemberRole(repoId, pubkeyHashHex, role) {

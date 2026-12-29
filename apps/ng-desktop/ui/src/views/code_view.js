@@ -1,3 +1,4 @@
+import { t } from "../i18n.js";
 import { LABELS } from "../labels.js";
 /**
  * Zone 3 Code Mode (GitHub-style Explorer):
@@ -84,10 +85,10 @@ export function renderDiffElement(diffText, options = {}) {
     empty.appendChild(createIcon("check-circle", { size: 22 }));
     const title = document.createElement("div");
     title.className = "empty-state-title";
-    title.textContent = "Değişiklik bulunamadı.";
+    title.textContent = t("Değişiklik bulunamadı.");
     const desc = document.createElement("div");
     desc.className = "empty-state-desc";
-    desc.textContent = "Seçilen aralıkta çalışma ağacı veya commit farkı yok.";
+    desc.textContent = t("Seçilen aralıkta çalışma ağacı veya commit farkı yok.");
     empty.append(title, desc);
     wrapper.appendChild(empty);
     return wrapper;
@@ -183,49 +184,12 @@ function buildCodeToolbar(activeRepo, state, actions) {
   const toolbar = document.createElement("div");
   toolbar.className = "code-toolbar";
 
-  const tabs = document.createElement("div");
-  tabs.className = "code-toolbar-tabs";
-  tabs.setAttribute("role", "tablist");
-  tabs.setAttribute("aria-label", "Kod görünümü sekmeleri");
-
-  const defs = [
-    {
-      id: "files",
-      label: LABELS.files,
-      icon: "file-code",
-    },
-    {
-      id: "commits",
-      label: LABELS.history,
-      icon: "git-commit",
-    },
-    {
-      id: "diff",
-      label: LABELS.changes,
-      icon: "git-compare",
-    },
-  ];
-
-  for (const def of defs) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = state.activeCodeTab === def.id ? "tab-btn active" : "tab-btn";
-    btn.setAttribute("role", "tab");
-    btn.setAttribute("aria-selected", state.activeCodeTab === def.id ? "true" : "false");
-    btn.appendChild(createIcon(def.icon, { size: 14 }));
-    const lbl = document.createElement("span");
-    lbl.textContent = def.label;
-    btn.appendChild(lbl);
-    btn.addEventListener("click", () => actions.onSwitchCodeTab(def.id));
-    tabs.appendChild(btn);
-  }
-
   const right = document.createElement("div");
   right.className = "row-wrap";
   const technical = document.createElement("details");
   technical.open = state.uiMode === "expert";
   const technicalLabel = document.createElement("summary");
-  technicalLabel.textContent = LABELS.details;
+  technicalLabel.textContent = t("Sürüm bilgisi");
   technical.append(technicalLabel);
 
   const branchPill = document.createElement("span");
@@ -240,14 +204,26 @@ function buildCodeToolbar(activeRepo, state, actions) {
   const copyIdBtn = document.createElement("button");
   copyIdBtn.type = "button";
   copyIdBtn.className = "btn btn-sm btn-ghost";
-  copyIdBtn.title = "Repo ID değerini panoya kopyala";
-  copyIdBtn.setAttribute("aria-label", "Repo ID Kopyala");
+  copyIdBtn.title = t("Repo ID değerini panoya kopyala");
+  copyIdBtn.setAttribute("aria-label", t("Repo ID Kopyala"));
   copyIdBtn.appendChild(createIcon("copy", { size: 13 }));
   const copyLbl = document.createElement("span");
-  copyLbl.textContent = "ID Kopyala";
+  copyLbl.textContent = t("ID Kopyala");
   copyIdBtn.appendChild(copyLbl);
   copyIdBtn.addEventListener("click", () => actions.onCopyText(activeRepo.repo_id, "Repo ID"));
   technical.appendChild(copyIdBtn);
+
+  const branches = document.createElement("button");
+  branches.className = "btn btn-sm open-branches";
+  branches.type = "button";
+  branches.setAttribute("aria-label", t("Dallar"));
+  branches.title = t("Dallar") + " · " + branchName;
+  branches.disabled = state.syncing;
+  const current = document.createElement("span");
+  current.textContent = branchName;
+  branches.append(createIcon("git-branch", { size: 14 }), current, createIcon("chevron-down", { size: 12 }));
+  branches.addEventListener("click", actions.onOpenBranches);
+  right.append(branches);
 
   const fetchBtn = document.createElement("button");
   fetchBtn.type = "button";
@@ -266,7 +242,7 @@ function buildCodeToolbar(activeRepo, state, actions) {
   pullBtn.disabled = state.syncing;
   pullBtn.appendChild(createIcon("refresh", { size: 13 }));
   const pullLbl = document.createElement("span");
-  pullLbl.textContent = "Güncellemeleri uygula";
+  pullLbl.textContent = t("Güncellemeleri uygula");
   pullBtn.appendChild(pullLbl);
   pullBtn.addEventListener("click", () => actions.onPullRepo());
   right.appendChild(pullBtn);
@@ -275,7 +251,7 @@ function buildCodeToolbar(activeRepo, state, actions) {
   const saveBtn = document.createElement("button");
   saveBtn.type = "button";
   saveBtn.className = "btn btn-sm btn-primary";
-  saveBtn.textContent = LABELS.saveChanges;
+  saveBtn.append(createIcon("git-commit", { size: 14 }), LABELS.saveChanges);
   saveBtn.disabled = state.syncing || !dirty;
   saveBtn.addEventListener("click", actions.onOpenSaveChanges);
   right.append(saveBtn);
@@ -283,7 +259,8 @@ function buildCodeToolbar(activeRepo, state, actions) {
   const pushBtn = document.createElement("button");
   pushBtn.type = "button";
   pushBtn.className = dirty ? "btn btn-sm" : "btn btn-sm btn-primary";
-  pushBtn.disabled = state.syncing || !state.repoStatus?.head_oid;
+  const readOnly = state.members.some(member => member.is_self && member.role === "ReadOnly");
+  pushBtn.disabled = state.syncing || readOnly || !state.repoStatus?.head_oid;
   pushBtn.appendChild(createIcon("upload", { size: 13 }));
   const pushLbl = document.createElement("span");
   pushLbl.textContent = LABELS.shareChanges;
@@ -296,7 +273,36 @@ function buildCodeToolbar(activeRepo, state, actions) {
   );
   right.append(technical);
 
-  toolbar.append(tabs, right);
+  const hint = document.createElement("div");
+  hint.className = "text-secondary code-hint";
+  hint.textContent = state.syncing ? t("Proje eşitleniyor…")
+    : readOnly ? t("Salt okunur erişimin var. Değişiklik paylaşamazsın.")
+    : dirty ? t("Kaydet, bu cihazda yeni bir sürüm oluşturur. Paylaş, kaydedilmiş sürümü ekibe gönderir.")
+    : state.repoStatus?.head_oid ? t("Kaydedilecek değişiklik yok. Son kaydı ekibinle paylaşabilirsin.")
+    : t("İlk sürümü kaydetmek için proje klasörüne dosya ekle.");
+  const sync = state.repoStatus?.sync_state;
+  const summaries = {
+    pending: t("Son kayıt bu cihazda. Paylaşım bekliyor."),
+    shared: t("Son kayıt imzalı proje geçmişinde."),
+    incoming: t("Yeni sürüm var. Güncellemeleri uygulayabilirsin."),
+    blocked: t("Önce yerel değişikliklerini kaydet. Güncelleme bekliyor."),
+    diverged: t("Sürümler ayrıldı. Uygulamadan önce geçmişi karşılaştır."),
+    unknown: t("Eşitleme durumu doğrulanamadı."),
+  };
+  if (Object.hasOwn(summaries, sync) && !state.syncing) {
+    hint.dataset.syncState = sync;
+    hint.setAttribute("role", "status");
+    hint.textContent = summaries[sync] + (readOnly ? " " + hint.textContent : "");
+    if (["blocked", "diverged", "unknown"].includes(sync)) {
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "btn btn-sm";
+      retry.textContent = t("Yeniden dene");
+      retry.addEventListener("click", () => actions.onFetchRepo());
+      hint.append(" ", retry);
+    }
+  }
+  toolbar.append(right, hint);
   return toolbar;
 }
 
@@ -349,15 +355,15 @@ function buildReviewComposer(state, actions) {
   title.className = "text-sm font-semibold";
   const lineText =
     range.startLine === range.endLine
-      ? `Satır ${range.startLine}`
-      : `Satır ${range.startLine}-${range.endLine}`;
-  title.textContent = `Sohbette Tartışma Başlat — ${state.selectedFilePath} (${lineText})`;
+      ? t("Satır {line}", {line: range.startLine})
+      : t("Satır {start}-{end}", {start: range.startLine, end: range.endLine});
+  title.textContent = t("Sohbette Tartışma Başlat — {path} ({lines})", {path: state.selectedFilePath, lines: lineText});
   titleWrap.appendChild(title);
 
   const cancelBtn = document.createElement("button");
   cancelBtn.type = "button";
   cancelBtn.className = "btn btn-ghost btn-icon";
-  cancelBtn.setAttribute("aria-label", "Tartışma kutusunu kapat");
+  cancelBtn.setAttribute("aria-label", t("Tartışma kutusunu kapat"));
   cancelBtn.appendChild(createIcon("x", { size: 14 }));
   cancelBtn.addEventListener("click", () => actions.onClearLineSelection());
 
@@ -369,7 +375,7 @@ function buildReviewComposer(state, actions) {
     warn.className = "status-banner status-banner--warning";
     warn.appendChild(createIcon("alert-triangle", { size: 14 }));
     const msg = document.createElement("span");
-    msg.textContent = "Satır bazlı inceleme yorumu göndermek için en az bir commit gerekir.";
+    msg.textContent = t("Satır bazlı inceleme yorumu göndermek için en az bir commit gerekir.");
     warn.appendChild(msg);
     box.appendChild(warn);
     return box;
@@ -377,13 +383,13 @@ function buildReviewComposer(state, actions) {
 
   const meta = document.createElement("div");
   meta.className = "text-xs text-muted mono";
-  meta.textContent = `Hedef commit: #${commitOid.slice(0, 8)} · ReviewComment (E2EE)`;
+  meta.textContent = t("Hedef commit: #{commit} · ReviewComment (E2EE)", {commit: commitOid.slice(0,8)});
   box.appendChild(meta);
 
   const textarea = document.createElement("textarea");
   textarea.className = "textarea";
-  textarea.placeholder = "Bu satır hakkındaki yorumunuzu veya inceleme notunuzu yazın...";
-  textarea.setAttribute("aria-label", "İnceleme yorumu metni");
+  textarea.placeholder = t("Bu satır hakkındaki yorumunuzu veya inceleme notunuzu yazın...");
+  textarea.setAttribute("aria-label", t("İnceleme yorumu metni"));
   textarea.required = true;
   box.appendChild(textarea);
 
@@ -392,11 +398,11 @@ function buildReviewComposer(state, actions) {
 
   const statusSelect = document.createElement("select");
   statusSelect.className = "select select-compact";
-  statusSelect.setAttribute("aria-label", "İnceleme durumu");
+  statusSelect.setAttribute("aria-label", t("İnceleme durumu"));
   for (const [value, label] of [
-    ["CommentOnly", "Yorum"],
+    ["CommentOnly", t("Yorum")],
     ["Lgtm", "LGTM"],
-    ["ChangesRequested", "Değişiklik İste"],
+    ["ChangesRequested", t("Değişiklik İste")],
   ]) {
     const opt = document.createElement("option");
     opt.value = value;
@@ -410,7 +416,7 @@ function buildReviewComposer(state, actions) {
   const closeBtn = document.createElement("button");
   closeBtn.type = "button";
   closeBtn.className = "btn btn-sm";
-  closeBtn.textContent = "Vazgeç";
+  closeBtn.textContent = t("Vazgeç");
   closeBtn.addEventListener("click", () => actions.onClearLineSelection());
 
   const submitBtn = document.createElement("button");
@@ -418,7 +424,7 @@ function buildReviewComposer(state, actions) {
   submitBtn.className = "btn btn-sm btn-primary";
   submitBtn.appendChild(createIcon("send", { size: 13 }));
   const submitLbl = document.createElement("span");
-  submitLbl.textContent = "Sohbete Gönder";
+  submitLbl.textContent = t("Sohbete Gönder");
   submitBtn.appendChild(submitLbl);
 
   btns.append(closeBtn, submitBtn);
@@ -460,7 +466,7 @@ function buildFilesTab(activeRepo, state, actions) {
   const treeHeader = document.createElement("div");
   treeHeader.className = "file-tree-header row-between";
   const treeTitle = document.createElement("span");
-  treeTitle.textContent = "Dosyalar";
+  treeTitle.textContent = t("Dosyalar");
   const treeCount = document.createElement("span");
   treeCount.className = "mono";
   treeCount.textContent = String(state.repoFiles.length);
@@ -473,7 +479,7 @@ function buildFilesTab(activeRepo, state, actions) {
   if (state.repoFiles.length === 0) {
     const empty = document.createElement("div");
     empty.className = "text-xs text-muted";
-    empty.textContent = "Bu depoda görüntülenecek dosya yok.";
+    empty.textContent = t("Bu depoda görüntülenecek dosya yok.");
     treeList.appendChild(empty);
   } else {
     for (const entry of state.repoFiles) {
@@ -531,14 +537,14 @@ function buildFilesTab(activeRepo, state, actions) {
     const wtBtn = document.createElement("button");
     wtBtn.type = "button";
     wtBtn.className = "btn btn-sm btn-ghost";
-    wtBtn.textContent = "Çalışma Ağacı";
+    wtBtn.textContent = t("Çalışma Ağacı");
     wtBtn.addEventListener("click", () => actions.onClearCommitView());
     headerRight.append(revPill, wtBtn);
   }
   if (state.selectedFileView) {
     const metaPill = document.createElement("span");
     metaPill.className = "text-xs text-muted mono";
-    metaPill.textContent = `${state.selectedFileView.line_count} satır · ${formatBytes(state.selectedFileView.size_bytes)}`;
+    metaPill.textContent = t("{count} satır · {size}", {count: state.selectedFileView.line_count, size: formatBytes(state.selectedFileView.size_bytes)});
     headerRight.appendChild(metaPill);
   }
   codeHeader.appendChild(headerRight);
@@ -558,11 +564,11 @@ function buildFilesTab(activeRepo, state, actions) {
     empty.appendChild(createIcon("file-code", { size: 26 }));
     const title = document.createElement("div");
     title.className = "empty-state-title";
-    title.textContent = "Bir dosya seçin";
+    title.textContent = t("Bir dosya seçin");
     const desc = document.createElement("div");
     desc.className = "empty-state-desc";
     desc.textContent =
-      "Sol ağaçtan bir dosya açın. Satır numarasına tıklayarak doğrudan şifreli sohbette tartışma başlatabilirsiniz.";
+      t("Sol ağaçtan bir dosya açın. Satır numarasına tıklayarak doğrudan şifreli sohbette tartışma başlatabilirsiniz.");
     empty.append(title, desc);
     scroll.appendChild(empty);
   } else if (state.selectedFileView.is_binary) {
@@ -571,10 +577,10 @@ function buildFilesTab(activeRepo, state, actions) {
     empty.appendChild(createIcon("lock", { size: 26 }));
     const title = document.createElement("div");
     title.className = "empty-state-title";
-    title.textContent = "İkili dosya önizlemesi devre dışı";
+    title.textContent = t("İkili dosya önizlemesi devre dışı");
     const desc = document.createElement("div");
     desc.className = "empty-state-desc";
-    desc.textContent = `${state.selectedFileView.path} (${formatBytes(state.selectedFileView.size_bytes)}) güvenli metin önizlemesine uygun değil.`;
+    desc.textContent = t("{path} ({size}) güvenli metin önizlemesine uygun değil.", {path: state.selectedFileView.path, size: formatBytes(state.selectedFileView.size_bytes)});
     empty.append(title, desc);
     scroll.appendChild(empty);
   } else {
@@ -583,7 +589,7 @@ function buildFilesTab(activeRepo, state, actions) {
       banner.className = "status-banner status-banner--warning";
       banner.appendChild(createIcon("alert-triangle", { size: 14 }));
       const txt = document.createElement("span");
-      txt.textContent = "Dosya 2 MiB güvenlik sınırında kesildi; yalnızca ilk bölüm gösteriliyor.";
+      txt.textContent = t("Dosya 2 MiB güvenlik sınırında kesildi; yalnızca ilk bölüm gösteriliyor.");
       banner.appendChild(txt);
       scroll.appendChild(banner);
     }
@@ -614,8 +620,8 @@ function buildFilesTab(activeRepo, state, actions) {
       numBtn.type = "button";
       numBtn.className = "code-line-num-btn";
       numBtn.textContent = String(lineNum);
-      numBtn.title = "Sohbette tartışma başlat (Shift+Tık ile aralık seç)";
-      numBtn.setAttribute("aria-label", `Satır ${lineNum} hakkında tartışma başlat`);
+      numBtn.title = t("Sohbette tartışma başlat (Shift+Tık ile aralık seç)");
+      numBtn.setAttribute("aria-label", t("Satır {line} hakkında tartışma başlat", {line: lineNum}));
       numBtn.addEventListener("click", (event) => {
         actions.onSelectLine(lineNum, event.shiftKey);
       });
@@ -648,11 +654,16 @@ function buildCommitsTab(state, actions) {
     empty.appendChild(createIcon("git-commit", { size: 26 }));
     const title = document.createElement("div");
     title.className = "empty-state-title";
-    title.textContent = "Henüz kayıt yok";
+    title.textContent = t("Henüz kayıt yok");
     const desc = document.createElement("div");
     desc.className = "empty-state-desc";
-    desc.textContent = "Proje dosyalarınızı değiştirdikten sonra ilk kaydınızı oluşturun.";
-    empty.append(title, desc);
+    desc.textContent = t("Proje dosyalarınızı değiştirdikten sonra ilk kaydınızı oluşturun.");
+    const review = document.createElement("button");
+    review.type = "button";
+    review.className = "btn";
+    review.textContent = t("Değişiklikleri incele");
+    review.addEventListener("click", () => actions.onNavigateMode("code", "diff"));
+    empty.append(title, desc, review);
     wrap.appendChild(empty);
     return wrap;
   }
@@ -665,10 +676,15 @@ function buildCommitsTab(state, actions) {
   const title = document.createElement("h2");
   title.className = "card-title";
   title.appendChild(createIcon("git-commit", { size: 15 }));
-  const t = document.createElement("span");
-  t.textContent = LABELS.history;
-  title.appendChild(t);
-  head.appendChild(title);
+  const titleText = document.createElement("span");
+  titleText.textContent = t("Kaydedilen sürümler");
+  title.appendChild(titleText);
+  const recover = document.createElement("button");
+  recover.type = "button";
+  recover.className = "btn btn-sm";
+  recover.textContent = t("Değişiklikleri geri al");
+  recover.addEventListener("click", () => actions.onNavigateMode("time-machine"));
+  head.append(title, recover);
   card.appendChild(head);
 
   const list = document.createElement("div");
@@ -694,7 +710,10 @@ function buildCommitsTab(state, actions) {
 
     const meta = document.createElement("div");
     meta.className = "commit-meta";
-    meta.textContent = `${commit.author_name} · ${formatUnixTime(commit.timestamp_unix)}`;
+    // Git authors are free text. Never infer verified membership from a short fingerprint.
+    const technicalAuthor = /^[a-f0-9]{8,}$/i.test(commit.author_name);
+    meta.textContent = [!technicalAuthor && commit.author_name, formatUnixTime(commit.timestamp_unix)]
+      .filter(Boolean).join(" · ");
 
     left.append(top, meta);
     if (isSelected && commit.message_body) {
@@ -712,7 +731,7 @@ function buildCommitsTab(state, actions) {
     inspectBtn.className = "btn btn-sm";
     inspectBtn.appendChild(createIcon("shield-check", { size: 13 }));
     const inspectLbl = document.createElement("span");
-    inspectLbl.textContent = "Kanıt";
+    inspectLbl.textContent = t("Kanıt");
     inspectBtn.appendChild(inspectLbl);
     inspectBtn.addEventListener("click", () => actions.onSelectCommit(commit.oid));
 
@@ -721,7 +740,7 @@ function buildCommitsTab(state, actions) {
     diffBtn.className = "btn btn-sm btn-ghost";
     diffBtn.appendChild(createIcon("git-compare", { size: 13 }));
     const diffLbl = document.createElement("span");
-    diffLbl.textContent = "Değişiklikleri gör";
+    diffLbl.textContent = t("Değişiklikleri gör");
     diffBtn.appendChild(diffLbl);
     diffBtn.addEventListener("click", () => actions.onOpenCommitDiffInCode(commit.oid));
 
@@ -730,6 +749,12 @@ function buildCommitsTab(state, actions) {
     detailsLabel.textContent = LABELS.details;
     details.open = state.uiMode === "expert";
     details.append(detailsLabel, hash, inspectBtn);
+    if (technicalAuthor) {
+      const author = document.createElement("div");
+      author.className = "mono text-secondary";
+      author.textContent = t("Kayıttaki yazar: {author}", {author: commit.author_name});
+      details.append(author);
+    }
     right.append(diffBtn, details);
     row.append(left, right);
     list.appendChild(row);
@@ -763,8 +788,8 @@ function buildDiffTab(state, actions) {
   const label = document.createElement("span");
   label.className = "text-sm font-semibold";
   label.textContent = state.selectedCommitOid
-    ? `Commit #${state.selectedCommitOid.slice(0, 8)} farkları`
-    : "Çalışma Ağacı Değişiklikleri";
+    ? t("Commit #{commit} farkları", {commit: state.selectedCommitOid.slice(0,8)})
+    : t("Kaydedilmemiş değişiklikler");
   const deltaAdd = document.createElement("span");
   deltaAdd.className = "badge badge-verified mono";
   deltaAdd.textContent = `+${added}`;
@@ -780,14 +805,14 @@ function buildDiffTab(state, actions) {
     const wtBtn = document.createElement("button");
     wtBtn.type = "button";
     wtBtn.className = "btn btn-sm btn-ghost";
-    wtBtn.textContent = "Çalışma Ağacı Diff";
+    wtBtn.textContent = t("Çalışma Ağacı Diff");
     wtBtn.addEventListener("click", () => actions.onClearCommitView());
     right.appendChild(wtBtn);
   } else {
     const refresh = document.createElement("button");
     refresh.type = "button";
     refresh.className = "btn btn-sm";
-    refresh.textContent = "Yerel değişiklikleri yenile";
+    refresh.textContent = t("Yerel değişiklikleri yenile");
     refresh.addEventListener("click", actions.onClearCommitView);
     right.append(refresh);
   }
@@ -798,7 +823,7 @@ function buildDiffTab(state, actions) {
   const unifiedBtn = document.createElement("button");
   unifiedBtn.type = "button";
   unifiedBtn.className = !currentDiffSplitMode ? "mode-tab active" : "mode-tab";
-  unifiedBtn.textContent = "Birleşik";
+  unifiedBtn.textContent = t("Birleşik");
   unifiedBtn.addEventListener("click", () => {
     currentDiffSplitMode = false;
     actions.onRerender();
@@ -809,7 +834,7 @@ function buildDiffTab(state, actions) {
   splitBtn.className = currentDiffSplitMode ? "mode-tab active" : "mode-tab";
   splitBtn.appendChild(createIcon("columns", { size: 12 }));
   const splitLbl = document.createElement("span");
-  splitLbl.textContent = "Yan Yana";
+  splitLbl.textContent = t("Yan Yana");
   splitBtn.appendChild(splitLbl);
   splitBtn.addEventListener("click", () => {
     currentDiffSplitMode = true;
@@ -824,12 +849,12 @@ function buildDiffTab(state, actions) {
   if (!state.selectedCommitOid) {
     const summary = document.createElement("details");
     const summaryLabel = document.createElement("summary");
-    summaryLabel.textContent = "Değişen dosyalar";
+    summaryLabel.textContent = t("Değişen dosyalar");
     summary.append(summaryLabel);
     const groups = [
-      ["Yeni", [...new Set([...(state.repoStatus?.added ?? []), ...(state.repoStatus?.untracked ?? [])])]],
-      ["Düzenlenen", state.repoStatus?.modified ?? []],
-      ["Silinen", state.repoStatus?.deleted ?? []],
+      [t("Yeni"), [...new Set([...(state.repoStatus?.added ?? []), ...(state.repoStatus?.untracked ?? [])])]],
+      [t("Düzenlenen"), state.repoStatus?.modified ?? []],
+      [t("Silinen"), state.repoStatus?.deleted ?? []],
     ];
     for (const [label, paths] of groups) {
       if (!paths.length) continue;
@@ -846,7 +871,7 @@ function buildDiffTab(state, actions) {
     }
     if (!groups.some(([, paths]) => paths.length)) {
       const empty = document.createElement("p");
-      empty.textContent = state.repoStatus ? "Kaydedilecek dosya değişikliği yok." : "Dosya durumu yükleniyor…";
+      empty.textContent = state.repoStatus ? t("Kaydedilecek dosya değişikliği yok.") : t("Dosya durumu yükleniyor…");
       summary.append(empty);
     }
     pane.append(summary);

@@ -190,7 +190,7 @@ pub async fn upload_blobs(
         &access.latest_epoch,
         access.role,
         &user,
-        &[Role::Admin, Role::Member],
+        &[Role::Admin, Role::Member, Role::Moderator],
     )?;
 
     let req: UploadBlobsRequest = postcard::from_bytes(&body)
@@ -308,7 +308,7 @@ pub async fn push_manifest(
         &access.latest_epoch,
         access.role,
         &user,
-        &[Role::Admin, Role::Member],
+        &[Role::Admin, Role::Member, Role::Moderator],
     )?;
     if manifest.epoch > access.repo.current_epoch {
         return Err(ApiError::BadRequest(
@@ -373,6 +373,16 @@ pub async fn fetch_latest_manifest(
     Ok(Json(manifest))
 }
 
+pub async fn chat_moderation(
+    State(state): State<AppState>,
+    Path(repo_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let user = auth::authenticate_headers(&state.db, &headers).await?;
+    authorize_read(&state, repo_id, &user).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn push_social(
     State(state): State<AppState>,
     Path(repo_id): Path<Uuid>,
@@ -392,13 +402,7 @@ pub async fn push_social(
         ));
     }
 
-    let expected_aad = AadContext {
-        protocol_version: PROTOCOL_VERSION,
-        repo_id,
-        epoch: event.epoch,
-        object_type: ObjectType::SocialEvent,
-    };
-    if event.encrypted_payload.aad != expected_aad {
+    if !event.has_valid_aad() {
         return Err(ApiError::BadRequest("social event AAD mismatch".into()));
     }
 
@@ -410,8 +414,13 @@ pub async fn push_social(
         &access.latest_epoch,
         access.role,
         &user,
-        &[Role::Admin, Role::Member],
+        &[Role::Admin, Role::Member, Role::Moderator],
     )?;
+    if !ng_social::role_allows_event(member.role, event.encrypted_payload.aad.object_type) {
+        return Err(ApiError::Forbidden(
+            "social event author lacks the required role".into(),
+        ));
+    }
     if event.epoch > access.repo.current_epoch {
         return Err(ApiError::BadRequest(
             "social event epoch exceeds repository current epoch".into(),
@@ -510,7 +519,7 @@ pub async fn create_snapshot(
         &access.latest_epoch,
         access.role,
         &user,
-        &[Role::Admin, Role::Member],
+        &[Role::Admin, Role::Member, Role::Moderator],
     )?;
     if req.label_encrypted.aad.epoch > access.repo.current_epoch {
         return Err(ApiError::BadRequest(
@@ -583,7 +592,7 @@ async fn authorize_read(
         &access.latest_epoch,
         access.role,
         user,
-        &[Role::Admin, Role::Member, Role::ReadOnly],
+        &[Role::Admin, Role::Member, Role::ReadOnly, Role::Moderator],
     )?;
     Ok(())
 }
@@ -612,7 +621,7 @@ pub async fn fetch_profiles(
         &access.latest_epoch,
         access.role,
         &user,
-        &[Role::Admin, Role::Member, Role::ReadOnly],
+        &[Role::Admin, Role::Member, Role::ReadOnly, Role::Moderator],
     )?;
     let author = blake3::Hash::from_hex(author)
         .map_err(|_| ApiError::BadRequest("invalid profile author".into()))?;
@@ -659,7 +668,7 @@ pub async fn publish_profiles(
         .await?
         .ok_or(ApiError::NotFound)?;
     let allowed: &[_] = if packet.is_request() {
-        &[Role::Admin, Role::Member, Role::ReadOnly]
+        &[Role::Admin, Role::Member, Role::ReadOnly, Role::Moderator]
     } else {
         &[Role::Admin]
     };

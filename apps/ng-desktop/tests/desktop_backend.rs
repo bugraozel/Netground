@@ -346,11 +346,11 @@ async fn crypto_proof_is_honest_for_unsigned_dirty_unpushed_signed_and_tampered_
     assert_eq!(proof_bad_cmt.status_label, "Doğrulama Başarısız");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn encrypted_channels_inline_commit_refs_review_bridge_safety_numbers_and_palette() {
     let server = TestServer::start().await;
     let tmp = TempDir::new().unwrap();
-    let (alice, _av) = make_backend(tmp.path().join("alice-data"));
+    let (alice, alice_vault) = make_backend(tmp.path().join("alice-data"));
     let (bob, _bv) = make_backend(tmp.path().join("bob-data"));
     let alice_repo = tmp.path().join("alice-repo");
     let bob_repo = tmp.path().join("bob-repo");
@@ -555,6 +555,10 @@ async fn encrypted_channels_inline_commit_refs_review_bridge_safety_numbers_and_
         .iter()
         .any(|i| i.kind == "channel" && i.target == "duyurular"));
     verify_member_role_changes(&alice, &bob, repo_id).await;
+    verify_task_labels(&alice, &bob, &alice_vault, repo_id).await;
+    tokio::spawn(async move { Box::pin(verify_chat_channels(&alice, &bob, repo_id)).await })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1441,7 +1445,7 @@ async fn server_url_enforces_https_for_non_loopback_unless_config_opts_in() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_desktop_backends_sync_without_server_and_shutdown_with_live_clone() {
     let temp = TempDir::new().unwrap();
-    let (alice, _) = make_backend(temp.path().join("alice-state"));
+    let (alice, alice_vault) = make_backend(temp.path().join("alice-state"));
     let (bob, _) = make_backend(temp.path().join("bob-state"));
     let alice = Arc::new(alice.with_p2p_loopback());
     let bob = Arc::new(bob.with_p2p_loopback());
@@ -1567,6 +1571,7 @@ async fn two_desktop_backends_sync_without_server_and_shutdown_with_live_clone()
             .verified
     );
     verify_member_role_changes(&alice, &bob, repo.repo_id).await;
+    verify_task_labels(&alice, &bob, &alice_vault, repo.repo_id).await;
 
     let bridge = Arc::new(DesktopApprovalBridge::start(alice.data_dir()).unwrap());
     let (shutdown, _) = tokio::sync::watch::channel(false);
@@ -1657,6 +1662,734 @@ async fn verify_member_role_changes(
     bob.send_channel_message(repo_id, "genel", "restored publication permission")
         .await
         .unwrap();
+    if bob.server_url().unwrap().is_none() {
+        let sync = bob.sync_p2p_repo(repo_id).await.unwrap();
+        assert!(sync.warnings.is_empty(), "{:?}", sync.warnings);
+    }
+
+    let message = alice
+        .read_channel_messages(repo_id, Some("genel"))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|message| message.kind == "chat_note")
+        .unwrap();
+    assert!(bob
+        .set_chat_message_hidden(repo_id, &message.message_id, true)
+        .await
+        .is_err());
+    alice
+        .set_member_role(repo_id, target, Role::Moderator)
+        .await
+        .unwrap();
+    bob.fetch_repo(repo_id).await.unwrap();
+    assert!(bob
+        .set_member_role(repo_id, target, Role::Admin)
+        .await
+        .is_err());
+    bob.send_channel_message(repo_id, "genel", "moderator can publish")
+        .await
+        .unwrap();
+    assert!(bob
+        .update_task_labels(
+            repo_id,
+            ng_social::TaskLabelChange::Create {
+                id: uuid::Uuid::new_v4(),
+                name: "admin only".into(),
+            },
+        )
+        .await
+        .is_err());
+    bob.set_chat_message_hidden(repo_id, &message.message_id, true)
+        .await
+        .unwrap();
+    let local = bob
+        .read_channel_messages(repo_id, Some("genel"))
+        .await
+        .unwrap();
+    assert!(local
+        .iter()
+        .any(|item| item.message_id == message.message_id && item.hidden));
+    if bob.server_url().unwrap().is_none() {
+        let sync = bob.sync_p2p_repo(repo_id).await.unwrap();
+        assert!(sync.warnings.is_empty(), "{:?}", sync.warnings);
+    }
+    alice.fetch_repo(repo_id).await.unwrap();
+    let hidden = alice
+        .read_channel_messages(repo_id, Some("genel"))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|item| item.message_id == message.message_id)
+        .unwrap();
+    assert!(hidden.hidden);
+    assert!(hidden.message.is_empty());
+    assert_eq!(hidden.author_pubkey_hash, message.author_pubkey_hash);
+
+    alice
+        .set_chat_message_hidden(repo_id, &message.message_id, false)
+        .await
+        .unwrap();
+    alice
+        .set_member_role(repo_id, target, Role::Member)
+        .await
+        .unwrap();
+    assert!(bob
+        .set_chat_message_hidden(repo_id, &message.message_id, true)
+        .await
+        .is_err());
+    bob.fetch_repo(repo_id).await.unwrap();
+    let visible = bob
+        .read_channel_messages(repo_id, Some("genel"))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|item| item.message_id == message.message_id)
+        .unwrap();
+    assert!(!visible.hidden);
+    assert_eq!(visible.message, message.message);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_channel_restore_rejects_legacy_collision_and_survives_restart() {
+    let temp = TempDir::new().unwrap();
+    let data = temp.path().join("owner");
+    let (owner, vault) = make_backend(data.clone());
+    let owner = owner.with_p2p_loopback();
+    owner.init_identity_p2p().await.unwrap();
+    let id = owner
+        .init_repo_p2p(&temp.path().join("repo"), "設計", default_full_policy())
+        .await
+        .unwrap()
+        .repo_id;
+    let unicode = owner
+        .update_chat_channel(id, None, Some("Çizim Ekibi 設計"), false)
+        .await
+        .unwrap();
+    assert_eq!(unicode.name, "Çizim Ekibi 設計");
+    assert!(unicode.id.is_ascii());
+    assert!(owner
+        .update_chat_channel(id, None, Some("C\u{327}izim Ekibi 設計"), false)
+        .await
+        .is_err());
+    assert!(owner
+        .update_chat_channel(id, None, Some("gizli\u{202e}metin"), false)
+        .await
+        .is_err());
+    owner
+        .send_channel_message(id, "original", "最初のメッセージ")
+        .await
+        .unwrap();
+    owner
+        .update_chat_channel(id, Some("original"), Some("design"), false)
+        .await
+        .unwrap();
+    owner
+        .update_chat_channel(id, Some("original"), None, true)
+        .await
+        .unwrap();
+    // A legacy message can introduce a different ID with the same display name.
+    owner
+        .send_channel_message(id, "design", "另一条消息")
+        .await
+        .unwrap();
+    let error = owner
+        .restore_chat_channel(id, "original")
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("Bu kanal adı zaten kullanılıyor."));
+    assert!(owner
+        .send_channel_message(id, "original", "blocked")
+        .await
+        .is_err());
+    owner
+        .update_chat_channel(id, Some("design"), Some("other"), false)
+        .await
+        .unwrap();
+    owner.restore_chat_channel(id, "original").await.unwrap();
+    owner.shutdown_p2p().await.unwrap();
+    drop(owner);
+
+    let reopened = DesktopBackend::new(data, vault, Arc::new(AllowAllGate)).with_p2p_loopback();
+    let channels = reopened.list_channels(id).await.unwrap();
+    for (key, name, body) in [
+        ("original", "design", "最初のメッセージ"),
+        ("design", "other", "另一条消息"),
+    ] {
+        assert!(channels
+            .iter()
+            .any(|ch| ch.id == key && ch.name == name && !ch.archived));
+        let messages = reopened.read_channel_messages(id, Some(key)).await.unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].message, body);
+    }
+    reopened.shutdown_p2p().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chat_channels_sync_keep_history_and_permissions_in_p2p() {
+    let temp = TempDir::new().unwrap();
+    let (alice, alice_vault) = make_backend(temp.path().join("alice-state"));
+    let (bob, _) = make_backend(temp.path().join("bob-state"));
+    let alice = alice.with_p2p_loopback();
+    let bob = bob.with_p2p_loopback();
+    alice.init_identity_p2p().await.unwrap();
+    bob.init_identity_p2p().await.unwrap();
+    let mut policy = default_full_policy();
+    policy.social_history = SocialHistoryPolicy::FromJoin;
+    let repo = alice
+        .init_repo_p2p(&temp.path().join("alice"), "Channels", policy)
+        .await
+        .unwrap();
+    let bundle = temp.path().join("bob.json");
+    bob.export_invite_bundle(Some(&bundle)).unwrap();
+    alice
+        .invite_member(
+            repo.repo_id,
+            &std::fs::read_to_string(&bundle).unwrap(),
+            Role::Member,
+        )
+        .await
+        .unwrap();
+    let ticket = alice.get_repo_p2p_ticket(repo.repo_id, None).await.unwrap();
+    bob.clone_repo_p2p(&ticket, &temp.path().join("bob"))
+        .await
+        .unwrap();
+    // Run the two-device role matrix as its own task, outside the backup and
+    // recovery future's large debug stack frame on Windows.
+    let id = repo.repo_id;
+    let alice = tokio::spawn(async move {
+        Box::pin(verify_chat_channels(&alice, &bob, id)).await;
+        bob.shutdown_p2p().await.unwrap();
+        alice
+    })
+    .await
+    .unwrap();
+
+    // A recovered owner keeps the original history, independently of the
+    // narrower FromJoin view checked below for a newly invited member.
+    let kit = temp.path().join("owner.recovery");
+    let archive = temp.path().join("channels.ngbak");
+    let passphrase = "channel-backup-test-passphrase";
+    alice.export_recovery_kit(passphrase, &kit).unwrap();
+    alice
+        .export_cold_backup(repo.repo_id, &archive)
+        .await
+        .unwrap();
+    let recovered = DesktopBackend::new(
+        temp.path().join("recovered-state"),
+        alice_vault,
+        Arc::new(AllowAllGate),
+    )
+    .with_p2p_loopback();
+    recovered
+        .restore_cold_backup(&archive, &kit, passphrase, &temp.path().join("restored"))
+        .await
+        .unwrap();
+    let channels = recovered.list_channels(repo.repo_id).await.unwrap();
+    assert!(channels
+        .iter()
+        .any(|ch| ch.id == "bos-kanal" && !ch.archived && ch.message_count == 0));
+    assert!(channels.iter().any(|ch| ch.id == "eski-kanal"
+        && ch.name == "yeni-ad"
+        && ch.archived
+        && ch.message_count == 1));
+    let history = recovered
+        .read_channel_messages(repo.repo_id, Some("eski-kanal"))
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].message, "legacy chat");
+    assert!(recovered
+        .send_channel_message(repo.repo_id, "eski-kanal", "blocked after restore")
+        .await
+        .is_err());
+    recovered
+        .restore_chat_channel(repo.repo_id, "eski-kanal")
+        .await
+        .unwrap();
+    recovered
+        .send_channel_message(repo.repo_id, "eski-kanal", "再開 • 你好")
+        .await
+        .unwrap();
+    let reopened = recovered
+        .read_channel_messages(repo.repo_id, Some("eski-kanal"))
+        .await
+        .unwrap();
+    assert_eq!(reopened.len(), 2);
+    assert_eq!(reopened[0].message_id, history[0].message_id);
+    assert_eq!(reopened[1].message, "再開 • 你好");
+    recovered.shutdown_p2p().await.unwrap();
+
+    Box::pin(verify_from_join(&alice, repo.repo_id, &temp)).await;
+    alice.shutdown_p2p().await.unwrap();
+}
+
+async fn verify_from_join(alice: &DesktopBackend, repo_id: uuid::Uuid, temp: &TempDir) {
+    alice
+        .send_channel_message(repo_id, "genel", "before join")
+        .await
+        .unwrap();
+    let prior = alice
+        .read_channel_messages(repo_id, Some("genel"))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.message == "before join")
+        .unwrap();
+    let (new_member, _) = make_backend(temp.path().join("new-state"));
+    let new_member = new_member.with_p2p_loopback();
+    new_member.init_identity_p2p().await.unwrap();
+    let bundle = temp.path().join("new.json");
+    new_member.export_invite_bundle(Some(&bundle)).unwrap();
+    alice
+        .invite_member(
+            repo_id,
+            &std::fs::read_to_string(&bundle).unwrap(),
+            Role::Member,
+        )
+        .await
+        .unwrap();
+    alice
+        .reply_to_message(repo_id, "genel", "after join", &prior.message_id)
+        .await
+        .unwrap();
+    assert!(alice
+        .revise_message(
+            repo_id,
+            "genel",
+            &prior.message_id,
+            0,
+            Some("do not republish")
+        )
+        .await
+        .is_err());
+    let ticket = alice.get_repo_p2p_ticket(repo_id, None).await.unwrap();
+    new_member
+        .clone_repo_p2p(&ticket, &temp.path().join("new"))
+        .await
+        .unwrap();
+    let partial = new_member
+        .read_channel_messages(repo_id, Some("genel"))
+        .await
+        .unwrap();
+    assert!(partial
+        .iter()
+        .any(|m| m.message == "after join" && m.is_reply && m.reply_to.is_none()));
+    assert!(partial.iter().all(|m| m.message != "before join"));
+    assert!(new_member
+        .reply_to_message(repo_id, "genel", "pre-join", &prior.message_id)
+        .await
+        .is_err());
+    let channels = new_member.list_channels(repo_id).await.unwrap();
+    assert!(channels
+        .iter()
+        .any(|ch| ch.id == "bos-kanal" && !ch.archived));
+    assert!(channels.iter().any(|ch| ch.id == "eski-kanal"
+        && ch.name == "yeni-ad"
+        && ch.archived
+        && ch.message_count == 0));
+    assert!(new_member
+        .read_channel_messages(repo_id, Some("eski-kanal"))
+        .await
+        .unwrap()
+        .is_empty());
+    new_member.shutdown_p2p().await.unwrap();
+}
+
+async fn verify_author_actions(
+    alice: &DesktopBackend,
+    bob: &DesktopBackend,
+    repo_id: uuid::Uuid,
+    target: &str,
+) -> String {
+    assert!(bob
+        .revise_message(repo_id, "eski-kanal", target, 0, None)
+        .await
+        .is_err());
+    bob.reply_to_message(repo_id, "genel", "test", &"0".repeat(64))
+        .await
+        .unwrap_err();
+    assert!(
+        Box::pin(bob.set_message_mark(repo_id, "eski-kanal", target, "pin", true))
+            .await
+            .is_err()
+    );
+    Box::pin(bob.set_message_mark(repo_id, "eski-kanal", target, "🎉", true))
+        .await
+        .unwrap();
+    bob.send_channel_message(repo_id, "genel", "author test")
+        .await
+        .unwrap();
+    let own = bob
+        .read_channel_messages(repo_id, Some("genel"))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.message == "author test")
+        .unwrap();
+    bob.revise_message(repo_id, "genel", &own.message_id, 0, Some("member edit"))
+        .await
+        .unwrap();
+    if bob.server_url().unwrap().is_none() {
+        bob.sync_p2p_repo(repo_id).await.unwrap();
+    }
+    alice.fetch_repo(repo_id).await.unwrap();
+    assert!(alice
+        .read_channel_messages(repo_id, Some("genel"))
+        .await
+        .unwrap()
+        .iter()
+        .any(|m| m.message == "member edit" && !m.can_edit));
+    assert!(alice
+        .revise_message(repo_id, "genel", &own.message_id, 1, None)
+        .await
+        .is_err());
+    own.message_id
+}
+
+async fn verify_chat_channels(alice: &DesktopBackend, bob: &DesktopBackend, repo_id: uuid::Uuid) {
+    let details = ng_desktop::backend::ChannelDetails {
+        topic: "Kalite kontrol ✨".into(),
+        category: "Ürün".into(),
+        position: 7,
+    };
+    let member = alice
+        .list_repo_members(repo_id)
+        .unwrap()
+        .into_iter()
+        .find(|member| !member.is_self)
+        .unwrap()
+        .user_pubkey_hash;
+    let self_role = bob
+        .list_repo_members(repo_id)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.is_self)
+        .unwrap()
+        .role;
+    if self_role != "Member" {
+        alice
+            .set_member_role(repo_id, &member, Role::Member)
+            .await
+            .unwrap();
+        bob.fetch_repo(repo_id).await.unwrap();
+    }
+    assert!(bob
+        .update_chat_channel(repo_id, None, Some("member-test"), false)
+        .await
+        .is_err());
+    assert!(bob
+        .edit_channel_details(repo_id, None, "Yetkisiz", details.clone())
+        .await
+        .is_err());
+    alice
+        .edit_channel_details(repo_id, None, "Çizim 設計", details.clone())
+        .await
+        .unwrap();
+    alice
+        .send_channel_message(repo_id, "eski-kanal", "legacy chat")
+        .await
+        .unwrap();
+    alice
+        .update_chat_channel(repo_id, None, Some("bos-kanal"), false)
+        .await
+        .unwrap();
+    alice
+        .update_chat_channel(repo_id, Some("eski-kanal"), Some("yeni-ad"), false)
+        .await
+        .unwrap();
+    bob.fetch_repo(repo_id).await.unwrap();
+    let channels = bob.list_channels(repo_id).await.unwrap();
+    let design = channels.iter().find(|ch| ch.name == "Çizim 設計").unwrap();
+    assert_eq!(design.details, details);
+    assert!(channels
+        .iter()
+        .any(|ch| ch.id == "bos-kanal" && ch.message_count == 0));
+    assert!(channels
+        .iter()
+        .any(|ch| ch.id == "eski-kanal" && ch.name == "yeni-ad" && ch.message_count == 1));
+    let first = bob
+        .read_channel_messages(repo_id, Some("eski-kanal"))
+        .await
+        .unwrap();
+    assert_eq!(first[0].message, "legacy chat");
+    let target = &first[0].message_id;
+    let own = Box::pin(verify_author_actions(alice, bob, repo_id, target)).await;
+    assert!(bob
+        .search_palette("yeni-ad")
+        .await
+        .unwrap()
+        .iter()
+        .any(|item| item.title == "#yeni-ad" && item.target == "eski-kanal"));
+    alice
+        .update_chat_channel(repo_id, Some("bos-kanal"), None, true)
+        .await
+        .unwrap();
+    for role in [Role::Member, Role::ReadOnly] {
+        if role == Role::ReadOnly {
+            alice.set_member_role(repo_id, &member, role).await.unwrap();
+        }
+        bob.fetch_repo(repo_id).await.unwrap();
+        if role == Role::ReadOnly {
+            assert!(
+                Box::pin(bob.set_message_mark(repo_id, "eski-kanal", target, "🎉", false))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                Box::pin(bob.set_message_mark(repo_id, "eski-kanal", target, "pin", true))
+                    .await
+                    .is_err()
+            );
+            assert!(bob
+                .edit_channel_details(repo_id, Some(&design.id), "Denied", details.clone())
+                .await
+                .is_err());
+            assert!(bob
+                .revise_message(repo_id, "genel", &own, 1, None)
+                .await
+                .is_err());
+            assert!(bob
+                .reply_to_message(repo_id, "eski-kanal", "test", target)
+                .await
+                .is_err());
+        }
+        assert!(bob
+            .list_channels(repo_id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|ch| ch.id == "bos-kanal" && ch.archived));
+        assert!(bob
+            .restore_chat_channel(repo_id, "bos-kanal")
+            .await
+            .is_err());
+    }
+    alice
+        .restore_chat_channel(repo_id, "bos-kanal")
+        .await
+        .unwrap();
+    for id in ["genel", "sistem-olaylari", "bos-kanal", "unknown-channel"] {
+        assert!(alice.restore_chat_channel(repo_id, id).await.is_err());
+    }
+    alice
+        .set_member_role(repo_id, &member, Role::Moderator)
+        .await
+        .unwrap();
+    bob.fetch_repo(repo_id).await.unwrap();
+    Box::pin(bob.set_message_mark(repo_id, "eski-kanal", target, "pin", true))
+        .await
+        .unwrap();
+    bob.edit_channel_details(
+        repo_id,
+        Some(&design.id),
+        "Görsel Sanatlar",
+        details.clone(),
+    )
+    .await
+    .unwrap();
+    bob.update_chat_channel(repo_id, Some("eski-kanal"), None, true)
+        .await
+        .unwrap();
+    if bob.server_url().unwrap().is_none() {
+        bob.sync_p2p_repo(repo_id).await.unwrap();
+    }
+    alice.fetch_repo(repo_id).await.unwrap();
+    assert!(alice
+        .list_channels(repo_id)
+        .await
+        .unwrap()
+        .iter()
+        .any(|ch| ch.id == design.id && ch.name == "Görsel Sanatlar" && ch.details == details));
+    assert!(alice
+        .list_channels(repo_id)
+        .await
+        .unwrap()
+        .iter()
+        .any(|ch| ch.id == "eski-kanal" && ch.name == "yeni-ad" && ch.archived));
+    assert!(alice
+        .send_channel_message(repo_id, "eski-kanal", "archive write")
+        .await
+        .is_err());
+    let after = alice
+        .read_channel_messages(repo_id, Some("eski-kanal"))
+        .await
+        .unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].message_id, first[0].message_id);
+    assert!(after[0].marks.pinned);
+    assert_eq!(after[0].marks.reactions.get("🎉"), Some(&1));
+    assert!(after[0].marks.mine.is_empty());
+    assert!(
+        Box::pin(alice.set_message_mark(repo_id, "eski-kanal", target, "pin", false))
+            .await
+            .is_err()
+    );
+    assert!(alice
+        .update_chat_channel(repo_id, None, Some("yeni-ad"), false)
+        .await
+        .is_err());
+    assert!(alice
+        .update_chat_channel(repo_id, Some("eski-kanal"), Some("stale"), false)
+        .await
+        .is_err());
+    assert!(bob
+        .revise_message(repo_id, "genel", &own, 1, None)
+        .await
+        .is_ok());
+    let restored = bob
+        .restore_chat_channel(repo_id, "eski-kanal")
+        .await
+        .unwrap();
+    assert_eq!(restored.id, "eski-kanal");
+    assert_eq!(restored.name, "yeni-ad");
+    assert!(!restored.archived);
+    if bob.server_url().unwrap().is_none() {
+        bob.sync_p2p_repo(repo_id).await.unwrap();
+    }
+    alice.fetch_repo(repo_id).await.unwrap();
+    assert!(alice
+        .list_channels(repo_id)
+        .await
+        .unwrap()
+        .contains(&restored));
+    let reopened = alice
+        .read_channel_messages(repo_id, Some("eski-kanal"))
+        .await
+        .unwrap();
+    assert_eq!(reopened[0].message_id, first[0].message_id);
+    alice
+        .update_chat_channel(repo_id, Some("eski-kanal"), None, true)
+        .await
+        .unwrap();
+    assert!(alice
+        .update_chat_channel(repo_id, Some("genel"), None, true)
+        .await
+        .is_err());
+}
+
+async fn verify_task_labels(
+    alice: &DesktopBackend,
+    bob: &DesktopBackend,
+    alice_vault: &Arc<MemoryVault>,
+    repo_id: uuid::Uuid,
+) {
+    use ng_social::TaskLabelChange;
+    let teammate = alice
+        .list_repo_members(repo_id)
+        .unwrap()
+        .into_iter()
+        .find(|member| !member.is_self)
+        .unwrap();
+    let member = std::array::from_fn(|index| {
+        u8::from_str_radix(&teammate.user_pubkey_hash[index * 2..index * 2 + 2], 16).unwrap()
+    });
+    let epoch = alice
+        .set_member_role(repo_id, &teammate.user_pubkey_hash, Role::ReadOnly)
+        .await
+        .unwrap();
+    bob.fetch_repo(repo_id).await.unwrap();
+    let backend = uuid::Uuid::new_v4();
+    let admin = uuid::Uuid::new_v4();
+    for (id, name) in [(backend, "Backend"), (admin, "Yönetici")] {
+        alice
+            .update_task_labels(
+                repo_id,
+                TaskLabelChange::Create {
+                    id,
+                    name: name.into(),
+                },
+            )
+            .await
+            .unwrap();
+        alice
+            .update_task_labels(
+                repo_id,
+                TaskLabelChange::Assign {
+                    id,
+                    member,
+                    assigned: true,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    assert!(alice
+        .update_task_labels(
+            repo_id,
+            TaskLabelChange::Create {
+                id: uuid::Uuid::new_v4(),
+                name: "backend".into(),
+            }
+        )
+        .await
+        .is_err());
+    alice
+        .update_task_labels(
+            repo_id,
+            TaskLabelChange::Rename {
+                id: backend,
+                name: "Platform".into(),
+            },
+        )
+        .await
+        .unwrap();
+    bob.fetch_repo(repo_id).await.unwrap();
+    let labels = bob.list_task_labels(repo_id).await.unwrap();
+    assert_eq!(labels.len(), 2);
+    let renamed = labels.iter().find(|label| label.id == backend).unwrap();
+    assert_eq!(renamed.name, "Platform");
+    assert_eq!(
+        renamed.member_hashes.as_slice(),
+        std::slice::from_ref(&teammate.user_pubkey_hash)
+    );
+    assert!(bob
+        .update_task_labels(repo_id, TaskLabelChange::Delete { id: admin })
+        .await
+        .is_err());
+    assert!(bob
+        .send_channel_message(repo_id, "genel", "label granted no edit access")
+        .await
+        .is_err());
+    let unchanged = bob
+        .list_repo_members(repo_id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.is_self)
+        .unwrap();
+    assert_eq!(unchanged.role, "ReadOnly");
+    assert_eq!(unchanged.last_role_change_epoch, Some(epoch));
+    alice
+        .update_task_labels(repo_id, TaskLabelChange::Delete { id: backend })
+        .await
+        .unwrap();
+    bob.fetch_repo(repo_id).await.unwrap();
+    let labels = bob.list_task_labels(repo_id).await.unwrap();
+    assert_eq!(labels.len(), 1);
+    assert_eq!(labels[0].id, admin);
+
+    let tmp = TempDir::new().unwrap();
+    let archive = tmp.path().join("task-labels.ngbak");
+    let kit = tmp.path().join("recovery");
+    let restored = tmp.path().join("restored");
+    let passphrase = "local-test-task-labels-recovery";
+    alice.export_recovery_kit(passphrase, &kit).unwrap();
+    alice.export_cold_backup(repo_id, &archive).await.unwrap();
+    let recovered = DesktopBackend::new(
+        tmp.path().join("recovered-profile"),
+        alice_vault.clone(),
+        Arc::new(AllowAllGate),
+    )
+    .with_p2p_loopback();
+    recovered
+        .restore_cold_backup(&archive, &kit, passphrase, &restored)
+        .await
+        .unwrap();
+    assert_eq!(recovered.list_task_labels(repo_id).await.unwrap(), labels);
+    recovered.shutdown_p2p().await.unwrap();
 }
 
 async fn verify_profile_exchange(
@@ -1928,4 +2661,806 @@ async fn time_machine_previews_and_restores_tracked_ai_edits() {
     let refs = git_repo.references().unwrap();
     assert_eq!(refs.prefixed("refs/netground/undo/").unwrap().count(), 1);
     backend.shutdown_p2p().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_project_menu_preserves_history_keys_membership_and_refuses_wrong_folder() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("profile");
+    let path = tmp.path().join("atlas");
+    let moved = tmp.path().join("Atlas taşındı");
+    let other = tmp.path().join("other");
+    let (backend, vault) = make_backend(data.clone());
+    let b = backend.with_p2p_loopback();
+    b.init_identity_p2p().await.unwrap();
+    let second = b
+        .init_repo_p2p(&other, "Other", default_full_policy())
+        .await
+        .unwrap()
+        .repo_id;
+    let id = b
+        .init_repo_p2p(&path, "Atlas", default_full_policy())
+        .await
+        .unwrap()
+        .repo_id;
+    std::fs::write(path.join("dirty.txt"), "pending").unwrap();
+    b.send_channel_message(id, "genel", "history")
+        .await
+        .unwrap();
+    let before = load_repo_state(&path).unwrap();
+    let key = vault.load_device_identity().unwrap().unwrap().device_id;
+    b.set_project_favorite(id, true).await.unwrap();
+    assert_eq!(b.get_overview().await.unwrap().workspaces[0].repo_id, id);
+    assert!(b.reconnect_project(id, &other).await.is_err());
+    std::fs::rename(&path, &moved).unwrap();
+    std::fs::rename(&other, &path).unwrap();
+    let overview = b.get_overview().await.unwrap();
+    assert!(overview.workspaces.is_empty());
+    assert!(overview.project_links.iter().all(|l| !l.connected));
+    assert!(b.get_repo_status(id).is_err());
+    assert!(b.reconnect_project(id, &path).await.is_err());
+    std::fs::rename(&path, &other).unwrap();
+    b.reconnect_project(id, &moved).await.unwrap();
+    assert_eq!(
+        b.project_folder(id).unwrap().canonicalize().unwrap(),
+        moved.canonicalize().unwrap()
+    );
+    b.set_project_hidden(id, true).await.unwrap();
+    assert_eq!(
+        b.get_overview().await.unwrap().workspaces[0].repo_id,
+        second
+    );
+    b.shutdown_p2p().await.unwrap();
+    drop(b);
+    let b = DesktopBackend::new(data, vault.clone(), Arc::new(AllowAllGate)).with_p2p_loopback();
+    let overview = b.get_overview().await.unwrap();
+    assert_eq!(overview.workspaces.len(), 1);
+    assert!(overview
+        .project_links
+        .iter()
+        .any(|l| l.repo_id == id && l.hidden && l.favorite));
+    b.set_project_hidden(id, false).await.unwrap();
+    assert_eq!(b.get_overview().await.unwrap().workspaces[0].repo_id, id);
+    b.set_project_favorite(id, false).await.unwrap();
+    assert_eq!(
+        b.get_overview().await.unwrap().workspaces[0].repo_id,
+        second
+    );
+    assert_eq!(load_repo_state(&moved).unwrap(), before);
+    assert_eq!(std::fs::read(moved.join("dirty.txt")).unwrap(), b"pending");
+    assert_eq!(
+        vault.load_device_identity().unwrap().unwrap().device_id,
+        key
+    );
+    assert_eq!(
+        b.read_channel_messages(id, Some("genel")).await.unwrap()[0].message,
+        "history"
+    );
+    b.shutdown_p2p().await.unwrap();
+}
+
+#[tokio::test]
+async fn hosted_project_menu_checks_device_and_mode_before_reconnecting() {
+    let server = TestServer::start().await;
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join("owner");
+    let (owner, _) = make_backend(dir.clone());
+    let (other, wrong_vault) = make_backend(temp.path().join("other"));
+    owner.init_identity(&server.url, None).await.unwrap();
+    other.init_identity(&server.url, None).await.unwrap();
+    let path = temp.path().join("checkout");
+    std::fs::create_dir_all(&path).unwrap();
+    let id = owner
+        .init_repo(&path, "HostedMenu", default_full_policy())
+        .await
+        .unwrap()
+        .repo_id;
+    owner.set_project_hidden(id, true).await.unwrap();
+    assert!(owner.search_palette("HostedMenu").await.unwrap().is_empty());
+    owner.set_project_hidden(id, false).await.unwrap();
+    assert!(!owner.search_palette("HostedMenu").await.unwrap().is_empty());
+    let moved = temp.path().join("moved");
+    std::fs::rename(path, &moved).unwrap();
+    let original = load_repo_state(&moved).unwrap();
+    let wrong = DesktopBackend::new(dir.clone(), wrong_vault, Arc::new(AllowAllGate));
+    let registry = std::fs::read(dir.join("repos.json")).unwrap();
+    assert!(wrong.reconnect_project(id, &moved).await.is_err());
+    let mut changed = original.clone();
+    changed.sync_mode = ng_core::RepoSyncMode::P2p;
+    save_repo_state(&moved, &changed).unwrap();
+    assert!(owner.reconnect_project(id, &moved).await.is_err());
+    assert_eq!(std::fs::read(dir.join("repos.json")).unwrap(), registry);
+    save_repo_state(&moved, &original).unwrap();
+    owner.reconnect_project(id, &moved).await.unwrap();
+    assert_eq!(owner.project_folder(id).unwrap(), moved);
+    assert_eq!(load_repo_state(&moved).unwrap(), original);
+}
+
+async fn check_reply(b: &DesktopBackend, id: uuid::Uuid) {
+    b.send_channel_message(id, "genel", "source").await.unwrap();
+    let source = b
+        .read_channel_messages(id, Some("genel"))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let target = &source.message_id;
+    assert!(b
+        .reply_to_message(id, "duyurular", "wrong channel", target)
+        .await
+        .is_err());
+    assert!(b
+        .reply_to_message(id, "genel", "missing", &"0".repeat(64))
+        .await
+        .is_err());
+    b.reply_to_message(id, "genel", "answer", target)
+        .await
+        .unwrap();
+    let read = || b.read_channel_messages(id, Some("genel"));
+    let messages = read().await.unwrap();
+    assert!(
+        Box::pin(b.set_message_mark(id, "duyurular", target, "pin", true))
+            .await
+            .is_err()
+    );
+    assert!(
+        Box::pin(b.set_message_mark(id, "genel", target, "role", true))
+            .await
+            .is_err()
+    );
+    Box::pin(b.set_message_mark(id, "genel", target, "pin", true))
+        .await
+        .unwrap();
+    Box::pin(b.set_message_mark(id, "genel", target, "👍", true))
+        .await
+        .unwrap();
+    let marked = read().await.unwrap();
+    assert_eq!(marked.len(), 2);
+    let selected = marked.iter().find(|m| m.message_id == *target).unwrap();
+    assert!(selected.marks.pinned);
+    assert_eq!(selected.marks.reactions["👍"], 1);
+    assert!(selected.marks.mine.contains("👍"));
+    let reply = messages.iter().find(|m| m.message == "answer").unwrap();
+    assert_eq!(reply.reply_to.as_ref(), Some(target));
+    b.set_chat_message_hidden(id, target, true).await.unwrap();
+    assert!(b
+        .reply_to_message(id, "genel", "hidden", target)
+        .await
+        .is_err());
+    let hidden = read().await.unwrap();
+    assert!(hidden
+        .iter()
+        .all(|m| !m.marks.pinned && m.marks.reactions.is_empty()));
+    assert!(
+        Box::pin(b.set_message_mark(id, "genel", target, "❤️", true))
+            .await
+            .is_err()
+    );
+    assert!(hidden
+        .iter()
+        .all(|m| m.reply_to.is_none() && !m.message.contains("source")));
+    b.set_chat_message_hidden(id, target, false).await.unwrap();
+    assert!(read()
+        .await
+        .unwrap()
+        .iter()
+        .any(|m| m.reply_to.as_ref() == Some(target)));
+    Box::pin(b.set_message_mark(id, "genel", target, "👍", false))
+        .await
+        .unwrap();
+    assert!(read()
+        .await
+        .unwrap()
+        .iter()
+        .all(|m| m.marks.reactions.is_empty()));
+    b.revise_message(id, "genel", target, 0, Some("revision"))
+        .await
+        .unwrap();
+    assert!(b
+        .revise_message(id, "genel", target, 0, Some("stale"))
+        .await
+        .is_err());
+    let edited = read().await.unwrap();
+    assert_eq!(edited.len(), 2);
+    assert!(edited
+        .iter()
+        .any(|m| m.message_id == *target && m.message == "revision" && m.generation == 1));
+    b.set_chat_message_hidden(id, target, true).await.unwrap();
+    assert!(b
+        .revise_message(id, "genel", target, 1, Some("bypass"))
+        .await
+        .is_err());
+    b.set_chat_message_hidden(id, target, false).await.unwrap();
+    b.revise_message(id, "genel", target, 1, None)
+        .await
+        .unwrap();
+    assert!(b
+        .revise_message(id, "genel", target, 2, Some("resurrect"))
+        .await
+        .is_err());
+    let final_view = read().await.unwrap();
+    assert_eq!(final_view.len(), 2);
+    assert!(final_view
+        .iter()
+        .any(|m| m.retracted && m.message.is_empty()));
+    assert!(final_view
+        .iter()
+        .all(|m| m.reply_to.is_none() && !m.marks.pinned));
+    assert!(
+        Box::pin(b.set_message_mark(id, "genel", target, "pin", true))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        b.list_channels(id)
+            .await
+            .unwrap()
+            .iter()
+            .find(|c| c.id == "genel")
+            .unwrap()
+            .message_count,
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_channel_replies_use_only_visible_sources() {
+    let tmp = TempDir::new().unwrap();
+    let b = make_backend(tmp.path().join("peer")).0.with_p2p_loopback();
+    b.init_identity_p2p().await.unwrap();
+    let id = b
+        .init_repo_p2p(&tmp.path().join("peer-repo"), "Peer", default_full_policy())
+        .await
+        .unwrap()
+        .repo_id;
+    check_reply(&b, id).await;
+    b.shutdown_p2p().await.unwrap();
+
+    let server = TestServer::start().await;
+    let b = make_backend(tmp.path().join("hosted")).0;
+    b.init_identity(&server.url, None).await.unwrap();
+    let path = tmp.path().join("server-repo");
+    std::fs::create_dir_all(&path).unwrap();
+    let id = b
+        .init_repo(&path, "Hosted", default_full_policy())
+        .await
+        .unwrap()
+        .repo_id;
+    check_reply(&b, id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_project_rename_p2p() {
+    verify_project_rename(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_project_rename_hosted() {
+    let server = TestServer::start().await;
+    verify_project_rename(Some(&server.url)).await;
+}
+
+async fn verify_project_rename(url: Option<&str>) {
+    let t = TempDir::new().unwrap();
+    let (owner, _) = make_backend(t.path().join("owner-state"));
+    let (peer, _) = make_backend(t.path().join("peer-state"));
+    let owner = owner.with_p2p_loopback();
+    let peer = peer.with_p2p_loopback();
+    let a = t.path().join("a");
+    let b = t.path().join("b");
+    std::fs::create_dir_all(&a).unwrap();
+    let mut policy = default_full_policy();
+    policy.social_history = SocialHistoryPolicy::FromJoin;
+    let id = if let Some(url) = url {
+        owner.init_identity(url, None).await.unwrap();
+        peer.init_identity(url, None).await.unwrap();
+        let id = owner.init_repo(&a, "Atlas", policy).await.unwrap().repo_id;
+        std::fs::write(a.join("seed.txt"), "seed").unwrap();
+        owner
+            .commit_and_push(id, "seed", "Owner", "a@example.invalid", None, None)
+            .await
+            .unwrap();
+        id
+    } else {
+        owner.init_identity_p2p().await.unwrap();
+        peer.init_identity_p2p().await.unwrap();
+        owner
+            .init_repo_p2p(&a, "Atlas", policy)
+            .await
+            .unwrap()
+            .repo_id
+    };
+    let dirty = a.join("working.txt");
+    std::fs::write(&dirty, "uncommitted").unwrap();
+    for bad in ["", "bad\nname", "bad\u{202e}txt", &id.to_string()] {
+        assert!(owner.rename_project(id, "Atlas", bad).await.is_err());
+    }
+    owner
+        .rename_project(id, "Atlas", "Tasarım 日本")
+        .await
+        .unwrap();
+    let bundle = peer.export_invite_bundle(None).unwrap();
+    owner
+        .invite_member(id, &bundle, Role::Member)
+        .await
+        .unwrap();
+    if url.is_some() {
+        peer.clone_repo(id, &b).await.unwrap();
+    } else {
+        let ticket = owner.get_repo_p2p_ticket(id, None).await.unwrap();
+        peer.clone_repo_p2p(&ticket, &b).await.unwrap();
+    }
+    peer.fetch_repo(id).await.unwrap();
+    assert_eq!(
+        peer.get_overview().await.unwrap().workspaces[0].repo_name,
+        "Tasarım 日本"
+    );
+    let target = peer
+        .list_repo_members(id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.is_self)
+        .unwrap()
+        .user_pubkey_hash;
+    assert!(peer.rename_project(id, "Tasarım 日本", "No").await.is_err());
+    for role in [Role::Moderator, Role::ReadOnly] {
+        owner.set_member_role(id, &target, role).await.unwrap();
+        peer.fetch_repo(id).await.unwrap();
+        assert!(peer.rename_project(id, "Tasarım 日本", "No").await.is_err());
+    }
+    assert!(peer
+        .read_channel_messages(id, None)
+        .await
+        .unwrap()
+        .iter()
+        .all(|m| !m.message.contains("[project]")));
+    assert!(owner.rename_project(id, "Atlas", "Stale").await.is_err());
+    let before = load_repo_state(&a).unwrap();
+    owner
+        .rename_project(id, "Tasarım 日本", "Yeni Atlas")
+        .await
+        .unwrap();
+    peer.fetch_repo(id).await.unwrap();
+    let overview = peer.get_overview().await.unwrap();
+    assert_eq!(overview.workspaces[0].repo_name, "Yeni Atlas");
+    assert_eq!(overview.project_links[0].repo_name, "Yeni Atlas");
+    assert_eq!(std::fs::read_to_string(dirty).unwrap(), "uncommitted");
+    assert_eq!(load_repo_state(&a).unwrap().epochs, before.epochs);
+    assert_eq!(load_repo_state(&b).unwrap().repo_id, id);
+
+    let version = before.current_epoch().unwrap().epoch;
+    let actor = owner
+        .list_repo_members(id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.is_self)
+        .unwrap()
+        .user_pubkey_hash;
+    assert!(owner.leave_request(id, version).is_err());
+    let stale = peer.leave_request(id, version).unwrap();
+    assert!(owner.transfer_admin(id, &actor, version).await.is_err());
+    assert!(owner
+        .transfer_admin(id, &target, version - 1)
+        .await
+        .is_err());
+    assert!(peer.transfer_admin(id, &actor, version).await.is_err());
+    assert_eq!(
+        owner.transfer_admin(id, &target, version).await.unwrap(),
+        version + 1
+    );
+    assert!(owner.transfer_admin(id, &target, version).await.is_err());
+    peer.fetch_repo(id).await.unwrap();
+    for client in [&owner, &peer] {
+        let members = client.list_repo_members(id).unwrap();
+        assert_eq!(
+            members
+                .iter()
+                .find(|m| m.user_pubkey_hash == actor)
+                .unwrap()
+                .role,
+            "Member"
+        );
+        assert_eq!(
+            members
+                .iter()
+                .find(|m| m.user_pubkey_hash == target)
+                .unwrap()
+                .role,
+            "Admin"
+        );
+    }
+    assert!(owner.rename_project(id, "Yeni Atlas", "No").await.is_err());
+    peer.rename_project(id, "Yeni Atlas", "Devir")
+        .await
+        .unwrap();
+    assert!(peer.leave_request(id, version + 1).is_err());
+    assert!(owner.leave_request(id, version).is_err());
+    let request = owner.leave_request(id, version + 1).unwrap();
+    assert!(peer.accept_leave(id, &actor, &stale).await.is_err());
+    assert!(peer.accept_leave(id, &target, &request).await.is_err());
+    assert!(peer
+        .accept_leave(id, &actor, &format!("{request}A"))
+        .await
+        .is_err());
+    assert!(owner.accept_leave(id, &actor, &request).await.is_err());
+    assert_eq!(
+        peer.accept_leave(id, &actor, &request).await.unwrap(),
+        version + 2
+    );
+    assert!(peer.accept_leave(id, &actor, &request).await.is_err());
+    assert_eq!(peer.list_repo_members(id).unwrap().len(), 1);
+    assert_eq!(
+        load_repo_state(&b).unwrap().current_epoch().unwrap().epoch,
+        version + 2
+    );
+    assert_eq!(
+        std::fs::read_to_string(a.join("working.txt")).unwrap(),
+        "uncommitted"
+    );
+    if url.is_none() {
+        peer.shutdown_p2p().await.unwrap();
+        owner.shutdown_p2p().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn project_handoff_recovery_p2p() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let (owner, _) = make_backend(root.join("owner"));
+    let (peer, vault) = make_backend(root.join("peer"));
+    let owner = owner.with_p2p_loopback();
+    let peer = peer.with_p2p_loopback();
+    owner.init_identity_p2p().await.unwrap();
+    peer.init_identity_p2p().await.unwrap();
+    let a = root.join("a");
+    let b = root.join("b");
+    let mut policy = default_full_policy();
+    policy.social_history = SocialHistoryPolicy::FromJoin;
+    let id = owner
+        .init_repo_p2p(&a, "Original", policy)
+        .await
+        .unwrap()
+        .repo_id;
+    std::fs::write(a.join("seed.txt"), "recover me").unwrap();
+    owner
+        .commit_and_push(id, "seed", "Owner", "a@example.invalid", None, None)
+        .await
+        .unwrap();
+    let bundle = peer.export_invite_bundle(None).unwrap();
+    let version = owner
+        .invite_member(id, &bundle, Role::Member)
+        .await
+        .unwrap();
+    let ticket = owner.get_repo_p2p_ticket(id, None).await.unwrap();
+    peer.clone_repo_p2p(&ticket, &b).await.unwrap();
+    let members = owner.list_repo_members(id).unwrap();
+    let actor = &members.iter().find(|m| m.is_self).unwrap().user_pubkey_hash;
+    let target = &members
+        .iter()
+        .find(|m| !m.is_self)
+        .unwrap()
+        .user_pubkey_hash;
+    owner
+        .rename_project(id, "Original", "Recovered Atlas")
+        .await
+        .unwrap();
+    owner.transfer_admin(id, target, version).await.unwrap();
+    peer.fetch_repo(id).await.unwrap();
+    let code = owner.leave_request(id, version + 1).unwrap();
+    peer.accept_leave(id, actor, &code).await.unwrap();
+    peer.send_channel_message(id, "genel", "after leave")
+        .await
+        .unwrap();
+    let _ = owner.fetch_repo(id).await;
+    assert!(owner
+        .read_channel_messages(id, Some("genel"))
+        .await
+        .unwrap_or_default()
+        .iter()
+        .all(|m| m.message != "after leave"));
+    let kit = root.join("peer.recovery");
+    let archive = root.join("project.ngbak");
+    let pass = "test-handoff-recovery-only";
+    peer.export_recovery_kit(pass, &kit).unwrap();
+    peer.export_cold_backup(id, &archive).await.unwrap();
+    peer.shutdown_p2p().await.unwrap();
+    owner.shutdown_p2p().await.unwrap();
+    let recovered =
+        DesktopBackend::new(root.join("new"), vault, Arc::new(AllowAllGate)).with_p2p_loopback();
+    let dest = root.join("restored");
+    recovered
+        .restore_cold_backup(&archive, &kit, pass, &dest)
+        .await
+        .unwrap();
+    let current = recovered.list_repo_members(id).unwrap();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].user_pubkey_hash, *target);
+    assert_eq!(current[0].role, "Admin");
+    assert!(recovered.leave_request(id, version + 2).is_err());
+    assert_eq!(
+        recovered.get_overview().await.unwrap().workspaces[0].repo_name,
+        "Recovered Atlas"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dest.join("seed.txt")).unwrap(),
+        "recover me"
+    );
+    assert!(recovered
+        .read_channel_messages(id, Some("genel"))
+        .await
+        .unwrap()
+        .iter()
+        .any(|m| m.message == "after leave"));
+    recovered.shutdown_p2p().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_work_cards_and_review_roles() {
+    use ng_desktop::backend::{WorkChange, WorkDraft, WorkStatus};
+    let t = TempDir::new().unwrap();
+    let (owner, _) = make_backend(t.path().join("owner"));
+    let (peer, _) = make_backend(t.path().join("peer"));
+    let owner = owner.with_p2p_loopback();
+    let peer = peer.with_p2p_loopback();
+    owner.init_identity_p2p().await.unwrap();
+    peer.init_identity_p2p().await.unwrap();
+    let a = t.path().join("a");
+    let mut policy = default_full_policy();
+    policy.social_history = SocialHistoryPolicy::FromJoin;
+    let id = owner
+        .init_repo_p2p(&a, "Work", policy)
+        .await
+        .unwrap()
+        .repo_id;
+    Box::pin(owner.change_work(
+        id,
+        WorkChange::Create(WorkDraft {
+            title: "old".into(),
+            description: "prejoin".into(),
+            member: None,
+            label: None,
+            commit: None,
+        }),
+    ))
+    .await
+    .unwrap();
+    let old = owner.list_work(id).await.unwrap().remove(0);
+    owner
+        .invite_member(id, &peer.export_invite_bundle(None).unwrap(), Role::Member)
+        .await
+        .unwrap();
+    peer.clone_repo_p2p(
+        &owner.get_repo_p2p_ticket(id, None).await.unwrap(),
+        &t.path().join("b"),
+    )
+    .await
+    .unwrap();
+    let user = peer
+        .list_repo_members(id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.is_self)
+        .unwrap()
+        .user_pubkey_hash;
+    std::fs::write(a.join("one.txt"), "one").unwrap();
+    let head = owner
+        .save_project_changes(id, "seed", "Owner", "a@example.invalid")
+        .await
+        .unwrap();
+    Box::pin(owner.send_review_comment(
+        id,
+        head.clone(),
+        "one.txt".into(),
+        1,
+        1,
+        "check".into(),
+        ReviewStatus::CommentOnly,
+    ))
+    .await
+    .unwrap();
+    Box::pin(owner.change_work(
+        id,
+        WorkChange::Move {
+            id: old.id,
+            revision: old.revision,
+            status: WorkStatus::Done,
+        },
+    ))
+    .await
+    .unwrap();
+    let label = uuid::Uuid::new_v4();
+    Box::pin(owner.update_task_labels(
+        id,
+        ng_social::TaskLabelChange::Create {
+            id: label,
+            name: "Design".into(),
+        },
+    ))
+    .await
+    .unwrap();
+    let draft = WorkDraft {
+        title: "Polish".into(),
+        description: "Check contrast".into(),
+        member: None,
+        label: Some(label),
+        commit: Some(head.clone()),
+    };
+    let create = |d| WorkChange::Create(d);
+    let mut bad = draft.clone();
+    bad.member = Some(user.clone());
+    assert!(Box::pin(owner.change_work(id, create(bad))).await.is_err());
+    Box::pin(owner.change_work(id, create(draft.clone())))
+        .await
+        .unwrap();
+    peer.fetch_repo(id).await.unwrap();
+    let messages = peer.read_channel_messages(id, None).await.unwrap();
+    assert!(!messages.iter().any(|m| m.message.contains("[work]")));
+    let review = &messages
+        .iter()
+        .find(|m| m.kind == "review_comment")
+        .unwrap()
+        .message_id;
+    assert!(
+        Box::pin(peer.set_message_mark(id, "genel", review, "resolved", true))
+            .await
+            .is_err()
+    );
+    let list = peer.list_work(id).await.unwrap();
+    assert_eq!(list.len(), 1);
+    let card = &list[0];
+    assert_eq!(card.draft, draft);
+    let change = || WorkChange::Move {
+        id: card.id.clone(),
+        revision: card.revision.clone(),
+        status: WorkStatus::Doing,
+    };
+    Box::pin(peer.change_work(id, change())).await.unwrap();
+    assert!(Box::pin(peer.change_work(id, change())).await.is_err());
+    peer.sync_p2p_repo(id).await.unwrap();
+    owner.fetch_repo(id).await.unwrap();
+    let owner_doing = owner
+        .list_work(id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == card.id)
+        .unwrap();
+    assert_eq!(owner_doing.status, WorkStatus::Doing);
+    // Concurrent moves from the same synced revision converge deterministically on both peers.
+    Box::pin(owner.change_work(
+        id,
+        WorkChange::Move {
+            id: card.id.clone(),
+            revision: owner_doing.revision.clone(),
+            status: WorkStatus::Done,
+        },
+    ))
+    .await
+    .unwrap();
+    Box::pin(peer.change_work(
+        id,
+        WorkChange::Move {
+            id: card.id.clone(),
+            revision: owner_doing.revision.clone(),
+            status: WorkStatus::Todo,
+        },
+    ))
+    .await
+    .unwrap();
+    let owner_local_rev = owner
+        .list_work(id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == card.id)
+        .unwrap()
+        .revision;
+    let peer_local_rev = peer
+        .list_work(id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == card.id)
+        .unwrap()
+        .revision;
+    peer.sync_p2p_repo(id).await.unwrap();
+    owner.fetch_repo(id).await.unwrap();
+    peer.fetch_repo(id).await.unwrap();
+    let owner_conv = owner
+        .list_work(id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == card.id)
+        .unwrap();
+    let peer_conv = peer
+        .list_work(id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == card.id)
+        .unwrap();
+    assert_eq!(owner_conv.revision, peer_conv.revision);
+    assert_eq!(owner_conv.status, peer_conv.status);
+    let losing_rev = if owner_conv.revision == owner_local_rev {
+        peer_local_rev
+    } else {
+        owner_local_rev
+    };
+    let next_status = if owner_conv.status == WorkStatus::Done {
+        WorkStatus::Todo
+    } else {
+        WorkStatus::Done
+    };
+    assert!(Box::pin(owner.change_work(
+        id,
+        WorkChange::Move {
+            id: card.id.clone(),
+            revision: losing_rev,
+            status: next_status,
+        },
+    ))
+    .await
+    .is_err());
+    Box::pin(owner.change_work(
+        id,
+        WorkChange::Move {
+            id: card.id.clone(),
+            revision: owner_conv.revision.clone(),
+            status: next_status,
+        },
+    ))
+    .await
+    .unwrap();
+    peer.fetch_repo(id).await.unwrap();
+    assert_eq!(
+        peer.list_work(id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == card.id)
+            .unwrap()
+            .status,
+        next_status
+    );
+    Box::pin(owner.set_member_role(id, &user, Role::Moderator))
+        .await
+        .unwrap();
+    peer.fetch_repo(id).await.unwrap();
+    Box::pin(peer.set_message_mark(id, "genel", review, "resolved", true))
+        .await
+        .unwrap();
+    peer.sync_p2p_repo(id).await.unwrap();
+    owner.fetch_repo(id).await.unwrap();
+    assert!(owner
+        .read_channel_messages(id, None)
+        .await
+        .unwrap()
+        .iter()
+        .any(|m| m.message_id == *review && m.marks.resolved));
+    Box::pin(owner.set_member_role(id, &user, Role::ReadOnly))
+        .await
+        .unwrap();
+    peer.fetch_repo(id).await.unwrap();
+    assert!(
+        Box::pin(peer.set_message_mark(id, "genel", review, "resolved", false))
+            .await
+            .is_err()
+    );
+    let mut personal = draft.clone();
+    personal.member = Some(user.clone());
+    personal.label = None;
+    Box::pin(owner.change_work(id, create(personal)))
+        .await
+        .unwrap();
+    peer.fetch_repo(id).await.unwrap();
+    assert_eq!(peer.list_work(id).await.unwrap().len(), 2);
+    assert!(Box::pin(peer.change_work(id, create(draft))).await.is_err());
+    assert!(peer
+        .switch_branch(id, "main", &head, "denied", None)
+        .await
+        .is_err());
+    owner.shutdown_p2p().await.unwrap();
+    peer.shutdown_p2p().await.unwrap();
 }

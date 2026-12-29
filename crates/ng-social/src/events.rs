@@ -46,6 +46,80 @@ pub enum SocialEventKind {
         body: String,
         status: ReviewStatus,
     },
+    ChatVisibility {
+        target: [u8; 32],
+        generation: u64,
+        hidden: bool,
+    },
+    TaskLabels {
+        revision: u64,
+        change: TaskLabelChange,
+    },
+    ChatChannels {
+        revision: u64,
+        channels: Vec<ChatChannelChange>,
+    },
+}
+
+impl SocialEventKind {
+    pub fn object_type(&self) -> ObjectType {
+        match self {
+            Self::ChatVisibility { .. } => ObjectType::ChatModeration,
+            Self::TaskLabels { .. } => ObjectType::ProjectTaskLabels,
+            Self::ChatChannels { .. } => ObjectType::ProjectChatChannels,
+            _ => ObjectType::SocialEvent,
+        }
+    }
+}
+
+pub fn role_allows_event(role: ng_crypto::Role, object_type: ObjectType) -> bool {
+    match object_type {
+        ObjectType::SocialEvent => role.can_write(),
+        ObjectType::ChatModeration | ObjectType::ProjectChatChannels => role.can_moderate(),
+        ObjectType::ProjectTaskLabels => role == ng_crypto::Role::Admin,
+        _ => false,
+    }
+}
+
+/// A channel update uses the original message routing key, even after a rename.
+/// At positive revisions only (name = None, archived = false) reopens an
+/// archive. Named updates cannot reopen it. Revision zero is an invite snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatChannelChange {
+    pub id: String,
+    pub name: Option<String>,
+    pub archived: bool,
+}
+
+/// Work assignments are project metadata and carry no membership permissions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskLabel {
+    pub id: Uuid,
+    pub name: String,
+    pub members: std::collections::BTreeSet<[u8; 32]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskLabelChange {
+    Create {
+        id: Uuid,
+        name: String,
+    },
+    Rename {
+        id: Uuid,
+        name: String,
+    },
+    Delete {
+        id: Uuid,
+    },
+    Assign {
+        id: Uuid,
+        member: [u8; 32],
+        assigned: bool,
+    },
+    Carry {
+        labels: Vec<TaskLabel>,
+    },
 }
 
 /// Plaintext social event payload sealed inside a [`SignedSocialEvent`].
@@ -69,6 +143,19 @@ pub struct SignedSocialEvent {
 }
 
 impl SignedSocialEvent {
+    pub fn has_valid_aad(&self) -> bool {
+        let aad = self.encrypted_payload.aad;
+        matches!(
+            aad.object_type,
+            ObjectType::SocialEvent
+                | ObjectType::ChatModeration
+                | ObjectType::ProjectTaskLabels
+                | ObjectType::ProjectChatChannels
+        ) && aad.protocol_version == PROTOCOL_VERSION
+            && aad.repo_id == self.repo_id
+            && aad.epoch == self.epoch
+    }
+
     /// Compute the canonical BLAKE3 event hash committing to all canonical fields and signature.
     pub fn event_hash(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
@@ -109,7 +196,7 @@ pub fn create_signed_event(
         protocol_version: PROTOCOL_VERSION,
         repo_id,
         epoch: key.epoch,
-        object_type: ObjectType::SocialEvent,
+        object_type: payload.kind.object_type(),
     };
     let enc_key = Zeroizing::new(key.social_enc_key());
     let encrypted_payload = seal_envelope(&enc_key, aad, &plaintext)?;
@@ -167,13 +254,8 @@ pub fn verify_and_decrypt_event(
         return Err(SocialError::BrokenChain);
     }
 
-    let expected_aad = AadContext {
-        protocol_version: PROTOCOL_VERSION,
-        repo_id: event.repo_id,
-        epoch: event.epoch,
-        object_type: ObjectType::SocialEvent,
-    };
-    if event.encrypted_payload.aad != expected_aad {
+    let expected_aad = event.encrypted_payload.aad;
+    if !event.has_valid_aad() {
         return Err(SocialError::Crypto(CryptoError::AuthenticationFailed));
     }
 
@@ -197,6 +279,9 @@ pub fn verify_and_decrypt_event(
     )?);
     let payload = postcard::from_bytes::<SocialEventPayload>(&plaintext)
         .map_err(|e| SocialError::Serialization(e.to_string()))?;
+    if payload.kind.object_type() != expected_aad.object_type {
+        return Err(SocialError::Crypto(CryptoError::AuthenticationFailed));
+    }
     Ok(Some(payload))
 }
 

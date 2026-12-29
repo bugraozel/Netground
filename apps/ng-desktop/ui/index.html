@@ -7,32 +7,33 @@
     <link rel="stylesheet" href="./styles/tokens.css" />
     <link rel="stylesheet" href="./styles/layout.css" />
     <link rel="stylesheet" href="./styles/components.css" />
+    <link rel="stylesheet" href="./styles/workspace.css" />
   </head>
   <body>
     <div id="app-shell" class="app-shell">
       <nav
         id="workspace-rail"
         class="workspace-rail"
-        aria-label="Çalışma Alanları"
+        aria-label="Çalışma Alanları" data-i18n-aria="Çalışma Alanları"
       ></nav>
 
       <nav
         id="nav-sidebar"
         class="nav-sidebar"
-        aria-label="Projeler ve ekip kanalları"
+        aria-label="Projeler ve ekip kanalları" data-i18n-aria="Projeler ve ekip kanalları"
       ></nav>
 
       <main
         id="main-workspace"
         class="main-workspace"
-        aria-label="Ana Çalışma Alanı"
+        aria-label="Ana Çalışma Alanı" data-i18n-aria="Ana Çalışma Alanı"
       >
         <header id="workspace-topbar" class="workspace-topbar"></header>
         <div
           id="sync-progress-bar"
           class="sync-progress-bar"
           role="progressbar"
-          aria-label="Eşitleme durumu"
+          aria-label="Eşitleme durumu" data-i18n-aria="Eşitleme durumu"
           hidden
         ></div>
         <section id="workspace-content" class="workspace-content"></section>
@@ -41,7 +42,7 @@
       <aside
         id="context-inspector"
         class="context-inspector"
-        aria-label="Proje ayrıntıları"
+        aria-label="Proje ayrıntıları" data-i18n-aria="Proje ayrıntıları"
         hidden
       ></aside>
     </div>
@@ -51,7 +52,7 @@
       class="modal-backdrop command-palette-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Hızlı arama"
+      aria-label="Hızlı arama" data-i18n-aria="Hızlı arama"
       hidden
     ></div>
 
@@ -60,7 +61,7 @@
       class="modal-backdrop approval-modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="MCP Onay İsteği"
+      aria-label="MCP Onay İsteği" data-i18n-aria="MCP Onay İsteği"
       hidden
     ></div>
 

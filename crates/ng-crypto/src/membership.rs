@@ -27,6 +27,17 @@ pub enum Role {
     Admin,
     Member,
     ReadOnly,
+    Moderator,
+}
+
+impl Role {
+    pub fn can_write(self) -> bool {
+        self != Self::ReadOnly
+    }
+
+    pub fn can_moderate(self) -> bool {
+        matches!(self, Self::Admin | Self::Moderator)
+    }
 }
 
 /// Public member record authorized for a repository epoch.

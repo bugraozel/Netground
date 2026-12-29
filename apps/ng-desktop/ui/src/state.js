@@ -1,3 +1,4 @@
+import { normalizeLanguage, setLanguage } from "./i18n.js";
 /**
  * Lightweight reactive UI state store for Netground desktop.
  */
@@ -67,6 +68,7 @@ export const DEFAULT_STATE = Object.freeze({
   messages: [],
   channelLoadStatus: "idle",
   members: [],
+  taskLabels: [],
 
   // Backup Vault, MCP & AI state
   snapshots: [],
@@ -112,6 +114,7 @@ export function createStore(initialState = {}) {
     channels: Array.isArray(initialState.channels) ? [...initialState.channels] : [],
     messages: Array.isArray(initialState.messages) ? [...initialState.messages] : [],
     members: Array.isArray(initialState.members) ? [...initialState.members] : [],
+    taskLabels: Array.isArray(initialState.taskLabels) ? [...initialState.taskLabels] : [],
     snapshots: Array.isArray(initialState.snapshots) ? [...initialState.snapshots] : [],
     p2pEquivocations: Array.isArray(initialState.p2pEquivocations)
       ? [...initialState.p2pEquivocations]
@@ -210,6 +213,7 @@ export function createStore(initialState = {}) {
       messages: [],
       channelLoadStatus: "idle",
       members: [],
+      taskLabels: [],
       snapshots: [],
       aiChangeSummary: null,
       p2pStatus: null,
@@ -260,22 +264,48 @@ export function createStore(initialState = {}) {
 
 /** Shared singleton store used across desktop views. */
 export const store = createStore({
+  language: normalizeLanguage(readPreference("netground.language")),
+  theme: ["light", "dark"].includes(readPreference("netground.theme"))
+    ? readPreference("netground.theme") : "system",
   uiMode: readPreference(UI_MODE_STORAGE_KEY) === "expert" ? "expert" : "simple",
+  profileUsername: readPreference("netground.username") ?? "",
   profileName: readPreference(PROFILE_NAME_KEY) ?? "",
   inspectorOpen: readPreference(INSPECTOR_KEY) === "true",
 });
 
+setLanguage(store.getState().language);
 store.subscribe((next, previous) => {
+  if (next.language !== previous.language) {
+    setLanguage(next.language);
+    savePreference("netground.language", next.language);
+  }
   if (next.activeRepoId && next.activeRepoId !== previous.activeRepoId) {
     savePreference(ACTIVE_PROJECT_KEY, next.activeRepoId);
   }
   if (next.uiMode !== previous.uiMode) {
     savePreference(UI_MODE_STORAGE_KEY, next.uiMode);
   }
+  if (next.profileUsername !== previous.profileUsername) {
+    savePreference("netground.username", next.profileUsername);
+  }
   if (next.profileName !== previous.profileName) {
     savePreference(PROFILE_NAME_KEY, next.profileName);
   }
   if (next.inspectorOpen !== previous.inspectorOpen) {
     savePreference(INSPECTOR_KEY, String(next.inspectorOpen));
+  }
+});
+
+const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme === "system"
+    ? (systemDark.matches ? "dark" : "light") : theme;
+}
+applyTheme(store.getState().theme);
+systemDark.addEventListener("change", () => applyTheme(store.getState().theme));
+store.subscribe((next, previous) => {
+  if (next.theme !== previous.theme) {
+    savePreference("netground.theme", next.theme);
+    applyTheme(next.theme);
   }
 });

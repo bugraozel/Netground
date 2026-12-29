@@ -456,6 +456,7 @@ fn ui_shell_has_required_landmarks_tokens_and_core_modules() {
         "./styles/tokens.css",
         "./styles/layout.css",
         "./styles/components.css",
+        "./styles/workspace.css",
         "./src/main.js",
     ] {
         assert!(
@@ -467,8 +468,8 @@ fn ui_shell_has_required_landmarks_tokens_and_core_modules() {
     let tokens_css = fs::read_to_string(root.join("styles/tokens.css")).unwrap();
     let tokens_upper = tokens_css.to_ascii_uppercase();
     for color in [
-        "#090B0E", "#0E1014", "#12151C", "#161920", "#262C3A", "#22C55E", "#3B82F6", "#F59E0B",
-        "#EF4444",
+        "#090B0E", "#171B23", "#12151C", "#1D2330", "#262C3A", "#22C55E", "#79B4FF", "#F59E0B",
+        "#FF8585",
     ] {
         assert!(
             tokens_upper.contains(color),
@@ -506,6 +507,7 @@ fn ui_shell_has_required_landmarks_tokens_and_core_modules() {
         "list_channels",
         "read_channel_messages",
         "send_channel_message",
+        "set_chat_message_hidden",
         "send_commit_ping",
         "send_review_comment",
         "list_repo_members",
@@ -518,7 +520,12 @@ fn ui_shell_has_required_landmarks_tokens_and_core_modules() {
         "restore_cold_backup",
         "update_repo_policy",
         "invite_member",
+        "transfer_admin",
+        "leave_request",
+        "accept_leave",
         "set_member_role",
+        "list_task_labels",
+        "update_task_labels",
         "revoke_member",
         "get_mcp_config",
         "list_mcp_grants",
@@ -592,6 +599,8 @@ fn ui_views_and_entrypoint_exist_and_are_wired() {
     let root = ui_root();
 
     let required_ui_files = [
+        "src/views/settings_view.js",
+        "src/identity.js",
         "src/views/sidebar.js",
         "src/views/code_view.js",
         "src/views/chat_view.js",
@@ -610,13 +619,12 @@ fn ui_views_and_entrypoint_exist_and_are_wired() {
 
     let main_js = fs::read_to_string(root.join("src/main.js")).unwrap();
     for import_ref in [
+        "./views/settings_view.js",
+        "./identity.js",
         "./views/sidebar.js",
         "./views/code_view.js",
         "./views/chat_view.js",
         "./views/inspector.js",
-        "./views/vault_security_view.js",
-        "./views/mcp_ai_view.js",
-        "./views/p2p_view.js",
         "./views/time_machine_view.js",
         "./approval_modal.js",
         "./command_palette.js",
@@ -631,6 +639,10 @@ fn ui_views_and_entrypoint_exist_and_are_wired() {
         );
     }
 
+    let settings = include_str!("../ui/src/views/settings_view.js");
+    for view in ["vault_security_view", "mcp_ai_view", "p2p_view"] {
+        assert!(settings.contains(&format!("./{view}.js")));
+    }
     for event_ref in ["APPROVAL_REQUESTED", "REPO_SIGNAL", "listPendingApprovals"] {
         assert!(
             main_js.contains(event_ref),
@@ -729,7 +741,8 @@ fn repo_subitem_navigation_loads_p2p_and_time_machine_data() {
     let select_action = &main_js[select_start..select_end];
 
     assert!(
-        select_action.contains("await loadP2pHubData(repoId)"),
+        select_action.contains("await actions.onSettings(mode)")
+            && main_js.contains("await loadP2pHubData(current.activeRepoId)"),
         "selecting a repo's P2P item must load that repo's hub data"
     );
     assert!(
@@ -1219,8 +1232,8 @@ fn bridge_commands_match_tauri_commands_and_handler_registration() {
     let bridge_cmds: BTreeSet<String> = key_to_cmd.values().cloned().collect();
     assert_eq!(
         bridge_cmds.len(),
-        61,
-        "expected 61 canonical bridge commands"
+        74,
+        "expected 74 canonical bridge commands"
     );
 
     let invoked_cmds: BTreeSet<String> = bridge_args.keys().cloned().collect();
@@ -1332,7 +1345,7 @@ fn selected_project_can_be_restored_after_overview_refresh() {
 fn first_run_offers_local_setup_and_real_project_paths() {
     let main = include_str!("../ui/src/main.js");
     let p2p = include_str!("../ui/src/views/p2p_view.js");
-    assert!(main.contains("onboard-profile-name"));
+    assert!(include_str!("../ui/src/identity.js").contains("onboard-profile-name"));
     assert!(main.contains("await actions.onInitIdentityP2p()"));
     assert!(main.contains("buildProjectPicker(state, actions"));
     for label in ["Proje oluştur", "Projeye katıl", "Mevcut projeyi aç"] {
@@ -1351,4 +1364,47 @@ fn member_admission_exposes_verification_step_and_preserves_failed_input() {
     let admission = admission.split("async onRevokeMember(").next().unwrap();
     assert!(admission.contains("return false;"));
     assert!(admission.contains("return true;"));
+}
+
+#[test]
+fn workspace_groups_and_theme_are_always_available() {
+    let nav = include_str!("../ui/src/views/sidebar.js");
+    for text in [
+        "Sohbet ve ekip",
+        "Çalışma alanı",
+        "Proje yönetimi",
+        "Proje ayarları",
+        "Profilimi düzenle",
+    ] {
+        assert!(nav.contains(text), "missing {text}");
+    }
+    assert!(include_str!("../ui/src/state.js").contains("netground.theme"));
+    assert!(include_str!("../ui/styles/tokens.css").contains("data-theme"));
+}
+
+#[test]
+fn roster_excludes_verification_material_and_settings_keep_it_available() {
+    let inspector = include_str!("../ui/src/views/inspector.js");
+    let roster = inspector
+        .split("function buildMembersInspector")
+        .nth(1)
+        .unwrap()
+        .split("function buildCryptoProofInspector")
+        .next()
+        .unwrap();
+    for secret in ["safety_number", "buildProfileExchange", "device_id"] {
+        assert!(!roster.contains(secret));
+    }
+    let settings = include_str!("../ui/src/views/settings_view.js");
+    for item in [
+        "Kullanıcı ayarları",
+        "Proje ayarları",
+        "Ayarlarda ara",
+        "buildProfileExchange",
+        "Gelişmiş",
+        "Üyeler ve roller",
+        "Görev etiketleri",
+    ] {
+        assert!(settings.contains(item), "{item}");
+    }
 }

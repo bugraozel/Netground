@@ -609,10 +609,7 @@ pub(crate) fn verify_and_decrypt_manifest_for_epoch(
                 "manifest author is not an active member in manifest epoch".into(),
             ))
         })?;
-    if !matches!(
-        member.role,
-        ng_crypto::Role::Admin | ng_crypto::Role::Member
-    ) {
+    if !member.role.can_write() {
         return Err(CoreError::Crypto(
             ng_crypto::CryptoError::InvalidTransition(
                 "manifest author must have Admin or Member role".into(),
@@ -652,13 +649,10 @@ pub(crate) fn verify_and_decrypt_event_for_epoch(
                 "social event author is not an active member in event epoch".into(),
             ))
         })?;
-    if !matches!(
-        member.role,
-        ng_crypto::Role::Admin | ng_crypto::Role::Member
-    ) {
+    if !ng_social::role_allows_event(member.role, event.encrypted_payload.aad.object_type) {
         return Err(CoreError::Crypto(
             ng_crypto::CryptoError::InvalidTransition(
-                "social event author must have Admin or Member role".into(),
+                "social event author lacks the required role".into(),
             ),
         ));
     }

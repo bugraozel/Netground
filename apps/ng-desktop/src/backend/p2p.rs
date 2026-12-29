@@ -287,6 +287,9 @@ impl DesktopBackend {
                 .find(|ticket| ticket.addr.id.to_string() == node_id)
                 .ok_or_else(|| invalid("unknown peer"))?
         } else {
+            client
+                .prepare_project_ticket(&self.resolve_repo_path(id)?)
+                .await?;
             client.node.wait_for_relay().await;
             client.node.ticket(Some(id)).await?
         };
@@ -563,14 +566,44 @@ impl DesktopBackend {
         })
     }
 
+    async fn require_p2p_chat_moderation(
+        &self,
+        client: &ng_p2p::P2pClient,
+        repo_id: Uuid,
+    ) -> Result<(), DesktopBackendError> {
+        for peer in self.peers(repo_id)? {
+            if !matches!(client.node.supports_chat_moderation(&peer).await, Ok(true)) {
+                return Err(DesktopBackendError::InvalidArgument(
+                    "Sohbet moderasyonu için bağlı eşlerin güncel ve çevrimiçi olması gerekiyor."
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn send_p2p_event(
         &self,
         path: &Path,
         kind: SocialEventKind,
     ) -> Result<u64, DesktopBackendError> {
         let client = self.p2p_client().await?;
-        let seq = client.send_social_event(path, kind, None).await?;
         let state = load_repo_state(path)?;
+        if matches!(kind, SocialEventKind::ChatVisibility { .. }) {
+            self.require_p2p_chat_moderation(&client, state.repo_id)
+                .await?;
+        }
+        if matches!(kind, SocialEventKind::ChatChannels { .. }) {
+            for peer in self.peers(state.repo_id)? {
+                if !matches!(client.node.supports_chat_channels(&peer).await, Ok(true)) {
+                    return Err(DesktopBackendError::InvalidArgument(
+                        "Kanal yönetimi için bağlı eşlerin güncel ve çevrimiçi olması gerekiyor."
+                            .into(),
+                    ));
+                }
+            }
+        }
+        let seq = client.send_social_event(path, kind, None).await?;
         let _ = client
             .node
             .broadcast_announcement(GossipAnnouncement::Updated {
@@ -665,6 +698,19 @@ impl DesktopBackend {
             .await?)
     }
 
+    pub(super) async fn transfer_p2p_admin(
+        &self,
+        path: &Path,
+        target: [u8; 32],
+        expected: u64,
+    ) -> Result<u64, DesktopBackendError> {
+        let _guard = self.p2p.operations.lock().await;
+        let state = load_repo_state(path)?;
+        let client = self.p2p_client().await?;
+        self.exchange_with_peers(&client, &state, false).await?;
+        Ok(client.transfer_admin(path, target, expected).await?)
+    }
+
     pub(super) async fn set_p2p_member_role(
         &self,
         path: &Path,
@@ -675,6 +721,10 @@ impl DesktopBackend {
         let state = load_repo_state(path)?;
         let client = self.p2p_client().await?;
         self.exchange_with_peers(&client, &state, false).await?;
+        if role == Role::Moderator {
+            self.require_p2p_chat_moderation(&client, state.repo_id)
+                .await?;
+        }
         Ok(client.set_member_role(path, target, role).await?)
     }
 

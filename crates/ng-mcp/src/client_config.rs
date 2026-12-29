@@ -47,7 +47,7 @@ impl McpClientKind {
         match self {
             Self::Claude => "~/.claude.json",
             Self::Codex => "~/.codex/config.toml",
-            Self::Antigravity => "~/.gemini/antigravity/mcp_config.json",
+            Self::Antigravity => "~/.gemini/config/mcp_config.json",
             Self::Generic => "mcp_config.json",
         }
     }
@@ -292,7 +292,7 @@ mod tests {
             (
                 McpClientKind::Antigravity,
                 "antigravity",
-                "~/.gemini/antigravity/mcp_config.json",
+                "~/.gemini/config/mcp_config.json",
             ),
             (McpClientKind::Generic, "generic", "mcp_config.json"),
         ];

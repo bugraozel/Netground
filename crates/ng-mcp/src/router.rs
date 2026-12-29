@@ -61,8 +61,8 @@ pub struct McpResourceTemplate {
 ///
 /// `McpRouter` enforces deny-by-default per-agent/per-repo policy checks BEFORE looking up
 /// repository paths on disk, records an AEAD-encrypted [`AuditEntry`] for every tool and resource
-/// call (failing closed if auditing fails), and invokes its own `approval_gate` unconditionally
-/// once per `WriteGuarded` tool — even when `repo.policy.strict_human_presence == false`.
+/// call (failing closed if auditing fails). Writes require approval with guarded access or
+/// strict project policy. A full project grant skips the prompt when the project permits it.
 ///
 /// To guarantee human approval is requested **exactly once** per guarded action and never
 /// double-prompted when `strict_human_presence == true`, the internal [`NetgroundClient`] is
@@ -188,7 +188,7 @@ impl<T: SyncTransport> McpRouter<T> {
             },
             McpToolDescriptor {
                 name: "netground_commit_and_push",
-                description: "Optionally commit local changes, encrypt, PQC-sign, push, and send an optional ping (requires live human approval).",
+                description: "Optionally commit local changes, encrypt, PQC-sign, push, and send an optional ping. Human approval depends on the project grant and policy.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -207,7 +207,7 @@ impl<T: SyncTransport> McpRouter<T> {
             },
             McpToolDescriptor {
                 name: "netground_send_ping",
-                description: "Send an encrypted team commit ping or chat note (requires live human approval).",
+                description: "Send an encrypted team commit ping or chat note. Human approval depends on the project grant and policy.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -221,7 +221,7 @@ impl<T: SyncTransport> McpRouter<T> {
             },
             McpToolDescriptor {
                 name: "netground_backup_create",
-                description: "Create an encrypted server backup snapshot pointer (requires live human approval).",
+                description: "Create an encrypted server backup snapshot pointer. Human approval depends on the project grant and policy.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -260,7 +260,7 @@ impl<T: SyncTransport> McpRouter<T> {
             .client
             .list_repos()?
             .into_iter()
-            .filter(|entry| granted.contains(&entry.repo_id))
+            .filter(|entry| granted.contains(&entry.repo_id) && entry.verified_state().is_ok())
             .collect();
         repos.sort_by_key(|entry| entry.repo_id);
 
@@ -1001,8 +1001,8 @@ impl<T: SyncTransport> McpRouter<T> {
         action: &str,
         args: Value,
     ) -> Result<Value, McpError> {
-        let repo_id = self
-            .authorize_repo_tool(
+        let (repo_id, tier) = self
+            .authorize_repo_tool_access(
                 audit_agent,
                 agent_id,
                 action,
@@ -1070,7 +1070,15 @@ impl<T: SyncTransport> McpRouter<T> {
             repo_name: repo_name.clone(),
             message: approval_summary,
         };
-        self.require_human_approval(audit_agent, repo_id, action, &repo_name, &approval_action)
+        let decision = self
+            .authorize_project_write(
+                audit_agent,
+                action,
+                tier,
+                &entry,
+                &repo_name,
+                &approval_action,
+            )
             .await?;
 
         let mut committed_oid: Option<String> = None;
@@ -1134,7 +1142,7 @@ impl<T: SyncTransport> McpRouter<T> {
                     Some(repo_id),
                     action,
                     RequiredTier::WriteGuarded,
-                    AuditDecision::Approved,
+                    decision,
                     detail,
                     val,
                 )
@@ -1166,8 +1174,8 @@ impl<T: SyncTransport> McpRouter<T> {
         action: &str,
         args: Value,
     ) -> Result<Value, McpError> {
-        let repo_id = self
-            .authorize_repo_tool(
+        let (repo_id, tier) = self
+            .authorize_repo_tool_access(
                 audit_agent,
                 agent_id,
                 action,
@@ -1225,7 +1233,15 @@ impl<T: SyncTransport> McpRouter<T> {
             repo_name: repo_name.clone(),
             preview: preview.clone(),
         };
-        self.require_human_approval(audit_agent, repo_id, action, &repo_name, &approval_action)
+        let decision = self
+            .authorize_project_write(
+                audit_agent,
+                action,
+                tier,
+                &entry,
+                &repo_name,
+                &approval_action,
+            )
             .await?;
 
         match self
@@ -1239,7 +1255,7 @@ impl<T: SyncTransport> McpRouter<T> {
                     Some(repo_id),
                     action,
                     RequiredTier::WriteGuarded,
-                    AuditDecision::Approved,
+                    decision,
                     format!("sent ping seq={seq} to '{repo_name}': \"{preview}\""),
                     json!({
                         "repo_id": repo_id,
@@ -1273,8 +1289,8 @@ impl<T: SyncTransport> McpRouter<T> {
         action: &str,
         args: Value,
     ) -> Result<Value, McpError> {
-        let repo_id = self
-            .authorize_repo_tool(
+        let (repo_id, tier) = self
+            .authorize_repo_tool_access(
                 audit_agent,
                 agent_id,
                 action,
@@ -1330,7 +1346,15 @@ impl<T: SyncTransport> McpRouter<T> {
             repo_name: repo_name.clone(),
             label: parsed.label.clone(),
         };
-        self.require_human_approval(audit_agent, repo_id, action, &repo_name, &approval_action)
+        let decision = self
+            .authorize_project_write(
+                audit_agent,
+                action,
+                tier,
+                &entry,
+                &repo_name,
+                &approval_action,
+            )
             .await?;
 
         let effective_label = parsed
@@ -1347,7 +1371,7 @@ impl<T: SyncTransport> McpRouter<T> {
                     Some(repo_id),
                     action,
                     RequiredTier::WriteGuarded,
-                    AuditDecision::Approved,
+                    decision,
                     format!(
                         "created snapshot {} for '{repo_name}' (label=\"{}\")",
                         rec.snapshot_id,
@@ -1381,18 +1405,42 @@ impl<T: SyncTransport> McpRouter<T> {
         }
     }
 
-    /// Always invoke `self.approval_gate` unconditionally for `WriteGuarded` tools,
-    /// independent of `repo.policy.strict_human_presence`.
-    async fn require_human_approval(
+    async fn authorize_project_write(
         &self,
         audit_agent: &str,
-        repo_id: Uuid,
         action: &str,
+        tier: AgentTier,
+        entry: &RepoRegistryEntry,
         repo_name: &str,
         approval_action: &ApprovalAction,
-    ) -> Result<(), McpError> {
+    ) -> Result<AuditDecision, McpError> {
+        let repo_id = entry.repo_id;
+        if tier == AgentTier::ProjectFull {
+            match self.client.repo_info(&entry.local_path) {
+                Ok(info) if !info.policy.strict_human_presence => {
+                    return Ok(AuditDecision::Allowed)
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let err = McpError::Core(err);
+                    let detail = err.to_string();
+                    return self
+                        .finish_err(
+                            audit_agent,
+                            Some(repo_id),
+                            action,
+                            RequiredTier::WriteGuarded,
+                            AuditDecision::Failed,
+                            detail,
+                            err,
+                        )
+                        .await;
+                }
+            }
+        }
+
         match self.approval_gate.request_approval(approval_action).await {
-            Ok(true) => Ok(()),
+            Ok(true) => Ok(AuditDecision::Approved),
             Ok(false) => {
                 self.finish_err(
                     audit_agent,
@@ -1430,6 +1478,19 @@ impl<T: SyncTransport> McpRouter<T> {
         required: RequiredTier,
         args: &Value,
     ) -> Result<Uuid, McpError> {
+        self.authorize_repo_tool_access(audit_agent, agent_id, action, required, args)
+            .await
+            .map(|(repo_id, _)| repo_id)
+    }
+
+    async fn authorize_repo_tool_access(
+        &self,
+        audit_agent: &str,
+        agent_id: &str,
+        action: &str,
+        required: RequiredTier,
+        args: &Value,
+    ) -> Result<(Uuid, AgentTier), McpError> {
         let repo_id = match extract_repo_id(args) {
             Ok(id) => id,
             Err(err) => {
@@ -1447,9 +1508,10 @@ impl<T: SyncTransport> McpRouter<T> {
                     .await;
             }
         };
-        self.authorize_then_audit(audit_agent, agent_id, repo_id, action, required)
+        let tier = self
+            .authorize_then_audit(audit_agent, agent_id, repo_id, action, required)
             .await?;
-        Ok(repo_id)
+        Ok((repo_id, tier))
     }
 
     async fn authorize_then_audit(
@@ -1500,7 +1562,7 @@ impl<T: SyncTransport> McpRouter<T> {
             .client
             .list_repos()?
             .into_iter()
-            .filter(|entry| grants.contains_key(&entry.repo_id))
+            .filter(|entry| grants.contains_key(&entry.repo_id) && entry.verified_state().is_ok())
             .collect();
         repos.sort_by_key(|entry| entry.repo_id);
 
@@ -1565,10 +1627,33 @@ impl<T: SyncTransport> McpRouter<T> {
     ) -> Result<(String, Value), McpError> {
         let entry = self.find_repo_entry(repo_id)?;
         let repo_name = self.resolve_repo_name(&entry);
-        let items = self.client.read_feed(&entry.local_path).await?;
-        let total_events = items.len();
+        let mut items = self.client.read_feed(&entry.local_path).await?;
+        ng_core::chat::project(&mut items);
+        let visibility = ng_core::chat_visibility(&items);
+        let shown: Vec<_> = items
+            .iter()
+            .filter(|item| {
+                !matches!(
+                    item.payload.kind,
+                    SocialEventKind::ChatVisibility { .. }
+                        | SocialEventKind::TaskLabels { .. }
+                        | SocialEventKind::ChatChannels { .. }
+                )
+            })
+            .collect();
+        let total_events = shown.len();
         let start = total_events.saturating_sub(limit);
-        let events: Vec<Value> = items[start..].iter().map(feed_item_json).collect();
+        let events: Vec<Value> = shown[start..]
+            .iter()
+            .map(|item| {
+                feed_item_json(
+                    item,
+                    visibility
+                        .get(&item.event_hash)
+                        .is_some_and(|change| change.hidden),
+                )
+            })
+            .collect();
         Ok((
             repo_name.clone(),
             json!({
@@ -1585,6 +1670,7 @@ impl<T: SyncTransport> McpRouter<T> {
             .list_repos()?
             .into_iter()
             .find(|entry| entry.repo_id == repo_id)
+            .filter(|entry| entry.verified_state().is_ok())
             .ok_or_else(|| McpError::RepoNotFound(repo_id.to_string()))
     }
 
@@ -1905,7 +1991,7 @@ fn policy_json(policy: &RepoPolicy) -> Value {
     })
 }
 
-fn feed_item_json(item: &DecryptedFeedItem) -> Value {
+fn feed_item_json(item: &DecryptedFeedItem, hidden: bool) -> Value {
     let kind = match &item.payload.kind {
         SocialEventKind::CommitPing {
             message,
@@ -1919,11 +2005,20 @@ fn feed_item_json(item: &DecryptedFeedItem) -> Value {
             "changed_files_count": changed_files_count,
             "mentions": mentions,
         }),
+        SocialEventKind::ChatNote { .. } if hidden => json!({
+            "type": "chat_note",
+            "hidden": true,
+        }),
         SocialEventKind::ChatNote { message, mentions } => json!({
             "type": "chat_note",
             "message": message,
             "mentions": mentions,
         }),
+        SocialEventKind::ChatVisibility { .. }
+        | SocialEventKind::TaskLabels { .. }
+        | SocialEventKind::ChatChannels { .. } => {
+            json!({ "type": "chat_visibility" })
+        }
         SocialEventKind::ReviewComment {
             commit_oid,
             file_path,

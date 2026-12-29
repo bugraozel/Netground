@@ -23,6 +23,15 @@ use uuid::Uuid;
 
 type Refs = BTreeMap<String, String>;
 
+/// Keep the role at publication alongside the verified stream heads. When the
+/// current admin has not published yet, prefer the latest admin-signed head.
+/// A later write by a demoted member never inherits the earlier admin role.
+#[derive(Default)]
+struct ImportedRefs {
+    all: Refs,
+    admins: BTreeMap<String, (bool, u64)>,
+}
+
 impl StreamId {
     pub fn remote_prefix(&self) -> String {
         format!(
@@ -215,7 +224,7 @@ impl P2pClient {
         s.sync_mode = RepoSyncMode::P2p;
         check_ticket(t, &s)?;
         let refs = self.materialize(p, &mut s).await?;
-        checkout_admin(p, &s, &refs)?;
+        checkout_admin(p, &refs)?;
         self.register(p, &s)?;
         let registry = PeerRegistry(self.local.base_dir().to_owned());
         let mut peers = registry.load()?;
@@ -244,7 +253,7 @@ impl P2pClient {
         }
         Ok(heads)
     }
-    async fn materialize(&self, p: &Path, s: &mut LocalRepoState) -> P2pResult<Refs> {
+    async fn materialize(&self, p: &Path, s: &mut LocalRepoState) -> P2pResult<ImportedRefs> {
         let refs = Self::import_records(self.node.store(), p, s, &self.keys(s)?.0).await?;
         let _ = self.sync_member_profiles(p, s).await;
         Ok(refs)
@@ -254,8 +263,8 @@ impl P2pClient {
         p: &Path,
         s: &mut LocalRepoState,
         keys: &HashMap<u64, ng_crypto::VcsEpochKey>,
-    ) -> P2pResult<Refs> {
-        let mut result = Refs::new();
+    ) -> P2pResult<ImportedRefs> {
+        let mut result = ImportedRefs::default();
         let floor = base(&s.epochs);
         import_p2p_bundle(p, &[], &Refs::new())?;
         for (stream, m) in Self::heads(store, s).await? {
@@ -297,16 +306,28 @@ impl P2pClient {
                 import_p2p_bundle(p, &raw, &Refs::new())?;
             }
             import_p2p_bundle(p, &[], &refs)?;
-            result.extend(refs);
-            if s.current_epoch()?.member_role(&stream.author_pubkey_hash) == Some(Role::Admin) {
+            for (name, oid) in refs {
+                if epoch.member_role(&stream.author_pubkey_hash) == Some(Role::Admin) {
+                    let active = s.current_epoch()?.member_role(&stream.author_pubkey_hash)
+                        == Some(Role::Admin);
+                    result.admins.insert(name.clone(), (active, epoch.epoch));
+                }
+                if result.all.insert(name, oid).is_some() {
+                    return Err(invalid("ambiguous remote ref"));
+                }
+            }
+            if !payload.repo_name.trim().is_empty()
+                && payload.repo_name != s.repo_id.to_string()
+                && epoch.member_role(&stream.author_pubkey_hash) == Some(Role::Admin)
+                && s.current_epoch()?.member_role(&stream.author_pubkey_hash) == Some(Role::Admin)
+            {
                 s.repo_name = payload.repo_name;
             }
         }
         Ok(result)
     }
     pub async fn fetch(&self, p: &Path, t: &PeerTicketPayload) -> P2pResult<Refs> {
-        let mut s = self.refresh(p, Some(t)).await?;
-        self.materialize(p, &mut s).await
+        self.materialize_existing(p, Some(t)).await
     }
     /// Decrypt current, non-quarantined stream heads for local verification UI.
     pub async fn verified_heads(
@@ -331,8 +352,22 @@ impl P2pClient {
 
     /// Materialize remote tracking refs solely from the local P2P store.
     pub async fn materialize_local(&self, p: &Path) -> P2pResult<Refs> {
-        let mut s = self.refresh(p, None).await?;
-        self.materialize(p, &mut s).await
+        self.materialize_existing(p, None).await
+    }
+
+    async fn materialize_existing(
+        &self,
+        p: &Path,
+        peer: Option<&PeerTicketPayload>,
+    ) -> P2pResult<Refs> {
+        let _guard = self.writes.lock().await;
+        let mut state = self.refresh(p, peer).await?;
+        let needs_name = state.repo_name == state.repo_id.to_string();
+        let refs = self.materialize(p, &mut state).await?.all;
+        if needs_name && state.repo_name != state.repo_id.to_string() {
+            self.register(p, &state)?;
+        }
+        Ok(refs)
     }
     /// Materialize locally and safely check out `remote` without performing network RPCs.
     pub async fn checkout_remote_ref(
@@ -388,9 +423,73 @@ impl P2pClient {
     }
     async fn publish(&self, item: Record, t: Option<&PeerTicketPayload>) -> P2pResult<()> {
         if let Some(peer) = t {
-            self.node.push_record(peer, item.clone()).await?;
+            match item {
+                Record::Social(_) | Record::Manifest(_) => {
+                    self.node.push_with_continuation(peer, item.clone()).await?;
+                }
+                _ => self.node.push_record(peer, item.clone()).await?,
+            }
         }
         self.node.store().push(item).await
+    }
+
+    /// Make the signed project name available when sharing a project with no code manifest.
+    pub async fn prepare_project_ticket(&self, path: &Path) -> P2pResult<()> {
+        let _guard = self.writes.lock().await;
+        let state = self.refresh(path, None).await?;
+        self.seed_project_name(&state, true).await
+    }
+
+    async fn seed_project_name(&self, state: &LocalRepoState, approve: bool) -> P2pResult<()> {
+        let stream = self.stream();
+        let epoch = state.current_epoch()?;
+        if epoch.member_role(&stream.author_pubkey_hash) != Some(Role::Admin)
+            || state.repo_name.trim().is_empty()
+            || state.repo_name == state.repo_id.to_string()
+        {
+            return Ok(());
+        }
+        // A metadata-only manifest must never replace a device's existing Git head.
+        let records = self.node.store().metadata_records(state.repo_id).await?;
+        if records
+            .iter()
+            .any(|record| matches!(record, Record::Manifest(item) if item.stream() == stream))
+        {
+            return Ok(());
+        }
+        if approve {
+            self.authorize(
+                state,
+                ApprovalAction::Push {
+                    repo_name: state.repo_name.clone(),
+                    message: Some("Share the signed project name".into()),
+                },
+            )
+            .await?;
+        }
+        let (keys, _) = self.keys(state)?;
+        let payload = ManifestPayload {
+            repo_name: state.repo_name.clone(),
+            refs: Refs::new(),
+            pack_manifest: Vec::new(),
+        };
+        let manifest = create_signed_manifest(
+            state.repo_id,
+            keys.get(&epoch.epoch).ok_or(P2pError::Denied)?,
+            1,
+            None,
+            &payload,
+            &self.device.signing,
+            stream.author_pubkey_hash,
+        )?;
+        self.publish(
+            Record::Manifest(P2pManifestEnvelope {
+                device_id: stream.device_id,
+                manifest,
+            }),
+            None,
+        )
+        .await
     }
     pub async fn push(&self, p: &Path, t: Option<&PeerTicketPayload>) -> P2pResult<u64> {
         let _guard = self.writes.lock().await;
@@ -405,7 +504,10 @@ impl P2pClient {
             )
             .await?;
             if let Some(peer) = t {
-                self.node.push_to_peer(peer).await?;
+                match self.node.push_to_peer(peer).await {
+                    Ok(()) | Err(P2pError::StaleEpoch { .. }) => {}
+                    Err(err) => return Err(err),
+                }
             }
             match self.upload(p, &s, t, false).await {
                 Err(P2pError::StaleEpoch { .. }) if t.is_some() => continue,
@@ -583,17 +685,45 @@ impl P2pClient {
         let stream = self.stream();
         for _ in 0..3 {
             let s = self.refresh(p, t).await?;
+            if !s
+                .current_epoch()?
+                .member_role(&stream.author_pubkey_hash)
+                .is_some_and(|role| ng_social::role_allows_event(role, kind.object_type()))
+            {
+                return Err(P2pError::Denied);
+            }
+            if let Some(peer) = t {
+                if matches!(kind, SocialEventKind::ChatVisibility { .. })
+                    && !self.node.supports_chat_moderation(peer).await?
+                {
+                    return Err(invalid("peer must upgrade to support chat moderation"));
+                }
+                if matches!(kind, SocialEventKind::ChatChannels { .. })
+                    && !self.node.supports_chat_channels(peer).await?
+                {
+                    return Err(invalid("peer must upgrade to support channel management"));
+                }
+            }
             self.authorize(
                 &s,
                 ApprovalAction::SendPing {
                     repo_name: s.repo_name.clone(),
-                    preview: format!("{kind:?}"),
+                    preview: match &kind {
+                        SocialEventKind::ChatVisibility { hidden: true, .. } => {
+                            "Sohbet mesajını gizle".into()
+                        }
+                        SocialEventKind::ChatVisibility { hidden: false, .. } => {
+                            "Sohbet mesajını geri aç".into()
+                        }
+                        SocialEventKind::TaskLabels { .. } => {
+                            "Proje görev etiketlerini güncelle".into()
+                        }
+                        SocialEventKind::ChatChannels { .. } => "Sohbet kanallarını yönet".into(),
+                        _ => format!("{kind:?}"),
+                    },
                 },
             )
             .await?;
-            if let Some(peer) = t {
-                self.node.push_to_peer(peer).await?;
-            }
             let (_, keys) = self.keys(&s)?;
             let mut seq = 1;
             let mut prev = None;
@@ -605,8 +735,30 @@ impl P2pClient {
                     }
                 }
             }
+            // Display metadata is signed with the event, but never grants roles or
+            // substitutes for the administrator-confirmed profile registry.
+            let author_display_hint =
+                ng_core::member_profiles::ProfileRegistry::new(self.local.base_dir(), &s.epochs)
+                    .and_then(|registry| registry.profiles())
+                    .ok()
+                    .and_then(|profiles| profiles.get(&stream.author_pubkey_hash).cloned())
+                    .or_else(|| {
+                        self.local
+                            .load_member_profile_draft(s.repo_id, &stream.author_pubkey_hash)
+                            .ok()
+                            .flatten()
+                            .and_then(|draft| {
+                                ng_core::store::MemberProfileDraft::new(
+                                    &draft.display_name,
+                                    &draft.requested_username,
+                                )
+                                .ok()
+                            })
+                    })
+                    .map(|profile| profile.display_name)
+                    .unwrap_or_default();
             let payload = SocialEventPayload {
-                author_display_hint: stream.remote_prefix(),
+                author_display_hint,
                 created_at_unix: chrono::Utc::now().timestamp(),
                 kind: kind.clone(),
             };
@@ -659,15 +811,22 @@ impl P2pClient {
                     continue;
                 }
                 let e = &m.event;
+                let epoch = s
+                    .epochs
+                    .get(e.epoch as usize)
+                    .ok_or_else(|| invalid("epoch changed during sync"))?;
+                if !epoch
+                    .member_role(&stream.author_pubkey_hash)
+                    .is_some_and(|role| {
+                        ng_social::role_allows_event(role, e.encrypted_payload.aad.object_type)
+                    })
+                {
+                    return Err(P2pError::Denied);
+                }
                 if let Some(item) = verify_and_decrypt_event(
                     e,
                     &keys,
-                    writer_key(
-                        s.epochs
-                            .get(e.epoch as usize)
-                            .ok_or_else(|| invalid("epoch changed during sync"))?,
-                        stream,
-                    )?,
+                    writer_key(epoch, stream)?,
                     e.prev_event_hash,
                 )? {
                     sorted.insert(
@@ -701,15 +860,35 @@ impl P2pClient {
         role: Role,
         grant_social_history: bool,
     ) -> P2pResult<u64> {
+        if role == Role::Moderator {
+            return Err(invalid("invite as Member before assigning Moderator"));
+        }
         self.rotate(p, Change::Invite(invite, role, grant_social_history))
             .await
             .map(|(epoch, _)| epoch)
     }
     pub async fn revoke_member(&self, p: &Path, hash: Hash) -> P2pResult<u64> {
-        self.rotate(p, Change::Revoke(hash))
+        self.rotate(p, Change::Revoke(hash, None))
             .await
             .map(|(epoch, _)| epoch)
     }
+    pub async fn revoke_at_transition(
+        &self,
+        p: &Path,
+        target: Hash,
+        expected: Hash,
+    ) -> P2pResult<u64> {
+        self.rotate(p, Change::Revoke(target, Some(expected)))
+            .await
+            .map(|r| r.0)
+    }
+
+    pub async fn transfer_admin(&self, p: &Path, target: Hash, expected: u64) -> P2pResult<u64> {
+        self.rotate(p, Change::Handoff(target, expected))
+            .await
+            .map(|r| r.0)
+    }
+
     pub async fn set_member_role(&self, p: &Path, hash: Hash, role: Role) -> P2pResult<u64> {
         self.rotate(p, Change::Role(hash, role))
             .await
@@ -754,12 +933,19 @@ impl P2pClient {
                 members.push(bundle.to_member_entry(role));
                 format!("invite {:?} as {role:?}", bundle.pubkey_hash())
             }
-            Change::Revoke(target) => {
+            Change::Revoke(target, expected) => {
+                if expected.is_some_and(|h| h != old.transition_hash()) {
+                    return Err(P2pError::Denied);
+                }
                 if target == hash || old.member_role(&target).is_none() {
                     return Err(P2pError::Denied);
                 }
                 members.retain(|m| m.user_pubkey_hash != target);
                 format!("revoke {target:?}")
+            }
+            Change::Handoff(target, expected) => {
+                members = ng_core::members_after_handoff(old, expected, hash, target)?;
+                format!("transfer administration to {target:?} and become Member")
             }
             Change::Role(target, role) => {
                 if old.member_role(&target) == Some(role) {
@@ -845,6 +1031,10 @@ impl P2pClient {
             hash,
             &grant,
         )?;
+        if !fresh {
+            // Full history gives the new member the key for this already-approved metadata.
+            self.seed_project_name(&s, false).await?;
+        }
         self.node.store().push(Record::Epoch(next.clone())).await?;
         s.epochs.push(next);
         save_repo_state(p, &s)?;
@@ -856,8 +1046,9 @@ impl P2pClient {
 }
 enum Change<'a> {
     Invite(&'a MemberInviteBundle, Role, bool),
-    Revoke(Hash),
+    Revoke(Hash, Option<Hash>),
     Role(Hash, Role),
+    Handoff(Hash, u64),
     Policy(RepoPolicy),
     PolicyPatch(ng_core::RepoPolicyPatch),
 }
@@ -882,31 +1073,15 @@ fn only_baseline_root(p: &Path, anchor: &str) -> P2pResult<bool> {
     Ok(true)
 }
 
-fn checkout_admin(p: &Path, s: &LocalRepoState, refs: &Refs) -> P2pResult<()> {
-    let admins: Vec<_> = s
-        .current_epoch()?
-        .members
-        .iter()
-        .filter(|m| m.role == Role::Admin)
-        .flat_map(|m| {
-            m.devices.iter().map(|d| {
-                StreamId {
-                    author_pubkey_hash: m.user_pubkey_hash,
-                    device_id: d.device_id,
-                }
-                .remote_prefix()
-            })
-        })
-        .collect();
-    if let Some(name) = refs
-        .keys()
-        .filter(|r| admins.iter().any(|prefix| r.starts_with(prefix)))
-        .min_by_key(|r| match r.splitn(5, '/').nth(4) {
+fn checkout_admin(p: &Path, refs: &ImportedRefs) -> P2pResult<()> {
+    if let Some((name, _)) = refs.admins.iter().min_by_key(|(name, rank)| {
+        let branch = match name.splitn(5, '/').nth(4) {
             Some("main") => 0,
             Some("master") => 1,
             _ => 2,
-        })
-    {
+        };
+        (std::cmp::Reverse(**rank), branch)
+    }) {
         checkout_ref_safely(
             p,
             name,

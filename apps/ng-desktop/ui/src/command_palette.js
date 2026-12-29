@@ -1,3 +1,4 @@
+import { t } from "./i18n.js";
 import { LABELS } from "./labels.js";
 /**
  * Keyboard-navigable `Ctrl+K` / `Cmd+K` Command Palette.
@@ -9,11 +10,11 @@ import { createIcon } from "./icons.js";
 
 const GROUP_ORDER = ["action", "repo", "channel", "file", "commit"];
 
-const GROUP_LABELS = Object.freeze({
-  action: "Hızlı İşlemler",
+const GROUP_LABELS = () => ({
+  action: t("Hızlı İşlemler"),
   repo: LABELS.projects,
-  channel: "Ekip Kanalları",
-  file: "Dosyalar",
+  channel: t("Ekip Kanalları"),
+  file: LABELS.files,
   commit: LABELS.history,
 });
 
@@ -82,7 +83,7 @@ export function buildDefaultQuickActions(activeRepo) {
       repo_id: repoId,
       repo_name: repoName,
       title: LABELS.invite,
-      subtitle: "Proje davetini ve bağlantıları yönet",
+      subtitle: t("Proje davetini ve bağlantıları yönet"),
       target: "mode:p2p",
     }] : []),
     {
@@ -90,7 +91,7 @@ export function buildDefaultQuickActions(activeRepo) {
       repo_id: repoId,
       repo_name: repoName,
       title: LABELS.files,
-      subtitle: "Dosya gezgini ve sözdizimi vurgulu okuyucu",
+      subtitle: t("Dosya gezgini ve sözdizimi vurgulu okuyucu"),
       target: "mode:code:files",
     },
     {
@@ -98,7 +99,7 @@ export function buildDefaultQuickActions(activeRepo) {
       repo_id: repoId,
       repo_name: repoName,
       title: LABELS.history,
-      subtitle: "Kaydedilen değişiklikleri incele",
+      subtitle: t("Kaydedilen değişiklikleri incele"),
       target: "mode:code:commits",
     },
     {
@@ -106,7 +107,7 @@ export function buildDefaultQuickActions(activeRepo) {
       repo_id: repoId,
       repo_name: repoName,
       title: LABELS.changes,
-      subtitle: "Çalışma ağacı farklarını incele",
+      subtitle: t("Çalışma ağacı farklarını incele"),
       target: "mode:code:diff",
     },
     {
@@ -114,7 +115,7 @@ export function buildDefaultQuickActions(activeRepo) {
       repo_id: repoId,
       repo_name: repoName,
       title: LABELS.chat,
-      subtitle: "Uçtan uca şifreli ekip kanalları (#genel)",
+      subtitle: t("Uçtan uca şifreli ekip kanalları (#genel)"),
       target: "mode:chat",
     },
     {
@@ -122,7 +123,7 @@ export function buildDefaultQuickActions(activeRepo) {
       repo_id: repoId,
       repo_name: repoName,
       title: LABELS.backup,
-      subtitle: "Proje yedeklerini yönet",
+      subtitle: t("Proje yedeklerini yönet"),
       target: "mode:vault",
     },
     {
@@ -130,7 +131,7 @@ export function buildDefaultQuickActions(activeRepo) {
       repo_id: repoId,
       repo_name: repoName,
       title: LABELS.security,
-      subtitle: "Kurtarma kiti, davet paketi ve güvenlik numaraları",
+      subtitle: t("Kurtarma kiti, davet paketi ve güvenlik numaraları"),
       target: "mode:security",
     },
     {
@@ -138,7 +139,7 @@ export function buildDefaultQuickActions(activeRepo) {
       repo_id: repoId,
       repo_name: repoName,
       title: LABELS.connectAi,
-      subtitle: "Bağlantıları ve izinleri yönet",
+      subtitle: t("Bağlantıları ve izinleri yönet"),
       target: "mode:mcp",
     },
     {
@@ -146,7 +147,7 @@ export function buildDefaultQuickActions(activeRepo) {
       repo_id: repoId,
       repo_name: repoName,
       title: LABELS.settings,
-      subtitle: "Sunucu adresi ve kimlik yapılandırması",
+      subtitle: t("Sunucu adresi ve kimlik yapılandırması"),
       target: "mode:settings",
     },
   ];
@@ -203,7 +204,7 @@ export function initCommandPalette({
   const input = document.createElement("input");
   input.type = "text";
   input.className = "palette-input";
-  input.placeholder = "Proje, dosya, kanal veya işlem ara…";
+  input.placeholder = t("Proje, dosya, kanal veya işlem ara…");
   input.setAttribute("aria-label", LABELS.search);
   input.setAttribute("role", "combobox");
   input.setAttribute("aria-autocomplete", "list");
@@ -222,7 +223,7 @@ export function initCommandPalette({
   resultsEl.id = "quick-search-results";
   resultsEl.className = "palette-results";
   resultsEl.setAttribute("role", "listbox");
-  resultsEl.setAttribute("aria-label", "Arama sonuçları");
+  resultsEl.setAttribute("aria-label", t("Arama sonuçları"));
 
   const footer = document.createElement("div");
   footer.className = "palette-footer";
@@ -231,14 +232,14 @@ export function initCommandPalette({
   leftHints.className = "palette-hint-group";
   const kbdNav = document.createElement("kbd");
   kbdNav.className = "palette-kbd";
-  kbdNav.textContent = "Yukarı/Aşağı";
+  kbdNav.textContent = t("Yukarı/Aşağı");
   const navText = document.createElement("span");
-  navText.textContent = "Seç";
+  navText.textContent = t("Seç");
   const kbdEnter = document.createElement("kbd");
   kbdEnter.className = "palette-kbd";
   kbdEnter.textContent = "Enter";
   const enterText = document.createElement("span");
-  enterText.textContent = "Aç";
+  enterText.textContent = t("Aç");
   leftHints.append(kbdNav, navText, kbdEnter, enterText);
 
   const rightHint = document.createElement("span");
@@ -249,13 +250,19 @@ export function initCommandPalette({
   container.replaceChildren(dialog);
 
   function renderResults(isSearching = false) {
+    input.placeholder = t("Proje, dosya, kanal veya işlem ara…");
+    resultsEl.setAttribute("aria-label", t("Arama sonuçları"));
+    kbdNav.textContent = t("Yukarı/Aşağı");
+    navText.textContent = t("Seç");
+    enterText.textContent = t("Aç");
+    rightHint.textContent = `${LABELS.search} (Ctrl+K)`;
     resultsEl.replaceChildren();
     input.removeAttribute("aria-activedescendant");
 
     if (isSearching && items.length === 0) {
       const loading = document.createElement("div");
       loading.className = "empty-state";
-      loading.textContent = "Aranıyor...";
+      loading.textContent = t("Aranıyor...");
       resultsEl.appendChild(loading);
       return;
     }
@@ -266,8 +273,8 @@ export function initCommandPalette({
       const title = document.createElement("div");
       title.className = "empty-state-title";
       title.textContent = remoteError
-        ? "Uzak arama kullanılamadı."
-        : "Eşleşen sonuç bulunamadı.";
+        ? t("Uzak arama kullanılamadı.")
+        : t("Eşleşen sonuç bulunamadı.");
       empty.appendChild(title);
       if (remoteError) {
         const desc = document.createElement("div");
@@ -285,7 +292,7 @@ export function initCommandPalette({
       banner.setAttribute("role", "alert");
       banner.appendChild(createIcon("alert-triangle", { size: 14 }));
       const msg = document.createElement("span");
-      msg.textContent = `Uzak arama kullanılamadı: ${remoteError}`;
+      msg.textContent = t("Uzak arama kullanılamadı: {detail}", {detail: remoteError});
       banner.appendChild(msg);
       resultsEl.appendChild(banner);
     }
@@ -304,7 +311,7 @@ export function initCommandPalette({
 
       const groupLabel = document.createElement("div");
       groupLabel.className = "palette-group-label";
-      groupLabel.textContent = GROUP_LABELS[kind] ?? kind;
+      groupLabel.textContent = GROUP_LABELS()[kind] ?? kind;
       resultsEl.appendChild(groupLabel);
 
       for (const item of groupItems) {

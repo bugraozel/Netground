@@ -25,6 +25,8 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "Mini Dev Works",
+    "copyright": "Copyright 2026 Mini Dev Works",
     "targets": "all",
     "windows": {
       "webviewInstallMode": { "type": "offlineInstaller" }

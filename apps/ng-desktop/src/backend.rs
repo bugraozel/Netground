@@ -9,8 +9,23 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use gix::ObjectId;
 use ng_core::member_profiles::{ProfileRegistry, ProfileRequest};
 use ng_core::store::MemberProfileDraft;
+use ng_core::task_labels::TaskLabels;
 
+mod channel_details;
+mod marks;
+mod work;
+pub use work::{WorkCard, WorkChange, WorkDraft, WorkStatus};
+mod project_status;
+pub use marks::MessageMarks;
+pub use project_status::{ProjectStatus, SyncState};
+mod conversations;
+mod leave;
 mod p2p;
+mod project_names;
+pub use channel_details::ChannelDetails;
+mod projects;
+pub use conversations::Conversation;
+pub use projects::ProjectLink;
 mod worktree_tools;
 use ng_core::{
     load_repo_state, CoreError, HumanApprovalGate, LocalRepoState, LocalStore, MemberInviteBundle,
@@ -25,7 +40,7 @@ use ng_mcp::{
     generate_client_config, AgentPolicy, AgentTier, AuditEntry, DesktopApprovalBridge,
     EncryptedAuditLog, GeneratedClientConfig, McpClientKind, McpError, McpPolicyStore,
 };
-use ng_social::{ReviewStatus, SocialEventKind};
+use ng_social::{ReviewStatus, SocialEventKind, TaskLabelChange};
 use ng_sync::{validate_server_url, HttpWsTransport, SnapshotRecord, SyncError};
 use ng_vcs::{
     compute_commit_diff, compute_repo_diff, create_worktree_commit, inspect_repo_status,
@@ -122,6 +137,8 @@ pub struct WorkspaceItem {
 /// Top-level state returned when loading or refreshing the desktop shell.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceOverview {
+    #[serde(default)]
+    pub project_links: Vec<ProjectLink>,
     pub workspaces: Vec<WorkspaceItem>,
     pub identity: Option<IdentityOverview>,
     pub server_url: Option<String>,
@@ -148,9 +165,24 @@ pub struct CryptoProofView {
 /// Metadata for an encrypted `#` channel in a repository workspace.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelInfo {
+    pub id: String,
+    #[serde(default)]
+    pub details: ChannelDetails,
+    pub archived: bool,
     pub name: String,
     pub message_count: usize,
+    #[serde(default)]
+    pub resume: Conversation,
+    #[serde(default)]
+    pub unread: usize,
     pub is_default: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChannelAction {
+    Edit,
+    Archive,
+    Restore,
 }
 
 /// Verified, decrypted social feed or channel message with resolved inline `#hash` commit refs.
@@ -170,7 +202,26 @@ pub struct ChannelMessageView {
     pub review_status: Option<String>,
     pub verified: bool,
     pub event_hash_short: String,
+    pub message_id: String,
+    #[serde(default)]
+    pub marks: MessageMarks,
+    pub generation: u64,
+    pub retracted: bool,
+    pub can_edit: bool,
+    pub can_retract: bool,
+    pub mentions: Vec<String>,
+    pub is_reply: bool,
+    pub reply_to: Option<String>,
+    pub hidden: bool,
+    pub can_moderate: bool,
     pub inline_commit_refs: Vec<CommitSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskLabelView {
+    pub id: Uuid,
+    pub name: String,
+    pub member_hashes: Vec<String>,
 }
 
 /// Active member entry with symmetric Safety Number computed against the local identity.
@@ -320,6 +371,9 @@ pub struct DesktopBackend {
     approval_bridge: Option<Arc<DesktopApprovalBridge>>,
     p2p: p2p::DesktopP2p,
     worktree_write: tokio::sync::Mutex<()>,
+    task_label_write: tokio::sync::Mutex<()>,
+    channel_write: tokio::sync::Mutex<()>,
+    conversation_write: tokio::sync::Mutex<()>,
 }
 
 impl DesktopBackend {
@@ -336,6 +390,9 @@ impl DesktopBackend {
             approval_bridge: None,
             p2p: p2p::DesktopP2p::default(),
             worktree_write: tokio::sync::Mutex::new(()),
+            task_label_write: tokio::sync::Mutex::new(()),
+            channel_write: tokio::sync::Mutex::new(()),
+            conversation_write: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -375,25 +432,22 @@ impl DesktopBackend {
     pub async fn get_overview(&self) -> Result<WorkspaceOverview, DesktopBackendError> {
         let server_url = self.server_url()?;
         let identity = self.identity_overview()?;
-        let entries = LocalStore::new(&self.data_dir).list_repos()?;
-        let mut workspaces = Vec::with_capacity(entries.len());
-
-        for entry in entries {
-            if !entry
-                .local_path
-                .join(".netground")
-                .join("repo.bin")
-                .exists()
-            {
+        let mut project_links = self.project_links()?;
+        let mut workspaces = Vec::with_capacity(project_links.len());
+        for link in &mut project_links {
+            if link.hidden || !link.connected {
                 continue;
             }
-            let Ok(item) = self
-                .build_workspace_item(&entry.local_path, identity.is_some())
+            match self
+                .build_workspace_item(&link.local_path, identity.is_some())
                 .await
-            else {
-                continue;
-            };
-            workspaces.push(item);
+            {
+                Ok(item) if item.repo_id == link.repo_id => {
+                    link.repo_name.clone_from(&item.repo_name);
+                    workspaces.push(item);
+                }
+                _ => link.connected = false,
+            }
         }
 
         let pending_approvals = self
@@ -402,6 +456,7 @@ impl DesktopBackend {
             .map_or(0, |bridge| bridge.list_pending().len());
 
         Ok(WorkspaceOverview {
+            project_links,
             workspaces,
             identity,
             server_url,
@@ -794,36 +849,187 @@ impl DesktopBackend {
     ) -> Result<Vec<ChannelInfo>, DesktopBackendError> {
         let repo_path = self.resolve_repo_path(repo_id)?;
         let items = self.feed_for_path(&repo_path).await?;
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for &default_name in DEFAULT_CHANNELS {
-            counts.insert(default_name.to_owned(), 0);
-        }
-        for item in items {
-            let channel = match item.payload.kind {
-                SocialEventKind::CommitPing { message, .. }
-                | SocialEventKind::ChatNote { message, .. } => parse_channel_prefix(&message).0,
-                SocialEventKind::ReviewComment { .. } => "genel".to_owned(),
-            };
-            *counts.entry(channel).or_insert(0) += 1;
-        }
+        self.with_conversations(repo_id, items)
+    }
 
-        let mut out = Vec::with_capacity(counts.len());
-        for &default_name in DEFAULT_CHANNELS {
-            let message_count = counts.remove(default_name).unwrap_or(0);
-            out.push(ChannelInfo {
-                name: default_name.to_owned(),
-                message_count,
-                is_default: true,
-            });
+    /// Publish a channel change using the signed project membership.
+    pub async fn update_chat_channel(
+        &self,
+        repo_id: Uuid,
+        channel: Option<&str>,
+        name: Option<&str>,
+        archive: bool,
+    ) -> Result<ChannelInfo, DesktopBackendError> {
+        let action = if archive {
+            ChannelAction::Archive
+        } else {
+            ChannelAction::Edit
+        };
+        self.write_chat_channel(repo_id, channel, name, action, None)
+            .await
+    }
+
+    pub async fn restore_chat_channel(
+        &self,
+        repo_id: Uuid,
+        channel: &str,
+    ) -> Result<ChannelInfo, DesktopBackendError> {
+        self.write_chat_channel(repo_id, Some(channel), None, ChannelAction::Restore, None)
+            .await
+    }
+
+    pub async fn edit_channel_details(
+        &self,
+        repo_id: Uuid,
+        channel: Option<&str>,
+        name: &str,
+        details: ChannelDetails,
+    ) -> Result<ChannelInfo, DesktopBackendError> {
+        self.write_chat_channel(
+            repo_id,
+            channel,
+            Some(name),
+            ChannelAction::Edit,
+            Some(details),
+        )
+        .await
+    }
+
+    async fn write_chat_channel(
+        &self,
+        repo_id: Uuid,
+        channel: Option<&str>,
+        name: Option<&str>,
+        action: ChannelAction,
+        details: Option<ChannelDetails>,
+    ) -> Result<ChannelInfo, DesktopBackendError> {
+        let archive = action == ChannelAction::Archive;
+        let restore = action == ChannelAction::Restore;
+        let _write = self.channel_write.lock().await;
+        let path = self.resolve_repo_path(repo_id)?;
+        self.fetch_repo(repo_id).await?;
+        let state = load_repo_state(&path)?;
+        let epoch = state.current_epoch()?;
+        let self_hash = self
+            .vault
+            .load_root_public()?
+            .ok_or(CoreError::IdentityNotInitialized)?
+            .pubkey_hash();
+        if !epoch
+            .member_role(&self_hash)
+            .is_some_and(Role::can_moderate)
+        {
+            return Err(CoreError::Sync(SyncError::Forbidden).into());
         }
-        for (name, message_count) in counts {
-            out.push(ChannelInfo {
-                name,
-                message_count,
+        let (channels, version) = channel_catalog(&self.feed_for_path(&path).await?);
+        let name = name.map(channel_details::display).transpose()?;
+        let channel = channel.map(normalize_channel_name).transpose()?;
+        let route = name.as_deref().map(channel_details::route);
+        let id = channel
+            .as_deref()
+            .or(route.as_deref())
+            .ok_or_else(|| DesktopBackendError::InvalidArgument("Kanal adı gerekli.".into()))?;
+        if protected_channel(id) {
+            return Err(DesktopBackendError::InvalidArgument(
+                "Bu sistem kanalı düzenlenemez.".into(),
+            ));
+        }
+        let current = channels.iter().find(|entry| entry.id == id);
+        let invalid = |error: &str| DesktopBackendError::InvalidArgument(error.into());
+        let mut result = match (channel.is_some(), current) {
+            (true, Some(entry)) if entry.archived == restore => entry.clone(),
+            (true, _) => return Err(invalid("Düzenlenebilir kanal bulunamadı.")),
+            (false, Some(_)) => return Err(invalid("Bu kanal adı zaten kullanılıyor.")),
+            (false, None) if action == ChannelAction::Edit => ChannelInfo {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                details: ChannelDetails::default(),
+                archived: false,
+                message_count: 0,
+                resume: Conversation::default(),
+                unread: 0,
                 is_default: false,
-            });
+            },
+            _ => return Err(invalid("Arşivlenecek kanalı seçin.")),
+        };
+        if let Some(name) = &name {
+            result.name.clone_from(name);
         }
-        Ok(out)
+        if let Some(details) = details {
+            result.details = details
+                .normalized()
+                .ok_or_else(|| invalid("invalid channel name"))?;
+        }
+        if (restore || name.is_some())
+            && channels.iter().any(|entry| {
+                entry.id != id && entry.name.to_lowercase() == result.name.to_lowercase()
+            })
+        {
+            return Err(invalid("Bu kanal adı zaten kullanılıyor."));
+        }
+        if channel.is_some() && action == ChannelAction::Edit && name.is_none() {
+            return Err(invalid("Yeni kanal adı gerekli."));
+        }
+        let revision = if version.0 == epoch.epoch {
+            version
+                .1
+                .checked_add(1)
+                .ok_or_else(|| invalid("Kanal güncellenemedi."))?
+        } else {
+            1
+        };
+        self.publish_chat_channels(
+            &path,
+            revision,
+            if action == ChannelAction::Edit {
+                channel_details::changes(&result)
+            } else {
+                vec![ng_social::ChatChannelChange {
+                    id: result.id.clone(),
+                    name: None,
+                    archived: archive,
+                }]
+            },
+        )
+        .await?;
+        result.archived = archive;
+        Ok(result)
+    }
+
+    async fn publish_chat_channels(
+        &self,
+        path: &Path,
+        revision: u64,
+        channels: Vec<ng_social::ChatChannelChange>,
+    ) -> Result<(), DesktopBackendError> {
+        if is_p2p(path)? {
+            self.send_p2p_event(path, SocialEventKind::ChatChannels { revision, channels })
+                .await?;
+        } else {
+            self.build_authenticated_client()
+                .await?
+                .publish_chat_channels(path, revision, channels)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn require_open_chat_channel(
+        &self,
+        path: &Path,
+        id: &str,
+    ) -> Result<(), DesktopBackendError> {
+        if !protected_channel(id)
+            && channel_catalog(&self.feed_for_path(path).await?)
+                .0
+                .iter()
+                .any(|channel| channel.id == id && channel.archived)
+        {
+            return Err(DesktopBackendError::InvalidArgument(
+                "Bu kanal arşivlendi. Yeni mesaj gönderilemez.".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Decrypt locally verified social feed messages, optionally filtered to a single `#channel`,
@@ -834,21 +1040,68 @@ impl DesktopBackend {
         channel_filter: Option<&str>,
     ) -> Result<Vec<ChannelMessageView>, DesktopBackendError> {
         let repo_path = self.resolve_repo_path(repo_id)?;
+        self.require_conversation_access(repo_id)?;
+        let items = self.feed_for_path(&repo_path).await?;
+        let state = load_repo_state(&repo_path)?;
+        let marks = marks::Index::read(&state, &items);
+        self.project_messages(&repo_path, &state, items, &marks, channel_filter)
+    }
+
+    fn project_messages(
+        &self,
+        repo_path: &std::path::Path,
+        state: &LocalRepoState,
+        mut items: Vec<ng_core::DecryptedFeedItem>,
+        marks: &marks::Index,
+        channel_filter: Option<&str>,
+    ) -> Result<Vec<ChannelMessageView>, DesktopBackendError> {
         let normalized_filter = match channel_filter {
             Some(raw) => Some(normalize_channel_name(raw)?),
             None => None,
         };
-        let items = self.feed_for_path(&repo_path).await?;
-        let profiles = load_repo_state(&repo_path)
-            .and_then(|state| {
-                let registry = ProfileRegistry::new(&self.data_dir, &state.epochs)?;
-                let _ = registry.merge_restored_snapshot(&repo_path);
+        let changes = ng_core::chat::project(&mut items);
+        let visibility = ng_core::chat_visibility(&items);
+        let self_hash = self
+            .vault
+            .load_root_public()?
+            .ok_or(CoreError::IdentityNotInitialized)?
+            .pubkey_hash();
+        let epoch = state.current_epoch()?;
+        let can_write = epoch.member_role(&self_hash).is_some_and(Role::can_write);
+        let can_moderate = state
+            .current_epoch()?
+            .member_role(&self_hash)
+            .is_some_and(Role::can_moderate);
+        let profiles = ProfileRegistry::new(&self.data_dir, &state.epochs)
+            .and_then(|registry| {
+                let _ = registry.merge_restored_snapshot(repo_path);
                 registry.profiles()
             })
             .unwrap_or_default();
         let mut views = Vec::with_capacity(items.len());
 
         for item in items {
+            let mut mentions = Vec::new();
+            if let SocialEventKind::ChatNote { mentions: tags, .. } = &item.payload.kind {
+                for hash in tags
+                    .iter()
+                    .filter_map(|tag| tag.strip_prefix("ng:mention:v1:"))
+                    .take(32)
+                {
+                    if parse_hex_32(hash).is_ok_and(|id| epoch.member_role(&id).is_some())
+                        && !mentions.iter().any(|s| s == hash)
+                    {
+                        mentions.push(hash.to_owned());
+                    }
+                }
+            }
+            let reply_to = match &item.payload.kind {
+                SocialEventKind::ChatNote { mentions, .. } => mentions
+                    .iter()
+                    .find_map(|s| s.strip_prefix("ng:reply:v1:"))
+                    .map(str::to_owned),
+                _ => None,
+            };
             let (kind, raw_message, commit_oid, file_path, line_range, review_status) =
                 match item.payload.kind {
                     SocialEventKind::CommitPing {
@@ -859,6 +1112,9 @@ impl DesktopBackend {
                     SocialEventKind::ChatNote { message, .. } => {
                         ("chat_note", message, None, None, None, None)
                     }
+                    SocialEventKind::ChatVisibility { .. }
+                    | SocialEventKind::TaskLabels { .. }
+                    | SocialEventKind::ChatChannels { .. } => continue,
                     SocialEventKind::ReviewComment {
                         commit_oid,
                         file_path,
@@ -895,7 +1151,27 @@ impl DesktopBackend {
                 }
             }
 
-            let inline_commit_refs = extract_short_commit_refs(&repo_path, &message);
+            let hidden = kind == "chat_note"
+                && visibility
+                    .get(&item.event_hash)
+                    .is_some_and(|change| change.hidden);
+            let revision = changes.get(&item.event_hash).copied().unwrap_or_default();
+            let retracted = revision.retracted;
+            let can_retract = can_write
+                && !hidden
+                && !retracted
+                && kind == "chat_note"
+                && self_hash == item.author_pubkey_hash;
+            // An edit must not republish pre-join text to a newer audience.
+            let can_edit = can_retract
+                && (epoch.policy.social_history == SocialHistoryPolicy::Full
+                    || epoch.epoch == item.epoch);
+            let message = if hidden || retracted {
+                String::new()
+            } else {
+                message
+            };
+            let inline_commit_refs = extract_short_commit_refs(repo_path, &message);
             let event_hash_short = hex_encode(&item.event_hash[..8]);
             views.push(ChannelMessageView {
                 seq: item.seq,
@@ -916,11 +1192,100 @@ impl DesktopBackend {
                 review_status,
                 verified: true,
                 event_hash_short,
+                message_id: hex_encode(&item.event_hash),
+                marks: MessageMarks::default(),
+                mentions: if hidden || retracted || revision.generation > 0 {
+                    Vec::new()
+                } else {
+                    mentions
+                },
+                generation: revision.generation,
+                retracted,
+                can_edit,
+                can_retract,
+                is_reply: !hidden && !retracted && reply_to.is_some(),
+                reply_to,
+                hidden,
+                can_moderate: kind == "chat_note" && can_moderate,
                 inline_commit_refs,
             });
         }
 
+        marks.apply(&mut views, self_hash);
+        let visible: std::collections::HashSet<_> = views
+            .iter()
+            .filter(|m| m.kind == "chat_note" && !m.hidden && !m.retracted)
+            .map(|m| (m.channel.clone(), m.message_id.clone()))
+            .collect();
+        for view in &mut views {
+            view.reply_to = view.reply_to.take().filter(|id| {
+                view.is_reply
+                    && id != &view.message_id
+                    && visible.contains(&(view.channel.clone(), id.clone()))
+            });
+        }
         Ok(views)
+    }
+
+    /// Change the visibility of an existing, verified chat message.
+    pub async fn set_chat_message_hidden(
+        &self,
+        repo_id: Uuid,
+        message_id: &str,
+        hidden: bool,
+    ) -> Result<(), DesktopBackendError> {
+        let target = parse_hex_32(message_id)?;
+        let path = self.resolve_repo_path(repo_id)?;
+        self.fetch_repo(repo_id).await?;
+        let state = load_repo_state(&path)?;
+        let self_hash = self
+            .vault
+            .load_root_public()?
+            .ok_or(CoreError::IdentityNotInitialized)?
+            .pubkey_hash();
+        let epoch = state.current_epoch()?;
+        if !epoch
+            .member_role(&self_hash)
+            .is_some_and(Role::can_moderate)
+        {
+            return Err(CoreError::Sync(ng_sync::SyncError::Forbidden).into());
+        }
+        let items = self.feed_for_path(&path).await?;
+        if !items.iter().any(|item| {
+            item.event_hash == target
+                && !ng_core::chat::is_control_note(&item.payload.kind)
+                && matches!(item.payload.kind, SocialEventKind::ChatNote { .. })
+        }) {
+            return Err(DesktopBackendError::InvalidArgument(
+                "Sohbet mesajı bulunamadı.".into(),
+            ));
+        }
+        let visibility = ng_core::chat_visibility(&items);
+        let previous = visibility.get(&target);
+        if previous.is_some_and(|change| change.hidden) == hidden {
+            return Ok(());
+        }
+        let generation = previous
+            .filter(|change| change.epoch == epoch.epoch)
+            .map_or(0, |change| change.generation)
+            .checked_add(1)
+            .ok_or_else(|| {
+                DesktopBackendError::InvalidArgument("Mesaj görünürlüğü güncellenemedi.".into())
+            })?;
+        let kind = SocialEventKind::ChatVisibility {
+            target,
+            generation,
+            hidden,
+        };
+        if is_p2p(&path)? {
+            self.send_p2p_event(&path, kind).await?;
+        } else {
+            self.build_authenticated_client()
+                .await?
+                .publish_chat_visibility(&path, target, generation, hidden)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Send an encrypted message tagged with `[#<channel>] ` inside `SocialEventKind::ChatNote`.
@@ -930,6 +1295,29 @@ impl DesktopBackend {
         channel: &str,
         message: &str,
     ) -> Result<u64, DesktopBackendError> {
+        self.post_message(repo_id, channel, message, None, &[])
+            .await
+    }
+
+    pub async fn reply_to_message(
+        &self,
+        repo_id: Uuid,
+        channel: &str,
+        message: &str,
+        target: &str,
+    ) -> Result<u64, DesktopBackendError> {
+        self.post_message(repo_id, channel, message, Some(target), &[])
+            .await
+    }
+
+    pub async fn post_message(
+        &self,
+        repo_id: Uuid,
+        channel: &str,
+        message: &str,
+        reply_to: Option<&str>,
+        members: &[String],
+    ) -> Result<u64, DesktopBackendError> {
         let normalized = normalize_channel_name(channel)?;
         if message.trim().is_empty() {
             return Err(DesktopBackendError::InvalidArgument(
@@ -937,20 +1325,115 @@ impl DesktopBackend {
             ));
         }
         let repo_path = self.resolve_repo_path(repo_id)?;
+        let _write = self.channel_write.lock().await;
+        self.require_open_chat_channel(&repo_path, &normalized)
+            .await?;
+        let mut mentions = Vec::new();
+        if !members.is_empty() {
+            let state = load_repo_state(&repo_path)?;
+            let epoch = state.current_epoch()?;
+            for member in members {
+                let id = parse_hex_32(member)?;
+                if epoch.member_role(&id).is_none() || members.len() > 32 {
+                    return Err(DesktopBackendError::InvalidArgument(
+                        "Unknown mention".into(),
+                    ));
+                }
+                let tag = format!("ng:mention:v1:{}", hex_encode(&id));
+                if !mentions.contains(&tag) {
+                    mentions.push(tag);
+                }
+            }
+        }
+        if let Some(target) = reply_to {
+            if !Box::pin(self.read_channel_messages(repo_id, Some(&normalized)))
+                .await?
+                .iter()
+                .any(|m| {
+                    m.kind == "chat_note" && !m.hidden && !m.retracted && m.message_id == target
+                })
+            {
+                return Err(DesktopBackendError::InvalidArgument(
+                    "reply source unavailable".to_owned(),
+                ));
+            }
+            mentions.push(format!("ng:reply:v1:{target}"));
+        }
+        Box::pin(self.send_tagged(&repo_path, &normalized, message, mentions)).await
+    }
+
+    pub async fn revise_message(
+        &self,
+        repo_id: Uuid,
+        channel: &str,
+        target: &str,
+        expected_generation: u64,
+        replacement: Option<&str>,
+    ) -> Result<u64, DesktopBackendError> {
+        let normalized = normalize_channel_name(channel)?;
+        let _write = self.channel_write.lock().await;
+        let path = self.resolve_repo_path(repo_id)?;
+        self.require_open_chat_channel(&path, &normalized).await?;
+        let source = Box::pin(self.read_channel_messages(repo_id, Some(&normalized)))
+            .await?
+            .into_iter()
+            .find(|m| {
+                m.message_id == target
+                    && m.generation == expected_generation
+                    && if replacement.is_some() {
+                        m.can_edit
+                    } else {
+                        m.can_retract
+                    }
+            })
+            .ok_or_else(|| {
+                DesktopBackendError::InvalidArgument(
+                    "Mesaj değişti veya bu işlem için izniniz yok.".into(),
+                )
+            })?;
+        let generation = source
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| DesktopBackendError::InvalidArgument("Invalid revision".into()))?;
+        let (status, tag) = match replacement {
+            Some(text) if text.trim().is_empty() => {
+                return Err(DesktopBackendError::InvalidArgument("Empty message".into()))
+            }
+            Some(text) => (
+                "[edited]",
+                format!("ng:edit:v1:{target}:{generation}:{text}"),
+            ),
+            None => (
+                "[retracted]",
+                format!("ng:retract:v1:{target}:{generation}"),
+            ),
+        };
+        Box::pin(self.send_tagged(&path, &normalized, status, vec![tag])).await
+    }
+
+    async fn send_tagged(
+        &self,
+        repo_path: &std::path::Path,
+        normalized: &str,
+        message: &str,
+        mentions: Vec<String>,
+    ) -> Result<u64, DesktopBackendError> {
         let encoded = format!("[#{normalized}] {message}");
-        if is_p2p(&repo_path)? {
+        if is_p2p(repo_path)? {
             return self
                 .send_p2p_event(
-                    &repo_path,
+                    repo_path,
                     SocialEventKind::ChatNote {
                         message: encoded,
-                        mentions: vec![],
+                        mentions,
                     },
                 )
                 .await;
         }
         let client = self.build_authenticated_client().await?;
-        Ok(client.send_chat_note(&repo_path, &encoded).await?)
+        Ok(client
+            .send_tagged_chat_note(repo_path, &encoded, mentions)
+            .await?)
     }
 
     /// Send an encrypted commit ping (or unprefixed chat note) to the team feed.
@@ -966,6 +1449,9 @@ impl DesktopBackend {
             ));
         }
         let repo_path = self.resolve_repo_path(repo_id)?;
+        let _write = self.channel_write.lock().await;
+        self.require_open_chat_channel(&repo_path, &parse_channel_prefix(message).0)
+            .await?;
         if is_p2p(&repo_path)? {
             let kind = if let Some(commit_oid) = commit_oid {
                 SocialEventKind::CommitPing {
@@ -1062,6 +1548,7 @@ impl DesktopBackend {
                 Role::Admin => "Admin",
                 Role::Member => "Member",
                 Role::ReadOnly => "ReadOnly",
+                Role::Moderator => "Moderator",
             };
             let last_role_change_epoch = state.epochs.windows(2).rev().find_map(|pair| {
                 match (
@@ -1236,7 +1723,7 @@ impl DesktopBackend {
         query: &str,
     ) -> Result<Vec<PaletteItem>, DesktopBackendError> {
         let needle = query.trim().to_ascii_lowercase();
-        let entries = LocalStore::new(&self.data_dir).list_repos()?;
+        let entries = self.visible_entries()?;
         let has_identity = self.vault.load_root_public()?.is_some()
             && self.vault.load_device_identity()?.is_some();
         let mut results = Vec::new();
@@ -1253,13 +1740,21 @@ impl DesktopBackend {
             {
                 continue;
             }
-            let Ok(state) = load_repo_state(&entry.local_path) else {
+            let Ok(state) = entry.verified_state() else {
                 continue;
             };
             let Ok(current_epoch) = state.current_epoch() else {
                 continue;
             };
-            let repo_name = state.repo_name.clone();
+            let feed = if has_identity {
+                self.feed_for_path(&entry.local_path)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let repo_name = project_names::projected(&state, &feed)
+                .map_or_else(|| state.repo_name.clone(), |(_, _, name)| name.to_owned());
 
             if needle.is_empty() || repo_name.to_ascii_lowercase().contains(&needle) {
                 results.push(PaletteItem {
@@ -1277,22 +1772,26 @@ impl DesktopBackend {
             }
 
             let channels = if has_identity {
-                self.discover_channels_cached(&entry.local_path).await
+                channel_catalog(&feed).0
             } else {
-                default_channel_names()
+                channel_catalog(&[]).0
             };
             for ch in channels {
                 if results.len() >= MAX_PALETTE_RESULTS {
                     break;
                 }
-                if needle.is_empty() || ch.to_ascii_lowercase().contains(&needle) {
+                if needle.is_empty() || ch.name.to_ascii_lowercase().contains(&needle) {
                     results.push(PaletteItem {
                         kind: "channel".to_owned(),
                         repo_id: entry.repo_id,
                         repo_name: repo_name.clone(),
-                        title: format!("#{ch}"),
-                        subtitle: format!("{repo_name} şifreli kanal"),
-                        target: ch,
+                        title: format!("#{}", ch.name),
+                        subtitle: if ch.archived {
+                            format!("{repo_name} · Arşivlenen kanal")
+                        } else {
+                            format!("{repo_name} şifreli kanal")
+                        },
+                        target: ch.id,
                     });
                 }
             }
@@ -1501,14 +2000,177 @@ impl DesktopBackend {
     ) -> Result<u64, DesktopBackendError> {
         let repo_path = self.resolve_repo_path(repo_id)?;
         let bundle: MemberInviteBundle = serde_json::from_str(invite_json)?;
-        if is_p2p(&repo_path)? {
-            return self.invite_p2p(&repo_path, &bundle, role).await;
+        let _channels = self.channel_write.lock().await;
+        let _write = self.task_label_write.lock().await;
+        let feed = self.feed_for_path(&repo_path).await?;
+        let before = load_repo_state(&repo_path)?;
+        let name = project_names::projected(&before, &feed);
+        let labels: Vec<_> = TaskLabels::from_feed(&feed).labels().cloned().collect();
+        let managed_channels: BTreeSet<_> = feed
+            .iter()
+            .filter_map(|item| {
+                if let SocialEventKind::ChatChannels { channels, .. } = &item.payload.kind {
+                    Some(channels.iter().map(|channel| channel.id.as_str()))
+                } else {
+                    None
+                }
+            })
+            .flatten()
+            .collect();
+        let channels: Vec<_> = channel_catalog(&feed)
+            .0
+            .into_iter()
+            .filter(|channel| managed_channels.contains(channel.id.as_str()))
+            .flat_map(|channel| channel_details::changes(&channel))
+            .collect();
+        let epoch = if is_p2p(&repo_path)? {
+            self.invite_p2p(&repo_path, &bundle, role).await?
+        } else {
+            self.build_authenticated_client()
+                .await?
+                .invite_member(&repo_path, &bundle, role)
+                .await?
+        };
+        if let Some((_, _, name)) = name {
+            if before.current_policy()?.social_history == SocialHistoryPolicy::FromJoin
+                && self
+                    .publish_project_name(&repo_path, epoch, 0, name)
+                    .await
+                    .is_err()
+            {
+                return Err(DesktopBackendError::InvalidArgument(
+                    "project_name_carry_failed".into(),
+                ));
+            }
         }
-        let client = self.build_authenticated_client().await?;
-        Ok(client.invite_member(&repo_path, &bundle, role).await?)
+        if !labels.is_empty()
+            && self
+                .publish_task_labels(&repo_path, 0, TaskLabelChange::Carry { labels })
+                .await
+                .is_err()
+        {
+            return Err(DesktopBackendError::InvalidArgument(
+                "Üye eklendi. Mevcut görev etiketleri paylaşılamadı.".into(),
+            ));
+        }
+        if !channels.is_empty()
+            && self
+                .publish_chat_channels(&repo_path, 0, channels)
+                .await
+                .is_err()
+        {
+            return Err(DesktopBackendError::InvalidArgument(
+                "Üye eklendi. Mevcut sohbet kanalları paylaşılamadı.".into(),
+            ));
+        }
+        Ok(epoch)
+    }
+
+    pub async fn list_task_labels(
+        &self,
+        repo_id: Uuid,
+    ) -> Result<Vec<TaskLabelView>, DesktopBackendError> {
+        let path = self.resolve_repo_path(repo_id)?;
+        let feed = self.feed_for_path(&path).await?;
+        let state = load_repo_state(&path)?;
+        let epoch = state.current_epoch()?;
+        let labels = TaskLabels::from_feed(&feed);
+        let mut views: Vec<_> = labels
+            .labels()
+            .map(|label| TaskLabelView {
+                id: label.id,
+                name: label.name.clone(),
+                member_hashes: label
+                    .members
+                    .iter()
+                    .filter(|member| epoch.member_role(member).is_some())
+                    .map(|member| hex_encode(member))
+                    .collect(),
+            })
+            .collect();
+        views.sort_by_cached_key(|label| label.name.to_lowercase());
+        Ok(views)
+    }
+
+    pub async fn update_task_labels(
+        &self,
+        repo_id: Uuid,
+        change: TaskLabelChange,
+    ) -> Result<(), DesktopBackendError> {
+        let _write = self.task_label_write.lock().await;
+        let path = self.resolve_repo_path(repo_id)?;
+        if !is_p2p(&path)? {
+            self.fetch_repo(repo_id).await?;
+        }
+        let feed = self.feed_for_path(&path).await?;
+        let state = load_repo_state(&path)?;
+        let epoch = state.current_epoch()?;
+        let self_hash = self
+            .vault
+            .load_root_public()?
+            .ok_or(CoreError::IdentityNotInitialized)?
+            .pubkey_hash();
+        if epoch.member_role(&self_hash) != Some(Role::Admin) {
+            return Err(CoreError::Sync(SyncError::Forbidden).into());
+        }
+        if let TaskLabelChange::Assign { member, .. } = &change {
+            if epoch.member_role(member).is_none() {
+                return Err(DesktopBackendError::InvalidArgument(
+                    "Proje üyesi bulunamadı.".into(),
+                ));
+            }
+        }
+        let mut labels = TaskLabels::from_feed(&feed);
+        let revision = labels.next_revision(epoch.epoch).ok_or_else(|| {
+            DesktopBackendError::InvalidArgument("Görev etiketi güncellenemedi.".into())
+        })?;
+        if labels
+            .apply(&change)
+            .map_err(|reason| DesktopBackendError::InvalidArgument(reason.into()))?
+        {
+            self.publish_task_labels(&path, revision, change).await?;
+        }
+        Ok(())
+    }
+
+    async fn publish_task_labels(
+        &self,
+        path: &Path,
+        revision: u64,
+        change: TaskLabelChange,
+    ) -> Result<(), DesktopBackendError> {
+        if is_p2p(path)? {
+            self.send_p2p_event(path, SocialEventKind::TaskLabels { revision, change })
+                .await?;
+        } else {
+            self.build_authenticated_client()
+                .await?
+                .publish_task_labels(path, revision, change)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Assign a role using the same administrator and approval checks as membership changes.
+    pub async fn transfer_admin(
+        &self,
+        id: Uuid,
+        target: &str,
+        expected: u64,
+    ) -> Result<u64, DesktopBackendError> {
+        let target = parse_hex_32(target)?;
+        let _guard = self.channel_write.lock().await;
+        let path = self.resolve_repo_path(id)?;
+        if is_p2p(&path)? {
+            return self.transfer_p2p_admin(&path, target, expected).await;
+        }
+        Ok(self
+            .build_authenticated_client()
+            .await?
+            .transfer_admin(&path, target, expected)
+            .await?)
+    }
+
     pub async fn set_member_role(
         &self,
         repo_id: Uuid,
@@ -1609,13 +2271,26 @@ impl DesktopBackend {
         let has_uncommitted_changes = inspect_repo_status(repo_path)
             .map(|s| is_status_dirty(&s))
             .unwrap_or(false);
+        let feed = if has_identity {
+            self.feed_for_path(repo_path).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let channels = if has_identity {
-            self.discover_channels_cached(repo_path).await
+            channel_catalog(&feed)
+                .0
+                .into_iter()
+                .filter(|channel| !channel.archived)
+                .map(|channel| channel.id)
+                .collect()
         } else {
             default_channel_names()
         };
         let mut item = workspace_item_from_info(info, has_uncommitted_changes, channels);
         let state = load_repo_state(repo_path)?;
+        if let Some((_, _, name)) = project_names::projected(&state, &feed) {
+            item.repo_name = name.to_owned();
+        }
         item.sync_mode = state.sync_mode;
         if item.sync_mode == ng_core::RepoSyncMode::P2p {
             item.epoch = state.current_epoch()?.epoch;
@@ -1627,33 +2302,8 @@ impl DesktopBackend {
         Ok(item)
     }
 
-    async fn discover_channels_cached(&self, repo_path: &Path) -> Vec<String> {
-        let mut names = default_channel_names();
-        let mut seen: BTreeSet<String> = names.iter().cloned().collect();
-        if let Ok(items) = self.feed_for_path(repo_path).await {
-            let mut extras = BTreeSet::new();
-            for item in items {
-                if let SocialEventKind::ChatNote { message, .. }
-                | SocialEventKind::CommitPing { message, .. } = item.payload.kind
-                {
-                    let (ch, _) = parse_channel_prefix(&message);
-                    if seen.insert(ch.clone()) {
-                        extras.insert(ch);
-                    }
-                }
-            }
-            names.extend(extras);
-        }
-        names
-    }
-
     fn resolve_repo_path(&self, repo_id: Uuid) -> Result<PathBuf, DesktopBackendError> {
-        let entries = LocalStore::new(&self.data_dir).list_repos()?;
-        entries
-            .into_iter()
-            .find(|e| e.repo_id == repo_id)
-            .map(|e| e.local_path)
-            .ok_or(DesktopBackendError::RepoNotFound(repo_id))
+        self.project_folder(repo_id)
     }
 
     fn build_client(
@@ -1794,7 +2444,7 @@ impl DesktopBackend {
             .iter()
             .find(|m| m.user_pubkey_hash == manifest.author_pubkey_hash)
             .ok_or(())?;
-        if !matches!(member.role, Role::Admin | Role::Member) {
+        if !member.role.can_write() {
             return Err(());
         }
 
@@ -1967,6 +2617,120 @@ fn is_status_dirty(status: &RepoWorktreeStatus) -> bool {
         || !status.added.is_empty()
         || !status.deleted.is_empty()
         || !status.untracked.is_empty()
+}
+
+fn protected_channel(id: &str) -> bool {
+    matches!(id, "genel" | "sistem-olaylari")
+}
+
+/// Replay verified updates by signed epoch/revision with a stable tie-breaker across peers.
+fn channel_catalog(items: &[ng_core::DecryptedFeedItem]) -> (Vec<ChannelInfo>, (u64, u64)) {
+    let mut catalog: BTreeMap<String, ChannelInfo> = BTreeMap::new();
+    let mut updates = BTreeMap::new();
+    let mut named = BTreeSet::new();
+    let mut last_archive = BTreeMap::new();
+    let channel = |id: String| ChannelInfo {
+        is_default: DEFAULT_CHANNELS.contains(&id.as_str()),
+        name: id.clone(),
+        details: ChannelDetails::default(),
+        id,
+        message_count: 0,
+        resume: Conversation::default(),
+        unread: 0,
+        archived: false,
+    };
+    for id in default_channel_names() {
+        catalog.insert(id.clone(), channel(id));
+    }
+    for item in items {
+        if ng_core::chat::is_control_note(&item.payload.kind) {
+            continue;
+        }
+        let id = match &item.payload.kind {
+            SocialEventKind::CommitPing { message, .. }
+            | SocialEventKind::ChatNote { message, .. } => parse_channel_prefix(message).0,
+            SocialEventKind::ReviewComment { .. } => "genel".to_owned(),
+            SocialEventKind::ChatChannels { revision, channels } => {
+                updates.insert((item.epoch, *revision, item.event_hash), channels);
+                continue;
+            }
+            _ => continue,
+        };
+        catalog
+            .entry(id.clone())
+            .or_insert_with(|| channel(id))
+            .message_count += 1;
+    }
+    let mut version = (0, 0);
+    for ((epoch, revision, _), changes) in updates {
+        version = (epoch, revision);
+        let extensions: BTreeMap<_, _> = changes
+            .iter()
+            .filter_map(|record| {
+                channel_details::extension(record).map(|extra| (record.id.as_str(), extra))
+            })
+            .collect();
+        for change in changes {
+            let Ok(id) = normalize_channel_name(&change.id) else {
+                continue;
+            };
+            if id != change.id || protected_channel(&id) {
+                continue;
+            }
+            let name = match &change.name {
+                Some(raw) => match normalize_channel_name(raw) {
+                    Ok(name) if name == *raw => Some(name),
+                    _ => continue,
+                },
+                None => None,
+            };
+            let entry = catalog.entry(id.clone()).or_insert_with(|| channel(id));
+            // A later epoch's invitation snapshot fills missing metadata; it cannot
+            // roll back history already available to existing members.
+            if let Some(name) = name {
+                if named.insert(entry.id.clone()) || revision != 0 {
+                    if let Some((display, details)) = extensions.get(entry.id.as_str()) {
+                        entry.name.clone_from(display);
+                        entry.details.clone_from(details);
+                    } else {
+                        // Older peers can rename but cannot express a details reset.
+                        entry.name = name;
+                    }
+                }
+            }
+            // Revision zero seeds a new member's view. A later invitation from
+            // an older peer can still carry a pre-restore archive flag.
+            if revision == 0 && last_archive.contains_key(&entry.id) {
+                continue;
+            }
+            if change.archived {
+                entry.archived = true;
+                last_archive.insert(entry.id.clone(), version);
+            } else if revision != 0
+                && change.name.is_none()
+                && last_archive.get(&entry.id).is_some_and(|v| *v < version)
+            {
+                // A rename also carries false. Only a nameless delta is a restore.
+                // Concurrent archive wins regardless of the event hash order.
+                entry.archived = false;
+            }
+        }
+    }
+    let mut channels: Vec<_> = DEFAULT_CHANNELS
+        .iter()
+        .filter_map(|id| catalog.remove(*id))
+        .collect();
+    let mut extras: Vec<_> = catalog.into_values().collect();
+    extras.sort_by(|a, b| {
+        (&a.details.category, a.details.position, &a.name, &a.id).cmp(&(
+            &b.details.category,
+            b.details.position,
+            &b.name,
+            &b.id,
+        ))
+    });
+    channels.extend(extras);
+    (channels, version)
 }
 
 fn default_channel_names() -> Vec<String> {
@@ -2330,6 +3094,103 @@ fn write_file_atomic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_catalog_resolves_concurrent_details_and_legacy_rename() {
+        let update = |key, revision, id: &str, name: &str, position| {
+            let mut channel = channel_catalog(&[]).0.remove(0);
+            channel.id = id.into();
+            channel.name = name.into();
+            channel.details = ChannelDetails {
+                topic: "İstek".into(),
+                category: "Ekip".into(),
+                position,
+            };
+            let mut channels = channel_details::changes(&channel);
+            if revision == 2 {
+                channels.truncate(1);
+            } // legacy peer
+            ng_core::DecryptedFeedItem {
+                seq: key as u64,
+                epoch: 1,
+                event_hash: [key; 32],
+                author_pubkey_hash: [1; 32],
+                payload: ng_social::SocialEventPayload {
+                    author_display_hint: "Ece".into(),
+                    created_at_unix: 0,
+                    kind: SocialEventKind::ChatChannels { revision, channels },
+                },
+            }
+        };
+        let mut feed = vec![
+            update(1, 1, "alpha", "İlk", 1),
+            update(2, 1, "alpha", "Son", 5),
+            update(3, 1, "beta", "Zeta", 2),
+            update(4, 0, "alpha", "Eski", 8),
+        ];
+        let expected = channel_catalog(&feed);
+        feed.reverse();
+        assert_eq!(channel_catalog(&feed), expected);
+        let extras = &expected.0[DEFAULT_CHANNELS.len()..];
+        assert_eq!(extras[0].id, "beta");
+        assert_eq!(extras[1].name, "Son");
+        feed.push(update(5, 2, "alpha", "legacy", 0));
+        let changed = channel_catalog(&feed)
+            .0
+            .into_iter()
+            .find(|c| c.id == "alpha")
+            .unwrap();
+        assert_eq!(changed.name, "legacy");
+        assert_eq!(changed.details, extras[1].details);
+    }
+
+    #[test]
+    fn channel_catalog_restore_is_explicit_and_order_independent() {
+        let change =
+            |epoch, revision, key, name: Option<&str>, archived| ng_core::DecryptedFeedItem {
+                seq: key as u64,
+                epoch,
+                event_hash: [key; 32],
+                author_pubkey_hash: [1; 32],
+                payload: ng_social::SocialEventPayload {
+                    author_display_hint: "Ece".into(),
+                    created_at_unix: 0,
+                    kind: SocialEventKind::ChatChannels {
+                        revision,
+                        channels: vec![ng_social::ChatChannelChange {
+                            id: "tasarim".into(),
+                            name: name.map(str::to_owned),
+                            archived,
+                        }],
+                    },
+                },
+            };
+        let channel = |items: &[_]| {
+            channel_catalog(items)
+                .0
+                .into_iter()
+                .find(|ch| ch.id == "tasarim")
+                .unwrap()
+        };
+        let mut items = vec![
+            change(1, 1, 1, Some("ekip"), false),
+            change(1, 2, 2, None, true),
+            change(1, 3, 3, Some("yeni-ad"), false),
+            change(2, 0, 4, Some("ekip"), false),
+        ];
+        assert!(channel(&items).archived);
+        items.push(change(2, 1, 6, None, false));
+        items.push(change(3, 0, 7, Some("ekip"), true));
+        items.reverse();
+        assert!(!channel(&items).archived);
+        assert_eq!(channel(&items).name, "yeni-ad");
+        // With no earlier history a joiner must still honor the snapshot.
+        assert!(channel(&items[..1]).archived);
+        items.push(change(2, 1, 5, None, true));
+        assert!(channel(&items).archived);
+        items.reverse();
+        assert!(channel(&items).archived);
+    }
 
     #[test]
     fn extract_short_commit_candidates_deduplicates_and_caps_lookups() {

@@ -130,6 +130,32 @@ async fn server_enforces_pqc_auth_cas_conflict_and_revocation() {
     .unwrap();
     alice.push_epoch(0, &e1).await.expect("invite bob epoch 1");
 
+    assert!(bob.supports_chat_moderation(repo_id).await.unwrap());
+    let unauthorized_moderation = create_signed_event(
+        repo_id,
+        &soc1,
+        1,
+        None,
+        &SocialEventPayload {
+            author_display_hint: "bob".into(),
+            created_at_unix: 1,
+            kind: SocialEventKind::ChatVisibility {
+                target: [13; 32],
+                generation: 1,
+                hidden: true,
+            },
+        },
+        &bob_dev.signing,
+        bob_root.pubkey_hash(),
+    )
+    .unwrap();
+    assert_eq!(
+        bob.push_social_event(0, &unauthorized_moderation)
+            .await
+            .unwrap_err(),
+        SyncError::Forbidden,
+    );
+
     // Subscribe Bob over WebSocket while active.
     let mut bob_rx = bob
         .subscribe_repo_signals(repo_id)

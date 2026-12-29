@@ -375,22 +375,35 @@ async fn run(
         }
         Command::Feed(_) => {
             let mut lines = vec![];
-            for item in client.read_feed(path).await? {
-                let body = match item.kind {
+            let mut items = client.read_verified_feed(path).await?;
+            ng_core::chat::project(&mut items);
+            let visibility = ng_core::chat_visibility(&items);
+            for item in items {
+                let body = match item.payload.kind {
                     SocialEventKind::CommitPing {
                         message,
                         commit_oid,
                         ..
                     } => format!("commit {commit_oid} {message}"),
+                    SocialEventKind::ChatNote { .. }
+                        if visibility
+                            .get(&item.event_hash)
+                            .is_some_and(|change| change.hidden) =>
+                    {
+                        "[message hidden]".into()
+                    }
                     SocialEventKind::ChatNote { message, .. } => message,
+                    SocialEventKind::ChatVisibility { .. }
+                    | SocialEventKind::TaskLabels { .. }
+                    | SocialEventKind::ChatChannels { .. } => continue,
                     SocialEventKind::ReviewComment {
                         file_path, body, ..
                     } => format!("review {file_path} {body}"),
                 };
                 lines.push(format!(
                     "{} {} {}",
-                    item.created_at_unix,
-                    safe(&item.author_display_hint),
+                    item.payload.created_at_unix,
+                    safe(&item.payload.author_display_hint),
                     safe(&body)
                 ));
             }
@@ -518,6 +531,7 @@ async fn control(
                     .ok_or_else(|| invalid("unknown peer"))?
                     .encode()?
             } else {
+                client.prepare_project_ticket(path).await?;
                 node.wait_for_relay().await;
                 node.ticket(Some(id)).await?.encode()?
             };

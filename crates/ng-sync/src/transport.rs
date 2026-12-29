@@ -205,6 +205,14 @@ pub struct RepoSignal {
 /// Transport abstraction separating Netground client logic from the underlying sync backend.
 #[async_trait]
 pub trait SyncTransport: Send + Sync {
+    async fn supports_chat_channels(&self, _repo_id: Uuid) -> Result<bool, SyncError> {
+        Ok(false)
+    }
+
+    async fn supports_chat_moderation(&self, _repo_id: Uuid) -> Result<bool, SyncError> {
+        Ok(false)
+    }
+
     async fn fetch_profiles(
         &self,
         _repo_id: Uuid,

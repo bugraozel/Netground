@@ -231,6 +231,10 @@ fn agent_tier_serde_uses_kebab_case_and_rejects_admin() {
         "\"write-guarded\""
     );
     assert!(serde_json::from_str::<AgentTier>("\"admin\"").is_err());
+    assert_eq!(
+        serde_json::to_string(&AgentTier::ProjectFull).unwrap(),
+        "\"project-full\""
+    );
     assert!(serde_json::from_str::<AgentTier>("\"write_guarded\"").is_err());
 }
 

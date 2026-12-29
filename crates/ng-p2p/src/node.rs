@@ -73,7 +73,10 @@ trait Frame: Serialize + DeserializeOwned {
 }
 impl Frame for P2pRequest {
     fn blob(&self) -> bool {
-        matches!(self, Self::Push(Record::Blobs(_)) | Self::PushProfiles(_))
+        matches!(
+            self,
+            Self::Push(Record::Blobs(_)) | Self::PushProfiles(_) | Self::PushHistory { .. }
+        )
     }
 }
 impl Frame for P2pResponse {
@@ -159,8 +162,14 @@ impl Service {
             | P2pRequest::FetchId { repo_id, .. }
             | P2pRequest::Has { repo_id, .. }
             | P2pRequest::FetchRecord { repo_id, .. }
+            | P2pRequest::SupportsChatModeration { repo_id }
+            | P2pRequest::SupportsChatChannels { repo_id }
             | P2pRequest::FetchProfiles { repo_id, .. } => *repo_id,
-            P2pRequest::Push(record) => record.repo_id(),
+            P2pRequest::Push(record)
+            | P2pRequest::PushHistory {
+                continuation: record,
+                ..
+            } => record.repo_id(),
             P2pRequest::PushProfiles(packet) => packet.repo_id,
         };
         if let Some(repos) = &self.inbound_repos {
@@ -173,11 +182,19 @@ impl Service {
             | P2pRequest::FetchId { repo_id, .. }
             | P2pRequest::Has { repo_id, .. }
             | P2pRequest::FetchRecord { repo_id, .. }
+            | P2pRequest::SupportsChatModeration { repo_id }
+            | P2pRequest::SupportsChatChannels { repo_id }
             | P2pRequest::FetchProfiles { repo_id, .. } => db.check_read(*repo_id).await?,
-            P2pRequest::Push(r) => db.check_admission(r)?,
+            P2pRequest::Push(r)
+            | P2pRequest::PushHistory {
+                continuation: r, ..
+            } => db.check_admission(r)?,
             P2pRequest::PushProfiles(packet) => db.check_read(packet.repo_id).await?,
         }
         Ok(match q {
+            P2pRequest::SupportsChatModeration { .. } | P2pRequest::SupportsChatChannels { .. } => {
+                R::Ok
+            }
             P2pRequest::GetRepoSummary { repo_id } => R::Summary {
                 count: db.count(repo_id).await?,
                 latest_epoch: db.epochs(repo_id).await?.last().map(|e| e.epoch),
@@ -219,6 +236,19 @@ impl Service {
                 let result = db.push(r).await;
                 if matches!(result, Err(P2pError::Equivocation)) || proof && result.is_ok() {
                     self.observed(repo_id).await
+                }
+                result?;
+                let _ = self.events.send(P2pEvent::Stored { repo_id });
+                R::Ok
+            }
+            P2pRequest::PushHistory {
+                records,
+                continuation,
+            } => {
+                let repo_id = continuation.repo_id();
+                let result = db.backfill(records, continuation).await;
+                if matches!(result, Err(P2pError::Equivocation)) {
+                    self.observed(repo_id).await;
                 }
                 result?;
                 let _ = self.events.send(P2pEvent::Stored { repo_id });
@@ -515,6 +545,22 @@ impl P2pNode {
         self.router.shutdown().await.map_err(network)
     }
 
+    pub async fn supports_chat_moderation(&self, ticket: &PeerTicketPayload) -> P2pResult<bool> {
+        let (conn, repo_id, _) = self.connect(ticket, false).await?;
+        Ok(matches!(
+            rpc(&conn, P2pRequest::SupportsChatModeration { repo_id }).await?,
+            P2pResponse::Ok
+        ))
+    }
+
+    pub async fn supports_chat_channels(&self, ticket: &PeerTicketPayload) -> P2pResult<bool> {
+        let (conn, repo_id, _) = self.connect(ticket, false).await?;
+        Ok(matches!(
+            rpc(&conn, P2pRequest::SupportsChatChannels { repo_id }).await?,
+            P2pResponse::Ok
+        ))
+    }
+
     async fn connect(
         &self,
         t: &PeerTicketPayload,
@@ -647,7 +693,25 @@ impl P2pNode {
     }
     /// Each stored signed page is transmitted in one bounded stream.
     pub async fn push_to_peer(&self, t: &PeerTicketPayload) -> P2pResult<()> {
+        self.push_journal(t, None).await
+    }
+
+    pub(crate) async fn push_with_continuation(
+        &self,
+        t: &PeerTicketPayload,
+        continuation: Record,
+    ) -> P2pResult<()> {
+        self.push_journal(t, Some(continuation)).await
+    }
+
+    async fn push_journal(
+        &self,
+        t: &PeerTicketPayload,
+        continuation: Option<Record>,
+    ) -> P2pResult<()> {
         let (conn, repo_id, _) = self.connect(t, true).await?;
+        let mut stale = HashMap::<_, (u64, Vec<Record>)>::new();
+        let mut pending_epoch = None;
         for index in 0..self.store().count(repo_id).await? {
             let (hash, _) = self.store().record_id(repo_id, index).await?;
             match rpc(&conn, P2pRequest::Has { repo_id, hash }).await? {
@@ -655,8 +719,67 @@ impl P2pNode {
                 P2pResponse::Present(false) => {}
                 _ => return Err(invalid()),
             }
-            push(&conn, self.store().record(repo_id, index).await?).await?;
+            let record = self.store().record(repo_id, index).await?;
+            let stream = control_stream(&record);
+            if let Some(key) = stream {
+                if let Some((epoch, records)) = stale.get_mut(&key) {
+                    if record.epoch() < *epoch {
+                        records.push(record);
+                        continue;
+                    }
+                    if record.epoch() == *epoch {
+                        let (_, records) = stale.remove(&key).expect("pending control stream");
+                        push_history(&conn, records, record).await?;
+                        continue;
+                    }
+                }
+            }
+            match push(&conn, record.clone()).await {
+                Ok(()) => {}
+                Err(P2pError::StaleEpoch { latest_epoch }) => {
+                    if let Some(key) = stream {
+                        stale.insert(key, (latest_epoch, vec![record]));
+                    } else if matches!(record, Record::Blobs(_)) {
+                        let anchor = continuation.as_ref().filter(|anchor| {
+                            matches!(anchor, Record::Manifest(_))
+                                && anchor.epoch() == latest_epoch
+                                && anchor.stream() == record.stream()
+                        });
+                        let anchor = match anchor {
+                            Some(anchor) => Some(anchor.clone()),
+                            None => {
+                                self.store()
+                                    .blob_continuation(&record, latest_epoch)
+                                    .await?
+                            }
+                        };
+                        if let Some(anchor) = anchor {
+                            push_history(&conn, vec![record], anchor).await?;
+                        } else {
+                            pending_epoch = Some(latest_epoch);
+                        }
+                    } else {
+                        pending_epoch = Some(latest_epoch);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
+        if let Some(continuation) = continuation {
+            if let Some((epoch, records)) =
+                control_stream(&continuation).and_then(|key| stale.remove(&key))
+            {
+                if epoch == continuation.epoch() {
+                    return push_history(&conn, records, continuation).await;
+                }
+            }
+            return push(&conn, continuation).await;
+        }
+        pending_epoch = stale
+            .values()
+            .map(|(epoch, _)| *epoch)
+            .chain(pending_epoch)
+            .max();
         if let Some(epoch) = self.store().epochs(repo_id).await?.last() {
             for (author, request) in profile_slots(epoch) {
                 if let Ok(Some(packet)) = self
@@ -673,7 +796,37 @@ impl P2pNode {
                 }
             }
         }
-        Ok(())
+        match pending_epoch {
+            Some(latest_epoch) => Err(P2pError::StaleEpoch { latest_epoch }),
+            None => Ok(()),
+        }
+    }
+}
+
+fn control_stream(record: &Record) -> Option<(StreamId, bool)> {
+    match record {
+        Record::Manifest(_) => record.stream().map(|stream| (stream, false)),
+        Record::Social(_) => record.stream().map(|stream| (stream, true)),
+        _ => None,
+    }
+}
+
+async fn push_history(
+    conn: &Connection,
+    records: Vec<Record>,
+    continuation: Record,
+) -> P2pResult<()> {
+    match rpc(
+        conn,
+        P2pRequest::PushHistory {
+            records,
+            continuation,
+        },
+    )
+    .await?
+    {
+        P2pResponse::Ok => Ok(()),
+        _ => Err(invalid()),
     }
 }
 

@@ -785,7 +785,12 @@ pub(crate) async fn load_repo_access_on(
             .fetch_optional(&mut *conn)
             .await
             .map_err(db_err)?;
-    let role = role_str.as_deref().map(role_from_str).transpose()?;
+    let role = latest_epoch.member_role(pubkey_hash);
+    if role.map(role_to_str) != role_str.as_deref() {
+        return Err(ApiError::Internal(
+            "member index differs from latest epoch".into(),
+        ));
+    }
 
     Ok(Some(RepoAccess {
         repo: RepoRow {
@@ -826,17 +831,8 @@ async fn replace_repo_members(
 fn role_to_str(role: Role) -> &'static str {
     match role {
         Role::Admin => "Admin",
-        Role::Member => "Member",
+        Role::Member | Role::Moderator => "Member",
         Role::ReadOnly => "ReadOnly",
-    }
-}
-
-fn role_from_str(s: &str) -> Result<Role, ApiError> {
-    match s {
-        "Admin" => Ok(Role::Admin),
-        "Member" => Ok(Role::Member),
-        "ReadOnly" => Ok(Role::ReadOnly),
-        other => Err(ApiError::Internal(format!("corrupt role value: {other}"))),
     }
 }
 

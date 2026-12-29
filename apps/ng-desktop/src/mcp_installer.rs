@@ -159,17 +159,41 @@ fn detect_config(client: McpClientKind) -> Result<PathBuf, McpInstallError> {
             .or_else(|| home.as_ref().map(|dir| dir.join(".codex")))
             .map(|dir| dir.join("config.toml"))
             .filter(|path| existing_client_dir(path)),
-        McpClientKind::Antigravity => home
-            .as_ref()
-            .map(|dir| dir.join(".gemini/antigravity/mcp_config.json"))
-            .filter(|path| existing_client_dir(path)),
+        McpClientKind::Antigravity => home.as_deref().and_then(antigravity_config),
         McpClientKind::Generic => None,
     };
     path.ok_or(McpInstallError::ClientNotFound(client))
 }
 
+fn antigravity_config(home: &Path) -> Option<PathBuf> {
+    let gemini = home.join(".gemini");
+    ["config", "antigravity"]
+        .into_iter()
+        .map(|dir| gemini.join(dir).join("mcp_config.json"))
+        .find(|path| existing_client_dir(path))
+}
+
 fn existing_client_dir(path: &Path) -> bool {
     path.parent().is_some_and(Path::is_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_prefers_current_config_directory_with_legacy_fallback() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(antigravity_config(home.path()), None);
+
+        let legacy = home.path().join(".gemini/antigravity/mcp_config.json");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        assert_eq!(antigravity_config(home.path()), Some(legacy));
+
+        let current = home.path().join(".gemini/config/mcp_config.json");
+        fs::create_dir_all(current.parent().unwrap()).unwrap();
+        assert_eq!(antigravity_config(home.path()), Some(current));
+    }
 }
 
 fn resolve_binary(supplied: Option<&Path>) -> Result<PathBuf, McpInstallError> {

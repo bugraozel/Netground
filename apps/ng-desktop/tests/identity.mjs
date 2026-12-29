@@ -1,0 +1,20 @@
+import assert from "node:assert/strict";
+import { identity, normalizeUsername, profileStatus } from "../ui/src/identity.js";
+const accepted = { display_name: "Buğra Özel", requested_username: "bugra" };
+const pending = { display_name: "Başka İsim", requested_username: "baska" };
+const me = { is_self: true, role: "Admin", member_tag: "#78ea6fb5" };
+assert.equal(identity(me, {}).name, "Profilini tamamla");
+assert.equal(identity({}, {}, "Üye #78ea6fb5").name, "Yeni üye");
+assert.equal(identity({}, {}, "Ada").name, "Ada");
+assert.equal(identity(me, {profileName:"Ece"}).name, "Ece");
+assert.equal(normalizeUsername(" @BuGra "), "bugra");
+for (const bad of ["i!", "çay", "a".repeat(33), "Kkk"]) assert.equal(normalizeUsername(bad), "");
+const member = {...me, confirmed_profile: accepted, profile_draft: pending};
+assert.deepEqual(identity(member, {}), {name:"Buğra Özel", handle:"@bugra", initials:"BÖ"});
+assert.match(profileStatus(member, [member]), /bekliyor/);
+assert.match(profileStatus(member, [member, {confirmed_profile:pending}]), /alınmış/);
+assert.equal(profileStatus({...member,profile_draft:accepted}, [member]), "Kaydedildi");
+assert.equal(identity({...member,is_self:false}, {}).handle,"@bugra");
+
+assert.equal(identity({}, {}, "refs/remotes/p2p/abcdef1234567890-1234567890abcdef/").name, "Yeni üye");
+assert.equal(identity(member, {}, "refs/remotes/p2p/abcdef1234567890-1234567890abcdef/").name, accepted.display_name);

@@ -253,7 +253,7 @@ async fn restore(
         fs::create_dir_all(parent)?;
         let work = tempfile::tempdir_in(parent)?;
         let refs = P2pClient::import_records(&staged, work.path(), &mut state, &vcs).await?;
-        checkout_admin(work.path(), &state, &refs)?;
+        checkout_admin(work.path(), &refs)?;
         save_repo_state(work.path(), &state)?;
         if let Some(snapshot) = snapshot.as_deref() {
             ProfileRegistry::new(local.base_dir(), &state.epochs)?

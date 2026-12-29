@@ -6,7 +6,7 @@ FSL-1.1-ALv2
 
 ## Notice
 
-Copyright 2026 Netground contributors
+Copyright 2026 Mini Dev Works
 
 ## Terms and Conditions
 

@@ -76,3 +76,28 @@ tempfile = "3.27.0"
 # Desktop (Tauri 2, Zero-Node)
 tauri = "2.13.1"
 tauri-build = "2.8.1"
+
+# Keep repeated local Windows development/test artifacts small.
+# Preserve debug assertions, overflow checks and backtrace line information.
+# Full symbolic debugging remains an explicit opt-in profile.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.test]
+debug = "line-tables-only"
+incremental = false
+
+[profile.test.package."*"]
+debug = 0
+
+[profile.debugging]
+inherits = "dev"
+debug = 2
+incremental = true
+
+[profile.debugging.package."*"]
+debug = 2

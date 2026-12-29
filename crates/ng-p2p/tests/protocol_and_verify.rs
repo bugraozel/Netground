@@ -112,6 +112,35 @@ fn streams_bind_device_and_conflicts_require_two_valid_writes() {
         .unwrap(),
     };
     verify_social(&make(), &chain[0]).unwrap();
+
+    let moderation = P2pSocialEnvelope {
+        device_id: dev.device_id,
+        event: ng_social::create_signed_event(
+            id,
+            &social,
+            2,
+            Some(make().event.event_hash()),
+            &ng_social::SocialEventPayload {
+                kind: ng_social::SocialEventKind::ChatVisibility {
+                    target: [42; 32],
+                    generation: 1,
+                    hidden: true,
+                },
+                ..payload.clone()
+            },
+            &dev.signing,
+            root.pubkey_hash(),
+        )
+        .unwrap(),
+    };
+    let mut author_epoch = chain[0].clone();
+    author_epoch.members[0].role = ng_crypto::Role::Member;
+    assert!(verify_social(&moderation, &author_epoch).is_err());
+    author_epoch.members[0].role = ng_crypto::Role::ReadOnly;
+    assert!(verify_social(&moderation, &author_epoch).is_err());
+    author_epoch.members[0].role = ng_crypto::Role::Moderator;
+    verify_social(&moderation, &author_epoch).unwrap();
+
     verify_proof(&EquivocationProof::SocialConflict(make(), make()), &chain).unwrap();
 }
 

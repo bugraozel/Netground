@@ -212,6 +212,16 @@ pub enum P2pRequest {
         request: bool,
     },
     PushProfiles(ng_sync::profile_sync::ProfilePacket),
+    SupportsChatModeration {
+        repo_id: Uuid,
+    },
+    PushHistory {
+        records: Vec<Record>,
+        continuation: Record,
+    },
+    SupportsChatChannels {
+        repo_id: Uuid,
+    },
 }
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

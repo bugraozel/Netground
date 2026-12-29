@@ -1,6 +1,8 @@
+import { t } from "../i18n.js";
+import { identity, avatar } from "../identity.js";
 /**
  * Zone 1 (Workspace / Utility Rail) and Zone 2 (Left Navigation Sidebar).
- * Renders accordion repositories, encrypted `#` team channels, profile strip,
+ * Renders project navigation, encrypted `#` team channels, profile strip,
  * sync indicator, and live PQC / Epoch status pill strictly via DOM nodes.
  */
 
@@ -77,9 +79,9 @@ export function renderWorkspaceRail(container, state, actions) {
   workspacesGroup.appendChild(
     makeRailButton({
       icon: "shield",
-      title: "Netground · Ekip sohbeti",
+      title: "Netground · " + t("Projeler"),
       className: "rail-btn--brand",
-      onClick: () => actions.onNavigateMode("chat"),
+      onClick: () => actions.onHome(),
     }),
   );
 
@@ -88,12 +90,18 @@ export function renderWorkspaceRail(container, state, actions) {
     const btn = makeRailButton({
       label: repoMonogram(ws.repo_name),
       title: ws.has_uncommitted_changes
-        ? `${ws.repo_name} (yerel değişiklikler var)`
+        ? t("{repo} (yerel değişiklikler var)", {repo: ws.repo_name})
         : ws.repo_name,
       active,
       onClick: () => actions.onSelectRepo(ws.repo_id, { expand: true }),
     });
     btn.dataset.navKey = `project:${ws.repo_id}`;
+    btn.setAttribute("aria-haspopup", "dialog");
+    btn.addEventListener("contextmenu", event => {
+      event.preventDefault();
+      btn.focus();
+      actions.onHome(ws.repo_id);
+    });
     if (ws.has_uncommitted_changes) {
       const dot = document.createElement("span");
       dot.className = "rail-badge";
@@ -121,15 +129,6 @@ export function renderWorkspaceRail(container, state, actions) {
 
   utilities.appendChild(
     makeRailButton({
-      icon: "search",
-      title: `${LABELS.search} (Ctrl+K)`,
-      className: "rail-btn--utility",
-      onClick: () => actions.onOpenPalette(),
-    }),
-  );
-
-  utilities.appendChild(
-    makeRailButton({
       icon: "shield-check",
       title: LABELS.security,
       className: "rail-btn--utility",
@@ -146,16 +145,6 @@ export function renderWorkspaceRail(container, state, actions) {
       active: state.activeMode === "mcp",
       badgeCount: Array.isArray(state.pendingApprovals) ? state.pendingApprovals.length : 0,
       onClick: () => actions.onNavigateMode("mcp"),
-    }),
-  );
-
-  utilities.appendChild(
-    makeRailButton({
-      icon: "settings",
-      title: LABELS.settings,
-      className: "rail-btn--utility",
-      active: state.activeMode === "settings",
-      onClick: () => actions.onNavigateMode("settings"),
     }),
   );
 
@@ -196,236 +185,148 @@ function makeNavItem({ icon, label, active = false, badge = null, onClick }) {
  * @param {object} state
  * @param {object} actions
  */
+export function canManageChatChannels(state) {
+  const role = state.members.find(member => member.is_self)?.role;
+  return role === "Admin" || role === "Moderator";
+}
+
+const collapsedArchives = new Set();
+
 export function renderSidebar(container, state, actions) {
   if (!container) {
     return;
   }
 
+  const repo = state.workspaces.find(ws => ws.repo_id === state.activeRepoId);
   const header = document.createElement("div");
   header.className = "sidebar-header";
-
-  const brand = document.createElement("div");
-  brand.className = "brand-title";
-  brand.appendChild(createIcon("shield", { size: 16, className: "text-green" }));
-  const brandText = document.createElement("span");
-  brandText.textContent = "Netground";
-  brand.appendChild(brandText);
-
-  const addBtn = document.createElement("button");
-  addBtn.type = "button";
-  addBtn.dataset.navKey = "add-project";
-  addBtn.className = "btn btn-ghost btn-icon";
-  addBtn.setAttribute("aria-label", LABELS.openProject);
-  addBtn.title = LABELS.openProject;
-  addBtn.appendChild(createIcon("plus", { size: 15 }));
-  addBtn.addEventListener("click", () => actions.onOpenRepoModal());
-
-  header.append(brand, addBtn);
-
+  const project = makeNavItem({
+    label: repo?.repo_name || "Netground", icon: repo ? "layers" : "shield",
+    onClick: () => repo ? actions.onSettings(state.lastProjectSettings || "general") : actions.onHome(),
+  });
+  project.title = repo ? t("Proje ayarları") : LABELS.projects;
+  project.append(createIcon("chevron-right", { size: 16 }));
+  header.append(project);
   const scroll = document.createElement("div");
   scroll.className = "sidebar-scroll";
-
-  // Section 1: Repolar (Accordion)
-  const reposSection = document.createElement("div");
-  reposSection.className = "sidebar-section";
-
-  const reposHeader = document.createElement("div");
-  reposHeader.className = "sidebar-section-header";
-  const reposTitle = document.createElement("span");
-  reposTitle.className = "sidebar-section-title";
-  reposTitle.textContent = LABELS.projects;
-  const reposCount = document.createElement("span");
-  reposCount.className = "nav-badge";
-  reposCount.textContent = String(state.workspaces.length);
-  reposHeader.append(reposTitle, reposCount);
-  reposSection.appendChild(reposHeader);
-
-  if (state.workspaces.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "text-xs text-muted";
-    empty.textContent = "Henüz proje eklenmedi.";
-    reposSection.appendChild(empty);
+  function group(title, expandable = false) {
+    const section = document.createElement("section");
+    section.className = "sidebar-section";
+    const h = document.createElement("h2");
+    h.className = "sidebar-section-title";
+    section.append(h);
+    scroll.append(section);
+    let list = section;
+    if (expandable) {
+      const toggle = document.createElement("button");
+      toggle.className = "archive-toggle";
+      toggle.type = "button";
+      toggle.dataset.navKey = "archive-toggle";
+      list = document.createElement("div");
+      const update = () => {
+        list.hidden = collapsedArchives.has(repo.repo_id);
+        toggle.setAttribute("aria-expanded", String(!list.hidden));
+        toggle.replaceChildren(createIcon(list.hidden ? "chevron-right" : "chevron-down", { size: 15 }), title);
+      };
+      toggle.addEventListener("click", () => {
+        if (list.hidden) collapsedArchives.delete(repo.repo_id);
+        else collapsedArchives.add(repo.repo_id);
+        update();
+      });
+      update();
+      h.append(toggle);
+      section.append(list);
+    } else h.textContent = title;
+    return (icon, label, onClick, active, badge) => {
+      const button = makeNavItem({ icon, label, onClick, active, badge });
+      list.append(button);
+      return button;
+    };
   }
-
-  for (const ws of state.workspaces) {
-    const isActiveRepo = ws.repo_id === state.activeRepoId;
-    const isExpanded = isActiveRepo && state.expandedRepoIds.includes(ws.repo_id);
-
-    const acc = document.createElement("div");
-    acc.className = "repo-accordion";
-
-    const trigger = document.createElement("button");
-    trigger.type = "button";
-    trigger.dataset.navKey = `project:${ws.repo_id}`;
-    trigger.className = isActiveRepo
-      ? "repo-accordion-trigger active"
-      : "repo-accordion-trigger";
-    trigger.setAttribute("aria-expanded", isExpanded ? "true" : "false");
-    trigger.appendChild(
-      createIcon(isExpanded ? "chevron-down" : "chevron-right", { size: 14 }),
-    );
-    trigger.appendChild(createIcon(isExpanded ? "folder-open" : "folder", { size: 14 }));
-
-    const nameEl = document.createElement("span");
-    nameEl.className = "repo-accordion-name";
-    nameEl.textContent = ws.repo_name;
-    trigger.appendChild(nameEl);
-
-    if (ws.has_uncommitted_changes) {
-      const dot = document.createElement("span");
-      dot.className = "dirty-dot";
-      dot.title = "İmzalanmamış yerel değişiklikler";
-      trigger.appendChild(dot);
+  if (repo) {
+    const team = group(t("Sohbet ve ekip"));
+    const channels = state.channels.length ? state.channels :
+      (repo.channels?.length ? repo.channels : DEFAULT_CHANNEL_NAMES).map(name => ({ name }));
+    function channelLink(group, ch) {
+      const id = ch.id ?? ch.name;
+      const button = group(ch.archived ? "archive" : "hash", ch.name, () => actions.onSelectChannel(id),
+        state.activeMode === "chat" && state.activeChannel === id,
+        ch.resume?.draft ? t("Taslak") : !ch.resume?.muted && ch.unread ? String(ch.unread) : null);
+      const row = document.createElement("div");
+      row.className = "channel-link";
+      button.dataset.navKey = "channel:" + id;
+      button.title = ch.name;
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "channel-more";
+      more.textContent = "⋯";
+      more.dataset.navKey = "channel-menu:" + id;
+      more.title = t("Kanal işlemleri") + " · " + ch.name;
+      more.setAttribute("aria-label", more.title);
+      more.setAttribute("aria-haspopup", "dialog");
+      const open = event => {
+        event.preventDefault();
+        event.currentTarget.focus();
+        actions.onChannelMenu(repo.repo_id, id);
+      };
+      more.addEventListener("click", open);
+      button.addEventListener("contextmenu", open);
+      button.addEventListener("keydown", event => {
+        if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) open(event);
+      });
+      button.replaceWith(row);
+      row.append(button, more);
     }
-
-    trigger.addEventListener("click", () => {
-      if (isActiveRepo) {
-        actions.onToggleRepoExpanded(ws.repo_id);
-      } else {
-        actions.onSelectRepo(ws.repo_id, { expand: true });
+    const categories = new Map();
+    for (const ch of channels.filter(ch => !ch.archived)) {
+      const category = ch.details?.category;
+      if (!category) channelLink(team, ch);
+      else {
+        if (!categories.has(category)) categories.set(category, group(category));
+        channelLink(categories.get(category), ch);
       }
-    });
-
-    acc.appendChild(trigger);
-
-    if (isExpanded) {
-      const panel = document.createElement("div");
-      panel.className = "repo-accordion-panel";
-
-      const items = [
-        {
-          icon: "code",
-          label: LABELS.files,
-          active:
-            isActiveRepo && state.activeMode === "code" && state.activeCodeTab === "files",
-          onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "code", "files"),
-        },
-        {
-          icon: "git-commit",
-          label: LABELS.history,
-          active:
-            isActiveRepo && state.activeMode === "code" && state.activeCodeTab === "commits",
-          onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "code", "commits"),
-        },
-        {
-          icon: "git-compare",
-          label: LABELS.changes,
-          active:
-            isActiveRepo && state.activeMode === "code" && state.activeCodeTab === "diff",
-          onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "code", "diff"),
-        },
-        {
-          icon: "message-square",
-          label: LABELS.chat,
-          active: isActiveRepo && state.activeMode === "chat",
-          onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "chat"),
-        },
-        {
-          icon: "archive",
-          label: LABELS.backup,
-          active: isActiveRepo && state.activeMode === "vault",
-          onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "vault"),
-        },
-        {
-          icon: "clock",
-          label: LABELS.recovery,
-          active: isActiveRepo && state.activeMode === "time-machine",
-          onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "time-machine"),
-        },
-        {
-          icon: "server",
-          label: LABELS.invite,
-          active: isActiveRepo && state.activeMode === "p2p",
-          onClick: () => actions.onSelectRepoSubItem(ws.repo_id, "p2p"),
-        },
-      ];
-
-      for (const item of items) {
-        const button = makeNavItem(item);
-        button.dataset.navKey = `project:${ws.repo_id}:${item.label}`;
-        panel.appendChild(button);
-      }
-      acc.appendChild(panel);
     }
-
-    reposSection.appendChild(acc);
-  }
-
-  scroll.appendChild(reposSection);
-
-  // Section 2: Encrypted Team Channels (#)
-  const activeRepo = state.workspaces.find((ws) => ws.repo_id === state.activeRepoId) ?? null;
-  if (activeRepo) {
-    const channelsSection = document.createElement("div");
-    channelsSection.className = "sidebar-section";
-
-    const chHeader = document.createElement("div");
-    chHeader.className = "sidebar-section-header";
-    const chTitle = document.createElement("span");
-    chTitle.className = "sidebar-section-title";
-    chTitle.textContent = "Ekip Kanalları";
-    const chLock = createIcon("lock", { size: 12, className: "text-muted" });
-    chHeader.append(chTitle, chLock);
-    channelsSection.appendChild(chHeader);
-
-    const channelList =
-      state.channels.length > 0
-        ? state.channels
-        : (activeRepo.channels?.length > 0 ? activeRepo.channels : DEFAULT_CHANNEL_NAMES).map(
-            (name) => ({ name, message_count: 0, is_default: true }),
-          );
-
-    for (const ch of channelList) {
-      channelsSection.appendChild(
-        makeNavItem({
-          icon: "hash",
-          label: ch.name,
-          active: state.activeMode === "chat" && state.activeChannel === ch.name,
-          onClick: () => actions.onSelectChannel(ch.name),
-        }),
-      );
+    if (canManageChatChannels(state)) team("plus", t("Kanal ekle"), () => actions.onOpenChannelEditor());
+    if (state.members.some(m => m.is_self && m.role === "Admin")) team("user-plus", LABELS.invite, actions.onOpenMemberAdmission);
+    const archived = channels.filter(ch => ch.archived);
+    if (archived.length) {
+      const archive = group(t("Arşivlenen kanallar"), true);
+      for (const ch of archived) channelLink(archive, ch);
     }
-
-    scroll.appendChild(channelsSection);
+    const work = group(t("Çalışma alanı"));
+    for (const [tab, icon, title] of [
+      ["files", "folder", LABELS.files], ["diff", "git-compare", LABELS.changes],
+      ["commits", "history", LABELS.history],
+    ]) {
+      work(icon, title, () => actions.onSelectRepoSubItem(repo.repo_id, "code", tab),
+        state.activeMode === "code" && state.activeCodeTab === tab,
+        tab === "diff" && repo.has_uncommitted_changes ? "•" : null);
+    }
+    work("message-square", t("İncelemeler"), actions.onOpenReviews, false);
+    work("check-circle", t("Ekip işleri"), actions.onOpenWork, false);
+    const manage = group(t("Proje yönetimi"));
+    manage("server", t("Bağlantılar"), () => actions.onNavigateMode("p2p"), state.activeMode === "p2p");
+    manage("archive", LABELS.backup, () => actions.onNavigateMode("vault"), state.activeMode === "vault");
+    manage("settings", t("Proje ayarları"), () => actions.onSettings(state.lastProjectSettings || "general"));
+  } else if (state.identity) {
+    group(t("Projeler"))("plus", LABELS.openProject, actions.onOpenRepoModal);
   }
-
-  // Footer: Profile, Sync status & active PQC / Epoch pill
   const footer = document.createElement("div");
   footer.className = "sidebar-footer";
-
-  const profileRow = document.createElement("div");
-  profileRow.className = "profile-row";
-
-  const avatar = document.createElement("div");
-  avatar.className = "profile-avatar";
-  avatar.appendChild(createIcon("user", { size: 15 }));
-
-  const meta = document.createElement("div");
-  meta.className = "profile-meta";
-
-  const name = document.createElement("div");
-  name.className = "profile-name";
-  name.textContent = state.identity
-    ? state.profileName || "Bu cihazdaki profil"
-    : "Profil kurulmadı";
-
-  const sub = document.createElement("div");
-  sub.className = "profile-sub";
-  const dot = document.createElement("span");
-  if (state.lastError) {
-    dot.className = "sync-dot sync-dot--error";
-  } else {
-    dot.className = "sync-dot sync-dot--offline";
+  if (state.identity) {
+    const self = state.members.find(m => m.is_self);
+    const person = identity(self || { is_self: true }, state);
+    const profile = makeNavItem({
+      icon: "user", label: person.name,
+      onClick: () => actions.onSettings("profile"),
+    });
+    profile.firstChild.replaceWith(avatar(person));
+    profile.title = t("Profilimi düzenle");
+    profile.setAttribute("aria-label", profile.title);
+    footer.append(profile);
   }
-  const syncText = document.createElement("span");
-  syncText.className = "truncate";
-  syncText.textContent = state.syncing ? "Eşitleniyor..." : state.syncLabel || "Hazır";
-  sub.append(dot, syncText);
-
-  meta.append(name, sub);
-  profileRow.append(avatar, meta);
-
-  footer.append(profileRow);
+  footer.append(makeNavItem({ icon: "settings", label: LABELS.settings,
+    onClick: () => actions.onNavigateMode("settings") }));
   replaceNavigation(container, header, scroll, footer);
 }
 

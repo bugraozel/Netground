@@ -10,14 +10,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use ng_core::{load_repo_state, LocalStore, RepoPolicyPatch};
+use ng_core::{LocalStore, RepoPolicyPatch};
 use ng_crypto::{CodeHistoryPolicy, RepoPolicy, Role, SocialHistoryPolicy};
 use ng_mcp::{
     AgentPolicy, AgentTier, AuditEntry, DesktopApprovalBridge, McpClientKind,
     PendingApprovalRequest,
 };
 use ng_social::ReviewStatus;
-use ng_vcs::{CommitSummary, FileContentView, RepoWorktreeStatus, TreeFileEntry};
+use ng_vcs::{CommitSummary, FileContentView, TreeFileEntry};
 use serde::Deserialize;
 use tauri::async_runtime::JoinHandle;
 use tauri::State;
@@ -31,8 +31,8 @@ use crate::ai_assistant::{
 use crate::backend::{
     BackupExportView, ChannelInfo, ChannelMessageView, CommitAndPushResult, CryptoProofView,
     DesktopBackend, FetchView, IdentityOverview, McpConfigView, MemberProfileExchange,
-    MemberVerificationView, PaletteItem, PullView, RepoPolicyView, RestoredRepoView, SnapshotView,
-    WorkspaceItem, WorkspaceOverview,
+    MemberVerificationView, PaletteItem, ProjectStatus, PullView, RepoPolicyView, RestoredRepoView,
+    SnapshotView, WorkspaceItem, WorkspaceOverview,
 };
 
 const DEFAULT_COMMIT_HISTORY_LIMIT: usize = 50;
@@ -187,13 +187,80 @@ fn resolve_tracked_repo_for_ai(
         .into_iter()
         .find(|e| e.repo_id == repo_id)
         .ok_or_else(|| format!("repository not tracked: {repo_id}"))?;
-    let repo_name = load_repo_state(&entry.local_path)
-        .map(|s| s.repo_name)
-        .unwrap_or(entry.repo_name);
+    let repo_name = entry.verified_state().map_err(err_str)?.repo_name;
     Ok((entry.local_path, repo_name))
 }
 
 // --- Overview & Identity ---
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectAction {
+    Rename,
+    Favorite,
+    Unfavorite,
+    Hide,
+    Restore,
+    Reconnect,
+    Folder,
+}
+
+#[tauri::command]
+pub async fn project_menu_action(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    action: ProjectAction,
+    expected: Option<String>,
+    name: Option<String>,
+) -> Result<bool, String> {
+    let backend = state.backend()?;
+    match action {
+        ProjectAction::Rename => backend
+            .rename_project(
+                repo_id,
+                expected.as_deref().ok_or("project_name_changed")?,
+                name.as_deref().ok_or("project_name_invalid")?,
+            )
+            .await
+            .map_err(err_str)?,
+        ProjectAction::Favorite | ProjectAction::Unfavorite => backend
+            .set_project_favorite(repo_id, matches!(action, ProjectAction::Favorite))
+            .await
+            .map_err(err_str)?,
+        ProjectAction::Hide | ProjectAction::Restore => backend
+            .set_project_hidden(repo_id, matches!(action, ProjectAction::Hide))
+            .await
+            .map_err(err_str)?,
+        ProjectAction::Reconnect => {
+            let Some(path) = pick_folder_dialog(window).await? else {
+                return Ok(false);
+            };
+            backend
+                .reconnect_project(repo_id, &path)
+                .await
+                .map_err(err_str)?;
+        }
+        ProjectAction::Folder => {
+            run_blocking(move || {
+                let path = backend.project_folder(repo_id).map_err(err_str)?;
+                #[cfg(target_os = "windows")]
+                let program = "explorer.exe";
+                #[cfg(target_os = "macos")]
+                let program = "open";
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                let program = "xdg-open";
+                std::process::Command::new(program)
+                    .arg(std::path::absolute(path).map_err(err_str)?)
+                    .spawn()
+                    .map_err(err_str)?;
+                Ok(())
+            })
+            .await?;
+        }
+    }
+    Ok(true)
+}
 
 #[tauri::command]
 pub async fn get_overview(state: State<'_, AppState>) -> Result<WorkspaceOverview, String> {
@@ -316,9 +383,60 @@ pub async fn read_repo_file(
 pub async fn get_repo_status(
     state: State<'_, AppState>,
     repo_id: Uuid,
-) -> Result<RepoWorktreeStatus, String> {
+) -> Result<ProjectStatus, String> {
     let backend = state.backend()?;
-    run_blocking(move || backend.get_repo_status(repo_id).map_err(err_str)).await
+    run_blocking_async(
+        move || async move { backend.project_status(repo_id).await.map_err(err_str) },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn list_work(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+) -> Result<Vec<crate::backend::WorkCard>, String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move { backend.list_work(repo_id).await.map_err(err_str) })
+        .await
+}
+
+#[tauri::command]
+pub async fn change_work(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    change: crate::backend::WorkChange,
+) -> Result<u64, String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend.change_work(repo_id, change).await.map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn switch_branch(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    current: String,
+    expected_head: String,
+    target: String,
+    expected_tip: Option<String>,
+) -> Result<(), String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .switch_branch(
+                repo_id,
+                &current,
+                &expected_head,
+                &target,
+                expected_tip.as_deref(),
+            )
+            .await
+            .map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -469,6 +587,23 @@ pub async fn pull_repo(
 // --- Encrypted Channels & Chat-Code Bridge ---
 
 #[tauri::command]
+pub async fn save_conversation(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    channel: String,
+    value: crate::backend::Conversation,
+) -> Result<(), String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .save_conversation(repo_id, &channel, value)
+            .await
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn list_channels(
     state: State<'_, AppState>,
     repo_id: Uuid,
@@ -476,6 +611,47 @@ pub async fn list_channels(
     let backend = state.backend()?;
     run_blocking_async(move || async move { backend.list_channels(repo_id).await.map_err(err_str) })
         .await
+}
+
+#[tauri::command]
+pub async fn update_chat_channel(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    channel: Option<String>,
+    name: Option<String>,
+    archive: bool,
+    restore: Option<bool>,
+    details: Option<crate::backend::ChannelDetails>,
+) -> Result<ChannelInfo, String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        if let Some(details) = details {
+            let Some(name) = name
+                .as_deref()
+                .filter(|_| !archive && restore != Some(true))
+            else {
+                return Err("Geçersiz kanal işlemi.".into());
+            };
+            return backend
+                .edit_channel_details(repo_id, channel.as_deref(), name, details)
+                .await
+                .map_err(err_str);
+        }
+        if restore == Some(true) {
+            let Some(id) = channel.as_deref().filter(|_| !archive && name.is_none()) else {
+                return Err("Geçersiz kanal işlemi.".into());
+            };
+            return backend
+                .restore_chat_channel(repo_id, id)
+                .await
+                .map_err(err_str);
+        }
+        backend
+            .update_chat_channel(repo_id, channel.as_deref(), name.as_deref(), archive)
+            .await
+            .map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -495,15 +671,79 @@ pub async fn read_channel_messages(
 }
 
 #[tauri::command]
+pub async fn set_chat_message_hidden(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    message_id: String,
+    hidden: bool,
+) -> Result<(), String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .set_chat_message_hidden(repo_id, &message_id, hidden)
+            .await
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_message_mark(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    channel: String,
+    target: String,
+    kind: String,
+    enabled: bool,
+) -> Result<u64, String> {
+    state
+        .backend()?
+        .set_message_mark(repo_id, &channel, &target, &kind, enabled)
+        .await
+        .map_err(err_str)
+}
+
+#[derive(serde::Deserialize)]
+pub struct MessageRevision {
+    target: String,
+    generation: u64,
+    retract: bool,
+}
+
+#[tauri::command]
 pub async fn send_channel_message(
     state: State<'_, AppState>,
     repo_id: Uuid,
     channel: String,
     message: String,
+    reply_to: Option<String>,
+    revision: Option<MessageRevision>,
+    mentions: Option<Vec<String>>,
 ) -> Result<u64, String> {
     let backend = state.backend()?;
+    if let Some(change) = revision {
+        if reply_to.is_some() {
+            return Err("Invalid action".into());
+        }
+        return backend
+            .revise_message(
+                repo_id,
+                &channel,
+                &change.target,
+                change.generation,
+                (!change.retract).then_some(message.as_str()),
+            )
+            .await
+            .map_err(err_str);
+    }
     backend
-        .send_channel_message(repo_id, &channel, &message)
+        .post_message(
+            repo_id,
+            &channel,
+            &message,
+            reply_to.as_deref(),
+            mentions.as_deref().unwrap_or_default(),
+        )
         .await
         .map_err(err_str)
 }
@@ -679,6 +919,74 @@ pub async fn invite_member(
     let backend = state.backend()?;
     backend
         .invite_member(repo_id, &invite_json, role)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn list_task_labels(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+) -> Result<Vec<crate::backend::TaskLabelView>, String> {
+    let backend = state.backend()?;
+    run_blocking_async(
+        move || async move { backend.list_task_labels(repo_id).await.map_err(err_str) },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn update_task_labels(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    change: ng_social::TaskLabelChange,
+) -> Result<(), String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .update_task_labels(repo_id, change)
+            .await
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn leave_request(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    expected: u64,
+) -> Result<String, String> {
+    state
+        .backend()?
+        .leave_request(repo_id, expected)
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn accept_leave(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    target: String,
+    request: String,
+) -> Result<u64, String> {
+    state
+        .backend()?
+        .accept_leave(repo_id, &target, &request)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn transfer_admin(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    target: String,
+    expected: u64,
+) -> Result<u64, String> {
+    state
+        .backend()?
+        .transfer_admin(repo_id, &target, expected)
         .await
         .map_err(err_str)
 }

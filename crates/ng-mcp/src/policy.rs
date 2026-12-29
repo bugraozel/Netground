@@ -1,4 +1,4 @@
-//! Four-tier per-agent, per-repository MCP policy engine with deny-by-default isolation.
+//! Per-agent, per-repository MCP policy engine with deny-by-default isolation.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -32,6 +32,7 @@ pub enum AgentTier {
     Read,
     Draft,
     WriteGuarded,
+    ProjectFull,
 }
 
 impl AgentTier {
@@ -41,6 +42,7 @@ impl AgentTier {
             Self::Read => "read",
             Self::Draft => "draft",
             Self::WriteGuarded => "write-guarded",
+            Self::ProjectFull => "project-full",
         }
     }
 
@@ -50,8 +52,10 @@ impl AgentTier {
     pub const fn satisfies(self, required: RequiredTier) -> bool {
         match required {
             RequiredTier::Read => true,
-            RequiredTier::Draft => matches!(self, Self::Draft | Self::WriteGuarded),
-            RequiredTier::WriteGuarded => matches!(self, Self::WriteGuarded),
+            RequiredTier::Draft => {
+                matches!(self, Self::Draft | Self::WriteGuarded | Self::ProjectFull)
+            }
+            RequiredTier::WriteGuarded => matches!(self, Self::WriteGuarded | Self::ProjectFull),
             RequiredTier::Admin => false,
         }
     }
@@ -77,7 +81,7 @@ impl<'de> Deserialize<'de> for AgentTier {
             type Value = AgentTier;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(r#"one of "read", "draft", or "write-guarded""#)
+                f.write_str(r#"one of "read", "draft", "write-guarded", or "project-full""#)
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
@@ -85,12 +89,13 @@ impl<'de> Deserialize<'de> for AgentTier {
                     "read" => Ok(AgentTier::Read),
                     "draft" => Ok(AgentTier::Draft),
                     "write-guarded" => Ok(AgentTier::WriteGuarded),
+                    "project-full" => Ok(AgentTier::ProjectFull),
                     other if other.eq_ignore_ascii_case("admin") => {
                         Err(E::custom("admin tier is forbidden for MCP agents"))
                     }
                     other => Err(E::unknown_variant(
                         other,
-                        &["read", "draft", "write-guarded"],
+                        &["read", "draft", "write-guarded", "project-full"],
                     )),
                 }
             }

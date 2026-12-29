@@ -1,7 +1,8 @@
+import { t } from "../i18n.js";
 /**
  * AI & MCP Hub (`activeMode === "mcp"`):
  * - Claude / Codex / Antigravity / Generic MCP config snippet generator
- * - Per-repo agent grants (`read`, `draft`, `write-guarded`) — never `admin`
+ * - Per-project agent grants with read, draft, guarded write and full access
  * - Decrypted E2EE MCP audit log table
  * - Read-only & drafting AI Review Drawer with mandatory `AiContextPreview`,
  *   explicit file selection, honest full-worktree diff notice, and in-memory API key handling.
@@ -56,6 +57,25 @@ function decisionBadgeClass(decision) {
   return "badge badge-danger";
 }
 
+function latestAuditByGrant(entries) {
+  const latest = new Map();
+  if (!Array.isArray(entries)) {
+    return latest;
+  }
+  entries.forEach((entry, index) => {
+    if (!entry || !entry.agent_id || !entry.repo_id) {
+      return;
+    }
+    const key = `${entry.agent_id}\0${entry.repo_id}`;
+    const seq = Number.isFinite(entry.seq) ? entry.seq : -1;
+    const prev = latest.get(key);
+    if (!prev || seq > prev.seq || (seq === prev.seq && index > prev.index)) {
+      latest.set(key, { entry, seq, index });
+    }
+  });
+  return latest;
+}
+
 function buildClientCards(activeRepo, state, actions, reviewPermissions) {
   const cards = document.createElement("section");
   cards.className = "stack";
@@ -63,17 +83,17 @@ function buildClientCards(activeRepo, state, actions, reviewPermissions) {
   note.className = "text-sm text-secondary";
   const supported = Boolean(state.serverUrl) && activeRepo?.sync_mode !== "P2p";
   note.textContent = supported
-    ? "AI uygulamanızı bağlayın. Projeye erişim için izinleri ayrıca seçin."
-    : "AI istemci bağlantısı için bir Sunucu profili gerekir. Cihazlar arası projeler şu anda desteklenmiyor.";
+    ? t("Bağlanırken yerel bağlantı otomatik test edilir. Projeye erişim için izinleri ayrıca seçin.")
+    : t("AI istemci bağlantısı için bir Sunucu profili gerekir. Cihazlar arası projeler şu anda desteklenmiyor.");
   cards.appendChild(note);
 
   for (const [client, name] of [
     ["claude", "Claude"], ["codex", "Codex"], ["antigravity", "Antigravity"],
   ]) {
     const card = document.createElement("section");
-    card.className = "card";
+    card.className = "client-entry";
     const body = document.createElement("div");
-    body.className = "card-body stack";
+    body.className = "stack";
     const title = document.createElement("h2");
     title.className = "card-title";
     title.textContent = name;
@@ -82,20 +102,20 @@ function buildClientCards(activeRepo, state, actions, reviewPermissions) {
     status.setAttribute("role", "status");
     const result = state.mcpConnectionResults[client];
     if (result?.disconnected) {
-      status.textContent = "Netground kaydı kaldırıldı. Açık istemciyi yeniden başlatın.";
+      status.textContent = t("Netground kaydı kaldırıldı. Açık istemciyi yeniden başlatın.");
     } else if (result) {
       status.textContent = result.stdio_ready && result.ipc_ready
-        ? "Yapılandırma yazıldı. Yerel araç ve onay bağlantısı testten geçti. İstemciyi açarak bağlantıyı kontrol edin."
-        : "Yapılandırma yazıldı. Yerel bağlantı testinin bir bölümü tamamlanamadı.";
+        ? t("Yapılandırma yazıldı. Yerel araç ve onay bağlantısı testten geçti. İstemciyi açarak bağlantıyı kontrol edin.")
+        : t("Yapılandırma yazıldı. Yerel bağlantı testinin bir bölümü tamamlanamadı.");
     } else {
-      status.textContent = "Bu oturumda bağlantı kontrol edilmedi.";
+      status.textContent = t("Bu oturumda bağlantı kontrol edilmedi.");
     }
     const buttons = document.createElement("div");
     buttons.className = "row-wrap";
     for (const [label, handler, disabled] of [
-      ["Bağlan", () => actions.onReviewMcpConnection(client, name, mcpBinPathDraft.trim() || null), !supported || state.mcpInstallBusy],
-      ["İzinleri incele", () => reviewPermissions(client), false],
-      ["Bağlantıyı kes", () => actions.onReviewMcpConnection(client, name, mcpBinPathDraft.trim() || null, true), state.mcpInstallBusy],
+      [t("Bağlan"), () => actions.onReviewMcpConnection(client, name, mcpBinPathDraft.trim() || null), !supported || state.mcpInstallBusy],
+      [t("İzinleri incele"), () => reviewPermissions(client), false],
+      [t("Bağlantıyı kes"), () => actions.onReviewMcpConnection(client, name, mcpBinPathDraft.trim() || null, true), state.mcpInstallBusy],
     ]) {
       const button = document.createElement("button");
       button.type = "button";
@@ -109,11 +129,11 @@ function buildClientCards(activeRepo, state, actions, reviewPermissions) {
     if (result) {
       const details = document.createElement("details");
       const summary = document.createElement("summary");
-      summary.textContent = "Bağlantı ayrıntıları";
+      summary.textContent = t("Bağlantı ayrıntıları");
       details.appendChild(summary);
       const rows = result.disconnected ? [] : [
-        result.stdio_ready ? "Yerel araç çalışıyor." : "Yerel araç yanıt vermedi.",
-        result.ipc_ready ? "Onay bağlantısı çalışıyor." : "Onay bağlantısı yanıt vermedi.",
+        result.stdio_ready ? t("Yerel araç çalışıyor.") : t("Yerel araç yanıt vermedi."),
+        result.ipc_ready ? t("Onay bağlantısı çalışıyor.") : t("Onay bağlantısı yanıt vermedi."),
         result.config_path,
       ];
       if (result.backup_path) rows.push(result.backup_path);
@@ -130,7 +150,7 @@ function buildClientCards(activeRepo, state, actions, reviewPermissions) {
   return cards;
 }
 
-function buildHubTab(activeRepo, state, actions) {
+function buildHubTab(activeRepo, state, actions, previousPermissions) {
   const wrap = document.createElement("div");
   wrap.className = "stack";
 
@@ -143,7 +163,7 @@ function buildHubTab(activeRepo, state, actions) {
   cfgTitle.className = "card-title";
   cfgTitle.appendChild(createIcon("terminal", { size: 16 }));
   const ct = document.createElement("span");
-  ct.textContent = "Elle bağlantı ve araç yolu";
+  ct.textContent = t("Elle bağlantı ve araç yolu");
   cfgTitle.appendChild(ct);
   cfgHead.appendChild(cfgTitle);
 
@@ -158,7 +178,7 @@ function buildHubTab(activeRepo, state, actions) {
   const cLabel = document.createElement("label");
   cLabel.className = "field-label";
   cLabel.htmlFor = "mcp-client-select";
-  cLabel.textContent = "İstemci";
+  cLabel.textContent = t("İstemci");
   const clientSelect = document.createElement("select");
   clientSelect.id = "mcp-client-select";
   clientSelect.className = "select";
@@ -166,7 +186,7 @@ function buildHubTab(activeRepo, state, actions) {
     ["claude", "Claude"],
     ["codex", "Codex"],
     ["antigravity", "Antigravity"],
-    ["generic", "Generic JSON"],
+    ["generic", t("Generic JSON")],
   ]) {
     const opt = document.createElement("option");
     opt.value = val;
@@ -181,7 +201,7 @@ function buildHubTab(activeRepo, state, actions) {
   const bLabel = document.createElement("label");
   bLabel.className = "field-label";
   bLabel.htmlFor = "mcp-bin-path";
-  bLabel.textContent = "ng İkili Dosya Yolu (isteğe bağlı)";
+  bLabel.textContent = t("ng İkili Dosya Yolu (isteğe bağlı)");
   const binInput = document.createElement("input");
   binInput.id = "mcp-bin-path";
   binInput.type = "text";
@@ -200,7 +220,7 @@ function buildHubTab(activeRepo, state, actions) {
   const genBtn = document.createElement("button");
   genBtn.type = "button";
   genBtn.className = "btn btn-primary";
-  genBtn.textContent = "Yapılandırma Oluştur";
+  genBtn.textContent = t("Yapılandırma Oluştur");
   genBtn.addEventListener("click", () => {
     actions.onLoadMcpConfig(clientSelect.value, binInput.value.trim() || null);
   });
@@ -215,16 +235,16 @@ function buildHubTab(activeRepo, state, actions) {
     hintRow.className = "row-between";
     const hint = document.createElement("span");
     hint.className = "text-xs text-muted mono";
-    hint.textContent = `Önerilen dosya: ${state.mcpConfig.suggested_path_hint} (${state.mcpConfig.format})`;
+    hint.textContent = t("Önerilen dosya: {path} ({format})", {path: state.mcpConfig.suggested_path_hint, format: state.mcpConfig.format});
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
     copyBtn.className = "btn btn-sm";
     copyBtn.appendChild(createIcon("copy", { size: 13 }));
     const cl = document.createElement("span");
-    cl.textContent = "Kopyala";
+    cl.textContent = t("Kopyala");
     copyBtn.appendChild(cl);
     copyBtn.addEventListener("click", () =>
-      actions.onCopyText(state.mcpConfig.snippet, "MCP yapılandırması"),
+      actions.onCopyText(state.mcpConfig.snippet, t("MCP yapılandırması")),
     );
     hintRow.append(hint, copyBtn);
 
@@ -246,7 +266,7 @@ function buildHubTab(activeRepo, state, actions) {
   grantTitle.className = "card-title";
   grantTitle.appendChild(createIcon("shield", { size: 16 }));
   const gt = document.createElement("span");
-  gt.textContent = "Proje erişim izinleri";
+  gt.textContent = t("Proje erişim izinleri");
   grantTitle.appendChild(gt);
 
   const refreshBtn = document.createElement("button");
@@ -254,7 +274,7 @@ function buildHubTab(activeRepo, state, actions) {
   refreshBtn.className = "btn btn-sm";
   refreshBtn.appendChild(createIcon("refresh", { size: 13 }));
   const rLbl = document.createElement("span");
-  rLbl.textContent = "Yenile";
+  rLbl.textContent = t("Yenile");
   refreshBtn.appendChild(rLbl);
   refreshBtn.addEventListener("click", () => actions.onRefreshMcpHub());
 
@@ -271,12 +291,12 @@ function buildHubTab(activeRepo, state, actions) {
   const aLbl = document.createElement("label");
   aLbl.className = "field-label";
   aLbl.htmlFor = "mcp-agent-id";
-  aLbl.textContent = "Ajan Kimliği";
+  aLbl.textContent = t("Ajan Kimliği");
   const agentInput = document.createElement("input");
   agentInput.id = "mcp-agent-id";
   agentInput.type = "text";
   agentInput.className = "input mono";
-  agentInput.value = state.mcpClient || "claude";
+  agentInput.value = previousPermissions?.querySelector("#mcp-agent-id").value ?? (state.mcpClient || "claude");
   agentInput.placeholder = "claude";
   agentInput.required = true;
   agentField.append(aLbl, agentInput);
@@ -286,7 +306,7 @@ function buildHubTab(activeRepo, state, actions) {
   const rLabel = document.createElement("label");
   rLabel.className = "field-label";
   rLabel.htmlFor = "mcp-repo-select";
-  rLabel.textContent = "Depo";
+  rLabel.textContent = t("Depo");
   const repoSelect = document.createElement("select");
   repoSelect.id = "mcp-repo-select";
   repoSelect.className = "select";
@@ -299,6 +319,10 @@ function buildHubTab(activeRepo, state, actions) {
   if (state.activeRepoId) {
     repoSelect.value = state.activeRepoId;
   }
+  const previousRepoId = previousPermissions?.querySelector("#mcp-repo-select").value;
+  if (state.workspaces.some((ws) => ws.repo_id === previousRepoId)) {
+    repoSelect.value = previousRepoId;
+  }
   repoField.append(rLabel, repoSelect);
 
   const tierField = document.createElement("div");
@@ -306,36 +330,38 @@ function buildHubTab(activeRepo, state, actions) {
   const tLbl = document.createElement("label");
   tLbl.className = "field-label";
   tLbl.htmlFor = "mcp-tier-select";
-  tLbl.textContent = "Erişim düzeyi";
+  tLbl.textContent = t("Erişim düzeyi");
   const tierSelect = document.createElement("select");
   tierSelect.id = "mcp-tier-select";
   tierSelect.className = "select";
   tierSelect.required = true;
   for (const [val, txt] of [
-    ["", "Erişim düzeyi seçin"],
-    ["read", "Yalnızca okuma"],
-    ["draft", "Taslak ve not"],
-    ["write-guarded", "Onayla değişiklik yapma"],
+    ["", t("Erişim düzeyi seçin")],
+    ["read", t("Yalnızca okuma")],
+    ["draft", t("Taslak ve not")],
+    ["write-guarded", t("Onayla değişiklik yapma")],
+    ["project-full", t("Tam proje erişimi (onaysız)")],
   ]) {
     const opt = document.createElement("option");
     opt.value = val;
     opt.textContent = txt;
     tierSelect.appendChild(opt);
   }
+  tierSelect.value = previousPermissions?.querySelector("#mcp-tier-select").value ?? "";
   tierField.append(tLbl, tierSelect);
 
   form.append(agentField, repoField, tierField);
 
   const submitRow = document.createElement("div");
-  submitRow.className = "row-between";
+  submitRow.className = "row-between mcp-grant-actions";
   const tierNote = document.createElement("span");
   tierNote.className = "text-xs text-muted";
-  tierNote.textContent = "Admin yetkisi MCP ajanlarına asla verilmez.";
+  tierNote.textContent = t("İzin yalnızca seçilen proje için geçerlidir.");
   const addGrantBtn = document.createElement("button");
   addGrantBtn.type = "submit";
   addGrantBtn.className = "btn btn-success";
   addGrantBtn.disabled = state.workspaces.length === 0;
-  addGrantBtn.textContent = "İzni Kaydet";
+  addGrantBtn.textContent = t("İzni Kaydet");
   submitRow.append(tierNote, addGrantBtn);
   form.appendChild(submitRow);
 
@@ -344,6 +370,10 @@ function buildHubTab(activeRepo, state, actions) {
     const agentId = agentInput.value.trim();
     const repoId = repoSelect.value;
     if (!agentId || !repoId || !tierSelect.value) {
+      return;
+    }
+    if (tierSelect.value === "project-full") {
+      actions.onReviewFullMcpGrant(agentId, repoId, repoSelect.selectedOptions[0].textContent);
       return;
     }
     addGrantBtn.disabled = true;
@@ -367,10 +397,11 @@ function buildHubTab(activeRepo, state, actions) {
     }
   }
 
+  const latestByGrant = latestAuditByGrant(state.mcpAudit);
   if (flatGrants.length === 0) {
     const empty = document.createElement("div");
     empty.className = "text-sm text-muted";
-    empty.textContent = "Tanımlı ajan izni yok (varsayılan: tüm erişimler reddedilir).";
+    empty.textContent = t("Tanımlı ajan izni yok (varsayılan: tüm erişimler reddedilir).");
     grantBody.appendChild(empty);
   } else {
     const tWrap = document.createElement("div");
@@ -379,7 +410,7 @@ function buildHubTab(activeRepo, state, actions) {
     table.className = "data-table";
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
-    for (const col of ["Ajan", "Depo", "Yetki", "İşlem"]) {
+    for (const col of [t("Ajan"), t("Depo"), t("Yetki"), t("Son işlem"), t("İşlem")]) {
       const th = document.createElement("th");
       th.textContent = col;
       hr.appendChild(th);
@@ -400,21 +431,50 @@ function buildHubTab(activeRepo, state, actions) {
       const tierTd = document.createElement("td");
       const badge = document.createElement("span");
       badge.className =
-        rowItem.tier === "write-guarded" ? "badge badge-warning mono" : "badge badge-info mono";
-      badge.textContent = rowItem.tier;
+        ["write-guarded", "project-full"].includes(rowItem.tier) ? "badge badge-warning mono" : "badge badge-info mono";
+      badge.textContent = rowItem.tier === "project-full" ? t("Tam proje erişimi") : rowItem.tier;
       tierTd.appendChild(badge);
+
+      const lastTd = document.createElement("td");
+      const latest = latestByGrant.get(`${rowItem.agent_id}\0${rowItem.repo_id}`)?.entry;
+      if (latest) {
+        const lastWrap = document.createElement("div");
+        lastWrap.className = "stack-xs mcp-last-action";
+        const actionEl = document.createElement("span");
+        actionEl.className = "mono text-xs";
+        actionEl.textContent = String(latest.action || "—");
+        lastWrap.appendChild(actionEl);
+        if (latest.decision) {
+          const decBadge = document.createElement("span");
+          decBadge.className = decisionBadgeClass(latest.decision);
+          decBadge.textContent = String(latest.decision);
+          lastWrap.appendChild(decBadge);
+        }
+        if (Number.isFinite(latest.timestamp_unix)) {
+          const tsEl = document.createElement("span");
+          tsEl.className = "mono text-xs text-muted";
+          tsEl.textContent = formatUnixTime(latest.timestamp_unix);
+          lastWrap.appendChild(tsEl);
+        }
+        lastTd.appendChild(lastWrap);
+      } else {
+        const noneEl = document.createElement("span");
+        noneEl.className = "text-xs text-muted";
+        noneEl.textContent = t("Henüz işlem yok");
+        lastTd.appendChild(noneEl);
+      }
 
       const actTd = document.createElement("td");
       const revBtn = document.createElement("button");
       revBtn.type = "button";
       revBtn.className = "btn btn-sm btn-danger";
-      revBtn.textContent = "İptal";
+      revBtn.textContent = t("Erişimi kaldır");
       revBtn.addEventListener("click", () =>
         actions.onRevokeMcpGrant(rowItem.agent_id, rowItem.repo_id),
       );
       actTd.appendChild(revBtn);
 
-      tr.append(agentTd, repoTd, tierTd, actTd);
+      tr.append(agentTd, repoTd, tierTd, lastTd, actTd);
       tbody.appendChild(tr);
     }
 
@@ -425,12 +485,15 @@ function buildHubTab(activeRepo, state, actions) {
 
   grantCard.append(grantHead, grantBody);
   const permissions = document.createElement("details");
+  permissions.className = "mcp-permissions";
+  permissions.open = Boolean(previousPermissions?.open);
   const permissionsLabel = document.createElement("summary");
-  permissionsLabel.textContent = "Proje erişim izinleri";
+  permissionsLabel.textContent = t("Proje erişim izinleri");
   permissions.append(permissionsLabel, grantCard);
   wrap.append(
     buildClientCards(activeRepo, state, actions, (client) => {
       permissions.open = true;
+      if (agentInput.value !== client) tierSelect.value = "";
       agentInput.value = client;
       agentInput.focus();
     }),
@@ -449,16 +512,16 @@ function buildAuditTab(state, actions) {
   const title = document.createElement("h2");
   title.className = "card-title";
   title.appendChild(createIcon("eye", { size: 16 }));
-  const t = document.createElement("span");
-  t.textContent = `Şifreli MCP Denetim Günlüğü (${state.mcpAudit.length})`;
-  title.appendChild(t);
+  const titleText = document.createElement("span");
+  titleText.textContent = t("Şifreli MCP Denetim Günlüğü ({count})", {count: state.mcpAudit.length});
+  title.appendChild(titleText);
 
   const refreshBtn = document.createElement("button");
   refreshBtn.type = "button";
   refreshBtn.className = "btn btn-sm";
   refreshBtn.appendChild(createIcon("refresh", { size: 13 }));
   const rl = document.createElement("span");
-  rl.textContent = "Yenile";
+  rl.textContent = t("Yenile");
   refreshBtn.appendChild(rl);
   refreshBtn.addEventListener("click", () => actions.onRefreshMcpAudit());
 
@@ -470,7 +533,7 @@ function buildAuditTab(state, actions) {
   if (state.mcpAudit.length === 0) {
     const empty = document.createElement("div");
     empty.className = "text-sm text-muted";
-    empty.textContent = "Henüz doğrulanmış MCP denetim kaydı bulunmuyor.";
+    empty.textContent = t("Henüz doğrulanmış MCP denetim kaydı bulunmuyor.");
     body.appendChild(empty);
   } else {
     const tWrap = document.createElement("div");
@@ -479,7 +542,7 @@ function buildAuditTab(state, actions) {
     table.className = "data-table";
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
-    for (const col of ["#", "Zaman", "Ajan", "Eylem", "Seviye", "Karar", "Ayrıntı"]) {
+    for (const col of ["#", t("Zaman"), t("Ajan"), t("Eylem"), t("Seviye"), t("Karar"), t("Ayrıntı")]) {
       const th = document.createElement("th");
       th.textContent = col;
       hr.appendChild(th);
@@ -542,7 +605,7 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   banner.appendChild(createIcon("lock", { size: 15 }));
   const bText = document.createElement("span");
   bText.textContent =
-    "Salt Okunur ve Taslak Modu: Bu asistan dosyaları veya anahtarları asla değiştirmez. HTTP çağrıları yalnızca Rust içinde çalışır ve gönderim öncesinde kesin bağlam önizlemesi zorunludur.";
+    t("Salt Okunur ve Taslak Modu: Bu asistan dosyaları veya anahtarları asla değiştirmez. HTTP çağrıları yalnızca Rust içinde çalışır ve gönderim öncesinde kesin bağlam önizlemesi zorunludur.");
   banner.appendChild(bText);
   wrap.appendChild(banner);
 
@@ -552,11 +615,11 @@ function buildAiDrawerTab(activeRepo, state, actions) {
     empty.appendChild(createIcon("sparkles", { size: 26 }));
     const title = document.createElement("div");
     title.className = "empty-state-title";
-    title.textContent = "Önce bir depo seçin";
+    title.textContent = t("Önce bir proje açın");
     const desc = document.createElement("div");
     desc.className = "empty-state-desc";
     desc.textContent =
-      "AI inceleme çekmecesini kullanmak için sol menüden aktif bir şifreli depo seçin.";
+      t("AI inceleme çekmecesini kullanmak için sol menüden bir proje seçin.");
     empty.append(title, desc);
     wrap.appendChild(empty);
     return wrap;
@@ -569,9 +632,9 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   const title = document.createElement("h2");
   title.className = "card-title";
   title.appendChild(createIcon("bot", { size: 16 }));
-  const t = document.createElement("span");
-  t.textContent = `AI İnceleme ve Taslak Çekmecesi (${activeRepo.repo_name})`;
-  title.appendChild(t);
+  const titleText = document.createElement("span");
+  titleText.textContent = t("AI İnceleme ve Taslak Çekmecesi ({repo})", {repo: activeRepo.repo_name});
+  title.appendChild(titleText);
   head.appendChild(title);
 
   const body = document.createElement("div");
@@ -586,13 +649,13 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   const pLbl = document.createElement("label");
   pLbl.className = "field-label";
   pLbl.htmlFor = "ai-provider-select";
-  pLbl.textContent = "Sağlayıcı";
+  pLbl.textContent = t("Sağlayıcı");
   const provSelect = document.createElement("select");
   provSelect.id = "ai-provider-select";
   provSelect.className = "select";
   for (const [val, txt] of [
-    ["Ollama", "Ollama (Yerel)"],
-    ["OpenAiCompatible", "OpenAI Uyumlu (LM Studio / BYOK)"],
+    ["Ollama", t("Ollama (Yerel)")],
+    ["OpenAiCompatible", t("OpenAI Uyumlu (LM Studio / BYOK)")],
   ]) {
     const opt = document.createElement("option");
     opt.value = val;
@@ -607,13 +670,13 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   const uLbl = document.createElement("label");
   uLbl.className = "field-label";
   uLbl.htmlFor = "ai-host-input";
-  uLbl.textContent = "Uç Nokta Adresi";
+  uLbl.textContent = t("Uç Nokta Adresi");
   const urlGroup = document.createElement("div");
   urlGroup.className = "url-input-group";
   const schemeSelect = document.createElement("select");
   schemeSelect.id = "ai-scheme-select";
   schemeSelect.className = "select";
-  schemeSelect.setAttribute("aria-label", "Protokol");
+  schemeSelect.setAttribute("aria-label", t("Protokol"));
   for (const s of ["http", "https"]) {
     const opt = document.createElement("option");
     opt.value = s;
@@ -627,11 +690,11 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   hostInput.className = "input mono";
   hostInput.placeholder = "127.0.0.1:11434";
   hostInput.value = aiHost;
-  hostInput.setAttribute("aria-label", "Uç nokta sunucu adresi");
+  hostInput.setAttribute("aria-label", t("Uç nokta sunucu adresi"));
   urlGroup.append(schemeSelect, hostInput);
   const urlHint = document.createElement("span");
   urlHint.className = "field-hint";
-  urlHint.textContent = "Yerel loopback için http, uzak sunucular için https kullanın.";
+  urlHint.textContent = t("Yerel loopback için http, uzak sunucular için https kullanın.");
   urlField.append(uLbl, urlGroup, urlHint);
 
   const modelField = document.createElement("div");
@@ -639,7 +702,7 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   const mLbl = document.createElement("label");
   mLbl.className = "field-label";
   mLbl.htmlFor = "ai-model-input";
-  mLbl.textContent = "Model";
+  mLbl.textContent = t("Model");
   const modelInput = document.createElement("input");
   modelInput.id = "ai-model-input";
   modelInput.type = "text";
@@ -653,14 +716,14 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   const mdLbl = document.createElement("label");
   mdLbl.className = "field-label";
   mdLbl.htmlFor = "ai-mode-select";
-  mdLbl.textContent = "Görev Modu";
+  mdLbl.textContent = t("Görev Modu");
   const modeSelect = document.createElement("select");
   modeSelect.id = "ai-mode-select";
   modeSelect.className = "select";
   for (const [val, txt] of [
-    ["CodeReview", "Kod İncelemesi (CodeReview)"],
-    ["AskQuestion", "Soru Sor (AskQuestion)"],
-    ["DraftCommitAndPing", "Commit ve Ping Taslağı"],
+    ["CodeReview", t("Kod İncelemesi (CodeReview)")],
+    ["AskQuestion", t("Soru Sor (AskQuestion)")],
+    ["DraftCommitAndPing", t("Commit ve Ping Taslağı")],
   ]) {
     const opt = document.createElement("option");
     opt.value = val;
@@ -679,12 +742,12 @@ function buildAiDrawerTab(activeRepo, state, actions) {
     const kLbl = document.createElement("label");
     kLbl.className = "field-label";
     kLbl.htmlFor = "ai-api-key-input";
-    kLbl.textContent = "API Anahtarı (yalnızca oturum belleğinde tutulur)";
+    kLbl.textContent = t("API Anahtarı (yalnızca oturum belleğinde tutulur)");
     const keyInput = document.createElement("input");
     keyInput.id = "ai-api-key-input";
     keyInput.type = "password";
     keyInput.className = "input mono";
-    keyInput.placeholder = "İsteğe bağlı Bearer anahtarı (diske yazılmaz)";
+    keyInput.placeholder = t("İsteğe bağlı Bearer anahtarı (diske yazılmaz)");
     keyInput.value = aiApiKeyMemory;
     keyInput.addEventListener("input", () => {
       aiApiKeyMemory = keyInput.value;
@@ -744,11 +807,11 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   const fTitle = document.createElement("span");
   fTitle.id = "ai-files-heading";
   fTitle.className = "field-label";
-  fTitle.textContent = `Gönderilecek Dosyaları Seçin (${state.aiSelectedPaths.length} seçili)`;
+  fTitle.textContent = t("Gönderilecek Dosyaları Seçin ({count} seçili)", {count: state.aiSelectedPaths.length});
   const clearBtn = document.createElement("button");
   clearBtn.type = "button";
   clearBtn.className = "btn btn-sm btn-ghost";
-  clearBtn.textContent = "Seçimi Temizle";
+  clearBtn.textContent = t("Seçimi Temizle");
   clearBtn.disabled = state.aiSelectedPaths.length === 0;
   clearBtn.addEventListener("click", () => {
     aiPreviewSeq += 1;
@@ -766,7 +829,7 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   if (state.repoFiles.length === 0) {
     const none = document.createElement("div");
     none.className = "text-xs text-muted";
-    none.textContent = "Depoda seçilebilecek dosya yok.";
+    none.textContent = t("Depoda seçilebilecek dosya yok.");
     checklist.appendChild(none);
   } else {
     const selectedSet = new Set(state.aiSelectedPaths);
@@ -826,13 +889,13 @@ function buildAiDrawerTab(activeRepo, state, actions) {
     actions.onUpdateAiDraft({ aiIncludeDiff: diffCheck.checked, aiPreview: null });
   });
   const diffLabel = document.createElement("span");
-  diffLabel.textContent = "Diff'i Dahil Et (tüm depo çalışma ağacı diff'i)";
+  diffLabel.textContent = t("Diff'i Dahil Et (tüm depo çalışma ağacı diff'i)");
   diffRow.append(diffCheck, diffLabel);
 
   const diffNotice = document.createElement("div");
   diffNotice.className = "field-hint";
   diffNotice.textContent =
-    "Dikkat: Diff'i Dahil Et açıkken seçili dosyalara ek olarak yalnızca o dosyaların değil, tüm depo çalışma ağacının (worktree) diff çıktısı dahil edilir.";
+    t("Dikkat: Diff'i Dahil Et açıkken seçili dosyalara ek olarak yalnızca o dosyaların değil, tüm depo çalışma ağacının (worktree) diff çıktısı dahil edilir.");
   diffWrap.append(diffRow, diffNotice);
   body.appendChild(diffWrap);
 
@@ -845,7 +908,7 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   previewBtn.disabled = aiPreviewBusy || aiRunBusy;
   previewBtn.appendChild(createIcon("eye", { size: 14 }));
   const pBtnLbl = document.createElement("span");
-  pBtnLbl.textContent = "Bağlam Önizlemesini Oluştur";
+  pBtnLbl.textContent = t("Bağlam Önizlemesini Oluştur");
   previewBtn.appendChild(pBtnLbl);
   previewBtn.addEventListener("click", async () => {
     const seq = ++aiPreviewSeq;
@@ -895,7 +958,7 @@ function buildAiDrawerTab(activeRepo, state, actions) {
     errBox.setAttribute("role", "alert");
     errBox.appendChild(createIcon("alert-triangle", { size: 14 }));
     const msg = document.createElement("span");
-    msg.textContent = aiError;
+    msg.textContent = typeof aiError === "object" ? t(aiError.key) : t("İşlem tamamlanamadı. {detail}", {detail: aiError});
     errBox.appendChild(msg);
     body.appendChild(errBox);
   }
@@ -910,7 +973,7 @@ function buildAiDrawerTab(activeRepo, state, actions) {
     pHead.className = "row-between";
     const pTitle = document.createElement("span");
     pTitle.className = "text-sm font-semibold";
-    pTitle.textContent = `Gönderilecek Bağlam Önizlemesi — ${prev.repo_name}`;
+    pTitle.textContent = t("Gönderilecek Bağlam Önizlemesi — {repo}", {repo: prev.repo_name});
     const pTotal = document.createElement("span");
     pTotal.className = "epoch-pill";
     pTotal.textContent = `${prev.total_bytes} / ${MAX_AI_CONTEXT_BYTES} B`;
@@ -922,13 +985,13 @@ function buildAiDrawerTab(activeRepo, state, actions) {
     if ((prev.files ?? []).length === 0) {
       const none = document.createElement("span");
       none.className = "text-xs text-muted";
-      none.textContent = "Açıkça seçilmiş dosya yok.";
+      none.textContent = t("Açıkça seçilmiş dosya yok.");
       chips.appendChild(none);
     } else {
       for (const f of prev.files) {
         const chip = document.createElement("span");
         chip.className = "ai-file-chip";
-        chip.textContent = `${f.path} (${f.bytes} B · ${f.line_count} satır)`;
+        chip.textContent = t("{path} ({bytes} B · {lines} satır)", {path: f.path, bytes: f.bytes, lines: f.line_count});
         chips.appendChild(chip);
       }
     }
@@ -939,7 +1002,7 @@ function buildAiDrawerTab(activeRepo, state, actions) {
       warn.className = "ai-preview-notice";
       warn.appendChild(createIcon("alert-triangle", { size: 14 }));
       const wt = document.createElement("span");
-      wt.textContent = `Tüm depo çalışma ağacı diff'i bu isteğe dahil edilecek (${prev.diff_bytes} bayt) — seçili dosya listesiyle sınırlı değildir.`;
+      wt.textContent = t("Tüm depo çalışma ağacı diff'i bu isteğe dahil edilecek ({bytes} bayt) — seçili dosya listesiyle sınırlı değildir.", {bytes: prev.diff_bytes});
       warn.appendChild(wt);
       prevBox.appendChild(warn);
     }
@@ -967,7 +1030,7 @@ function buildAiDrawerTab(activeRepo, state, actions) {
     });
     const confirmLbl = document.createElement("span");
     confirmLbl.textContent =
-      "Yukarıdaki bağlam önizlemesini inceledim ve seçilen AI uç noktasına gönderilmesini onaylıyorum.";
+      t("Yukarıdaki bağlam önizlemesini inceledim ve seçilen AI uç noktasına gönderilmesini onaylıyorum.");
     confirmRow.append(confirmCb, confirmLbl);
     prevBox.appendChild(confirmRow);
 
@@ -980,11 +1043,11 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   const prLbl = document.createElement("label");
   prLbl.className = "field-label";
   prLbl.htmlFor = "ai-prompt-input";
-  prLbl.textContent = "İstek / Soru";
+  prLbl.textContent = t("İstek / Soru");
   const promptArea = document.createElement("textarea");
   promptArea.id = "ai-prompt-input";
   promptArea.className = "textarea";
-  promptArea.placeholder = "Örn. Seçili dosyalarda güvenlik veya hata riski var mı incele.";
+  promptArea.placeholder = t("Örn. Seçili dosyalarda güvenlik veya hata riski var mı incele.");
   promptArea.value = aiPromptDraft;
   promptArea.addEventListener("input", () => {
     aiPromptDraft = promptArea.value;
@@ -1009,7 +1072,7 @@ function buildAiDrawerTab(activeRepo, state, actions) {
   sendBtnRef = sendBtn;
   sendBtn.appendChild(createIcon("send", { size: 14 }));
   const sbLbl = document.createElement("span");
-  sbLbl.textContent = aiRunBusy ? "Gönderiliyor..." : "Önizlemeyi Onayla ve Gönder";
+  sbLbl.textContent = aiRunBusy ? t("Gönderiliyor...") : t("Önizlemeyi Onayla ve Gönder");
   sendBtn.appendChild(sbLbl);
 
   sendBtn.addEventListener("click", async () => {
@@ -1024,14 +1087,14 @@ function buildAiDrawerTab(activeRepo, state, actions) {
       aiPreviewMeta.repoId !== reqRepoId ||
       aiPreviewMeta.selectionKey !== reqKey
     ) {
-      aiError = "Lütfen önce güncel seçim için bağlam önizlemesini oluşturup onaylayın.";
+      aiError = {key: "Lütfen önce güncel seçim için bağlam önizlemesini oluşturup onaylayın."};
       actions.onRerender();
       return;
     }
     const baseUrl = composeBaseUrl(aiScheme, aiHost);
     const trimmedPrompt = aiPromptDraft.trim();
     if (!baseUrl || !aiModel.trim() || !trimmedPrompt) {
-      aiError = "Uç nokta adresi, model ve istek metni zorunludur.";
+      aiError = {key: "Uç nokta adresi, model ve istek metni zorunludur."};
       actions.onRerender();
       return;
     }
@@ -1085,16 +1148,16 @@ function buildAiDrawerTab(activeRepo, state, actions) {
     respHead.className = "row-between";
     const rTitle = document.createElement("span");
     rTitle.className = "text-sm font-semibold";
-    rTitle.textContent = `AI Yanıtı (${state.aiResponse.model})`;
+    rTitle.textContent = t("AI Yanıtı ({model})", {model: state.aiResponse.model});
     const rCopy = document.createElement("button");
     rCopy.type = "button";
     rCopy.className = "btn btn-sm";
     rCopy.appendChild(createIcon("copy", { size: 13 }));
     const rcl = document.createElement("span");
-    rcl.textContent = "Kopyala";
+    rcl.textContent = t("Kopyala");
     rCopy.appendChild(rcl);
     rCopy.addEventListener("click", () =>
-      actions.onCopyText(state.aiResponse.reply, "AI yanıtı"),
+      actions.onCopyText(state.aiResponse.reply, t("AI yanıtı")),
     );
     respHead.append(rTitle, rCopy);
 
@@ -1117,8 +1180,9 @@ function buildAiDrawerTab(activeRepo, state, actions) {
  * @param {object | null} activeRepo
  * @param {object} state
  * @param {object} actions
+ * @param {HTMLDetailsElement|null} [previousPermissions]
  */
-export function renderMcpAiView(container, activeRepo, state, actions) {
+export function renderMcpAiView(container, activeRepo, state, actions, previousPermissions = null) {
   if (!container) {
     return;
   }
@@ -1138,12 +1202,12 @@ export function renderMcpAiView(container, activeRepo, state, actions) {
   const tabs = document.createElement("div");
   tabs.className = "tab-bar";
   tabs.setAttribute("role", "tablist");
-  tabs.setAttribute("aria-label", "MCP ve AI sekmeleri");
+  tabs.setAttribute("aria-label", t("MCP ve AI sekmeleri"));
 
   for (const [id, label, icon] of [
-    ["hub", "Bağlantılar ve izinler", "cpu"],
-    ["audit", "Denetim günlüğü", "eye"],
-    ["ai", "AI inceleme", "sparkles"],
+    ["hub", t("Bağlantılar ve izinler"), "cpu"],
+    ["audit", t("Denetim günlüğü"), "eye"],
+    ["ai", t("AI inceleme"), "sparkles"],
   ]) {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -1169,7 +1233,7 @@ export function renderMcpAiView(container, activeRepo, state, actions) {
     banner.className = "status-banner status-banner--warning";
     banner.appendChild(createIcon("shield-alert", { size: 16 }));
     const txt = document.createElement("span");
-    txt.textContent = `${state.pendingApprovals.length} işlem onayı bekliyor.`;
+    txt.textContent = t("{count} işlem onayı bekliyor.", {count: state.pendingApprovals.length});
     banner.appendChild(txt);
     wrap.appendChild(banner);
   }
@@ -1179,7 +1243,7 @@ export function renderMcpAiView(container, activeRepo, state, actions) {
   } else if (activeSubTab === "ai") {
     wrap.appendChild(buildAiDrawerTab(activeRepo, state, actions));
   } else {
-    wrap.appendChild(buildHubTab(activeRepo, state, actions));
+    wrap.appendChild(buildHubTab(activeRepo, state, actions, previousPermissions));
   }
 
   container.replaceChildren(tabs, wrap);

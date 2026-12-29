@@ -1,3 +1,4 @@
+import { t } from "../i18n.js";
 import { LABELS } from "../labels.js";
 /**
  * AI safety net with working-tree summaries and explicit, recoverable undo.
@@ -6,43 +7,21 @@ import { LABELS } from "../labels.js";
 import { createIcon } from "../icons.js";
 import { renderDiffElement } from "./code_view.js";
 
-function makeChangeCard(titleText, paths, icon, className = "") {
-  const card = document.createElement("section");
-  card.className = ["card", className].filter(Boolean).join(" ");
-  const head = document.createElement("div");
-  head.className = "card-header";
-  const title = document.createElement("h3");
-  title.className = "card-title";
-  title.appendChild(createIcon(icon, { size: 15 }));
-  const label = document.createElement("span");
-  label.textContent = titleText;
-  title.appendChild(label);
-  const count = document.createElement("span");
-  count.className = "nav-badge";
-  count.textContent = String(paths.length);
-  head.append(title, count);
-  card.appendChild(head);
-
-  const body = document.createElement("div");
-  body.className = "card-body";
-  if (paths.length === 0) {
-    const empty = document.createElement("span");
-    empty.className = "text-xs text-muted";
-    empty.textContent = "Yok";
-    body.appendChild(empty);
-  } else {
-    const list = document.createElement("ul");
-    list.className = "time-machine-file-list";
-    for (const path of paths) {
-      const item = document.createElement("li");
-      item.className = "mono";
-      item.textContent = path;
-      list.appendChild(item);
-    }
-    body.appendChild(list);
+function changeGroup(title, paths, icon) {
+  const group = document.createElement("section");
+  group.className = "change-group";
+  const heading = document.createElement("h3");
+  heading.className = "card-title";
+  heading.append(createIcon(icon, { size: 15 }), `${title} · ${paths.length}`);
+  const list = document.createElement("ul");
+  list.className = "time-machine-file-list";
+  for (const path of paths) {
+    const item = document.createElement("li");
+    item.textContent = path;
+    list.append(item);
   }
-  card.appendChild(body);
-  return card;
+  group.append(heading, list);
+  return group;
 }
 
 function buildSummary(activeRepo, state, actions) {
@@ -54,14 +33,14 @@ function buildSummary(activeRepo, state, actions) {
   title.className = "card-title";
   title.appendChild(createIcon("shield-check", { size: 16 }));
   const titleText = document.createElement("span");
-  titleText.textContent = "Yerel değişiklikler";
+  titleText.textContent = t("Yerel değişiklikler");
   title.appendChild(titleText);
   const refresh = document.createElement("button");
   refresh.type = "button";
   refresh.className = "btn btn-sm";
   refresh.appendChild(createIcon("refresh", { size: 13 }));
   const refreshLabel = document.createElement("span");
-  refreshLabel.textContent = "Özeti Yenile";
+  refreshLabel.textContent = t("Özeti Yenile");
   refresh.appendChild(refreshLabel);
   refresh.addEventListener("click", () => actions.getAiChangeSummary(activeRepo.repo_id));
   head.append(title, refresh);
@@ -73,7 +52,7 @@ function buildSummary(activeRepo, state, actions) {
   if (!summary) {
     const message = document.createElement("p");
     message.className = "text-sm text-secondary";
-    message.textContent = "Değişiklik özeti yükleniyor…";
+    message.textContent = t("Değişiklik özeti yükleniyor…");
     body.appendChild(message);
   } else {
     const total = new Set([
@@ -85,18 +64,21 @@ function buildSummary(activeRepo, state, actions) {
     const totals = document.createElement("div");
     totals.className = "time-machine-totals";
     totals.textContent =
-      `${total} dosya değişti, +${summary.added_lines} / -${summary.removed_lines} satır`;
+      t("{count} dosya değişti, +{added} / -{removed} satır", {count: total, added: summary.added_lines, removed: summary.removed_lines});
     body.appendChild(totals);
-    body.append(
-      makeChangeCard("Yeni", summary.added ?? [], "plus"),
-      makeChangeCard("Değiştirildi", summary.modified ?? [], "file-code"),
-      makeChangeCard("Silindi", summary.deleted ?? [], "x"),
-      makeChangeCard("Takip edilmiyor", summary.untracked ?? [], "file-text"),
-    );
+    if (!total) totals.textContent = t("Kaydedilmemiş değişiklik yok.");
+    for (const [title, paths, icon] of [
+      [t("Yeni"), summary.added, "plus"],
+      [t("Değiştirildi"), summary.modified, "file-code"],
+      [t("Silindi"), summary.deleted, "x"],
+      [t("Henüz kaydedilmedi"), summary.untracked, "file-text"],
+    ]) {
+      if (paths?.length) body.append(changeGroup(title, paths, icon));
+    }
     const note = document.createElement("p");
     note.className = "text-xs text-muted";
     note.textContent =
-      "Özet çalışma ağacındaki tüm yerel değişiklikleri gösterir; değişikliğin kaynağını tek başına belirlemez.";
+      t("Bu cihazdaki tüm değişiklikler listelenir. Bunları kimin yaptığı bu özetten belirlenemez.");
     body.appendChild(note);
   }
 
@@ -137,12 +119,12 @@ function buildRestoreCard(activeRepo, state, actions) {
   const hint = document.createElement("p");
   hint.className = "text-sm text-secondary";
   hint.textContent =
-    "Seçtiğiniz sürüm yalnızca bu cihaza uygulanır. Kaydedilmemiş değişiklikler önce yerel bir kurtarma kaydına alınır.";
+    t("Seçtiğiniz sürüm yalnızca bu cihaza uygulanır. Kaydedilmemiş değişiklikler önce yerel bir kurtarma kaydına alınır.");
   body.appendChild(hint);
 
   const select = document.createElement("select");
   select.className = "select mono";
-  select.setAttribute("aria-label", "Geri dönülecek sürüm");
+  select.setAttribute("aria-label", t("Geri dönülecek sürüm"));
   const commits = Array.isArray(state.commitHistory) ? state.commitHistory : [];
   const olderCommits = commits.filter(
     (commit) => commit.oid && commit.oid !== state.repoStatus?.head_oid,
@@ -157,7 +139,7 @@ function buildRestoreCard(activeRepo, state, actions) {
   const preview = document.createElement("button");
   preview.type = "button";
   preview.className = "btn";
-  preview.textContent = "Sürümü önizle";
+  preview.textContent = t("Sürümü önizle");
   preview.disabled = olderCommits.length === 0;
   const previewRegion = document.createElement("div");
   previewRegion.className = "stack";
@@ -169,7 +151,7 @@ function buildRestoreCard(activeRepo, state, actions) {
   restore.disabled = true;
   restore.appendChild(createIcon("history", { size: 14 }));
   const restoreLabel = document.createElement("span");
-  restoreLabel.textContent = "Seçilen sürüme geri dön";
+  restoreLabel.textContent = t("Seçilen sürüme geri dön");
   restore.appendChild(restoreLabel);
   select.addEventListener("change", () => {
     previewRequest += 1;
@@ -182,18 +164,18 @@ function buildRestoreCard(activeRepo, state, actions) {
     const target = select.value;
     previewTarget = null;
     restore.disabled = true;
-    previewRegion.textContent = "Önizleme yükleniyor…";
+    previewRegion.textContent = t("Önizleme yükleniyor…");
     try {
       const diff = await actions.previewRestore(activeRepo.repo_id, target);
       if (request !== previewRequest) return;
       const caption = document.createElement("p");
-      caption.textContent = diff ? "Son kayda göre uygulanacak farklar" : "Kayıtlı dosyalarda fark yok.";
+      caption.textContent = diff ? t("Son kayda göre uygulanacak farklar") : t("Kayıtlı dosyalarda fark yok.");
       previewRegion.replaceChildren(caption);
       if (diff) previewRegion.append(renderDiffElement(diff));
       previewTarget = target;
       restore.disabled = false;
     } catch {
-      if (request === previewRequest) previewRegion.textContent = "Önizleme alınamadı. Yeniden deneyin.";
+      if (request === previewRequest) previewRegion.textContent = t("Önizleme alınamadı. Yeniden deneyin.");
     }
   });
   restore.addEventListener("click", async () => {
@@ -202,11 +184,11 @@ function buildRestoreCard(activeRepo, state, actions) {
       return;
     }
     if (typeof globalThis.confirm !== "function") {
-      actions.onShowError(new Error("Geri alma için onay iletişim kutusu kullanılamıyor."));
+      actions.onShowError(new Error(t("Geri alma için onay iletişim kutusu kullanılamıyor.")));
       return;
     }
     if (!globalThis.confirm(
-      "Seçilen sürüm bu cihaza uygulansın mı? Kaydedilmemiş çalışma önce yerel kurtarma kaydına alınacak.",
+      t("Seçilen sürüm bu cihaza uygulansın mı? Kaydedilmemiş çalışma önce yerel kurtarma kaydına alınacak."),
     )) {
       return;
     }
@@ -217,11 +199,11 @@ function buildRestoreCard(activeRepo, state, actions) {
       restore.disabled = previewTarget !== target;
     }
   });
-  body.append(select, preview, previewRegion, restore);
+  if (olderCommits.length) body.append(select, preview, previewRegion, restore);
   if (olderCommits.length === 0) {
     const empty = document.createElement("div");
     empty.className = "text-xs text-muted";
-    empty.textContent = "Geri dönülebilecek eski bir sürüm yok.";
+    empty.textContent = t("Önceki bir sürüme dönebilmek için en az iki kayıt gerekir.");
     body.appendChild(empty);
   }
   card.append(head, body);
@@ -245,7 +227,7 @@ export function renderTimeMachineView(container, activeRepo, state, actions) {
   if (!activeRepo) {
     const empty = document.createElement("div");
     empty.className = "empty-state";
-    empty.textContent = "Zaman Makinesi için önce bir depo seçin.";
+    empty.textContent = t("Geri yükleme seçeneklerini görmek için bir proje açın.");
     wrap.appendChild(empty);
   } else {
     wrap.append(

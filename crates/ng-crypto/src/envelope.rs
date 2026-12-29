@@ -42,6 +42,10 @@ pub enum ObjectType {
     AuditLog = 6,
     ProjectProfiles = 7,
     ProjectProfileRequest = 8,
+    ChatModeration = 9,
+    ProjectTaskLabels = 10,
+    ProjectChatChannels = 11,
+    LocalConversation = 12,
 }
 
 /// Mandatory authenticated associated data binding every ciphertext to its context.

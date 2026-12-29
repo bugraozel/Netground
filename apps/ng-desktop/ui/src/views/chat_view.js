@@ -1,3 +1,5 @@
+import { t } from "../i18n.js";
+import { isDisplayHint, identity } from "../identity.js";
 import { LABELS } from "../labels.js";
 /**
  * Zone 3 Chat & Feed Mode (Discord-style E2EE Hybrid):
@@ -12,16 +14,82 @@ import { createVerificationBadge, formatUnixTime } from "../security_popover.js"
 import { renderCodeText } from "../syntax.js";
 import { renderDiffElement } from "./code_view.js";
 
+import { canManageChatChannels } from "./sidebar.js";
+
 const channelScrollMemory = new Map();
+const resumeMemory = new Map();
+function currentUser(state) {
+  return state.identity?.pubkey_hash || state.members.find(m => m.is_self)?.user_pubkey_hash;
+}
+export function chatDndKey(state) {
+  return "netground.chat.dnd." + currentUser(state);
+}
 const channelDraftMemory = new Map();
+const replyMemory = new Map();
+
+function chatButton(label, click) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "btn btn-ghost btn-sm";
+  button.textContent = label;
+  button.addEventListener("click", click);
+  return button;
+}
+
+function messageMarks(msg, chat) {
+  const bar = document.createElement("div");
+  bar.className = "chat-marks";
+  const marks = msg.marks;
+  function action(label, kind, active) {
+    const button = chatButton(label, async () => {
+      button.disabled = true;
+      try { await chat.mark(msg.message_id, kind, !active); }
+      finally { button.disabled = !chat.writable; }
+    });
+    button.disabled = !chat.writable;
+    button.setAttribute("aria-pressed", String(active));
+    return button;
+  }
+  // Signed event tokens stay independent of the localized control names.
+  const options = [
+    ["\u{1f44d}", "like", t("Beğen")],
+    ["\u2764\ufe0f", "heart", t("Sevdim")],
+    ["\u{1f389}", "celebrate", t("Kutla")],
+    ["\u{1f440}", "eye", t("İnceliyorum")],
+  ];
+  function reaction([kind, icon, label], count) {
+    const button = action("", kind, !!marks?.mine?.includes(kind));
+    button.title = label;
+    button.setAttribute("aria-label", count ? label + " " + count : label);
+    button.append(createIcon(icon, { size: 16 }));
+    if (count) button.append(String(count));
+    return button;
+  }
+  for (const option of options) {
+    const count = marks?.reactions?.[option[0]];
+    if (count) bar.append(reaction(option, count));
+  }
+  if (chat.writable) {
+    const picker = document.createElement("details");
+    picker.className = "chat-picker";
+    const toggle = document.createElement("summary");
+    toggle.textContent = t("Tepki ekle");
+    picker.append(toggle);
+    for (const option of options) picker.append(reaction(option));
+    bar.append(picker);
+    if (msg.can_moderate) {
+      bar.append(action(marks?.pinned ? t("Sabitlemeyi kaldır") : t("Mesajı sabitle"), "pin", !!marks?.pinned));
+    }
+  }
+  return bar;
+}
+
+function excerpt(source) {
+  return source ? [source.author_hint, source.message.slice(0, 120)].filter(Boolean).join(" · ")
+    : t("Kaynak mesaj kullanılamıyor.");
+}
 const channelOidMemory = new Map();
 let splitPaneUseColumns = false;
-
-function avatarInitials(hint, hash) {
-  const source = String(hint || hash || "??").trim();
-  const clean = source.replace(/[^a-zA-Z0-9]/g, "");
-  return (clean.slice(0, 2) || "NG").toUpperCase();
-}
 
 function appendInlineHashText(targetEl, text, inlineCommitRefs, onOpenSplitDiff) {
   const raw = String(text ?? "");
@@ -63,7 +131,7 @@ function appendInlineHashText(targetEl, text, inlineCommitRefs, onOpenSplitDiff)
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "inline-hash-link";
-      btn.title = `${matchedRef.message_summary} — Diff panelini yanında aç`;
+      btn.title = t("{summary} — Diff panelini yanında aç", {summary: matchedRef.message_summary});
       btn.textContent = token;
       btn.addEventListener("click", () => onOpenSplitDiff(matchedRef.oid));
       targetEl.appendChild(btn);
@@ -172,7 +240,7 @@ function buildCommitPreviewCard(commit, actions) {
   hash.textContent = `#${commit.short_oid || String(commit.oid ?? "").slice(0, 8)}`;
   const summary = document.createElement("span");
   summary.className = "text-sm font-semibold";
-  summary.textContent = commit.message_summary || "İmzalı Commit";
+  summary.textContent = commit.message_summary || t("İmzalı Commit");
   left.append(hash, summary);
 
   const btns = document.createElement("div");
@@ -183,14 +251,14 @@ function buildCommitPreviewCard(commit, actions) {
   diffBtn.className = "btn btn-sm";
   diffBtn.appendChild(createIcon("columns", { size: 12 }));
   const diffLbl = document.createElement("span");
-  diffLbl.textContent = "Yanında Aç";
+  diffLbl.textContent = t("Yanında Aç");
   diffBtn.appendChild(diffLbl);
   diffBtn.addEventListener("click", () => actions.onOpenSplitDiff(commit.oid));
 
   const codeBtn = document.createElement("button");
   codeBtn.type = "button";
   codeBtn.className = "btn btn-sm btn-ghost";
-  codeBtn.textContent = "Koda Git";
+  codeBtn.textContent = t("Koda Git");
   codeBtn.addEventListener("click", () => actions.onJumpToCommit(commit.oid));
 
   btns.append(diffBtn, codeBtn);
@@ -205,13 +273,13 @@ function buildCommitPreviewCard(commit, actions) {
   if (commit.timestamp_unix) {
     parts.push(formatUnixTime(commit.timestamp_unix));
   }
-  meta.textContent = parts.join(" · ") || "Commit önizlemesi";
+  meta.textContent = parts.join(" · ") || t("Commit önizlemesi");
 
   card.append(top, meta);
   return card;
 }
 
-function buildReviewCard(msg, actions) {
+export function buildReviewCard(msg, actions) {
   const card = document.createElement("div");
   card.className = "chat-review-card";
 
@@ -228,10 +296,10 @@ function buildReviewCard(msg, actions) {
     badge.textContent = "LGTM";
   } else if (status === "changes_requested" || status === "ChangesRequested") {
     badge.className = "badge badge-danger";
-    badge.textContent = "Değişiklik İstendi";
+    badge.textContent = t("Değişiklik İstendi");
   } else {
     badge.className = "badge badge-info";
-    badge.textContent = "Satır Yorumu";
+    badge.textContent = t("Satır Yorumu");
   }
 
   const fileEl = document.createElement("span");
@@ -239,7 +307,7 @@ function buildReviewCard(msg, actions) {
   const lineRange = Array.isArray(msg.line_range)
     ? `:${msg.line_range[0]}${msg.line_range[1] !== msg.line_range[0] ? `-${msg.line_range[1]}` : ""}`
     : "";
-  fileEl.textContent = `${msg.file_path ?? "dosya"}${lineRange}`;
+  fileEl.textContent = `${msg.file_path ?? t("dosya")}${lineRange}`;
 
   left.append(badge, fileEl);
 
@@ -248,7 +316,7 @@ function buildReviewCard(msg, actions) {
   openBtn.className = "btn btn-sm";
   openBtn.appendChild(createIcon("code", { size: 12 }));
   const openLbl = document.createElement("span");
-  openLbl.textContent = "Dosyaya Git";
+  openLbl.textContent = t("Dosyaya Git");
   openBtn.appendChild(openLbl);
   openBtn.addEventListener("click", () => {
     actions.onJumpToFileLine(msg.file_path, msg.line_range, msg.commit_oid);
@@ -266,7 +334,7 @@ function buildReviewCard(msg, actions) {
     hashBtn.textContent = `#${String(msg.commit_oid).slice(0, 8)}`;
     hashBtn.addEventListener("click", () => actions.onOpenSplitDiff(msg.commit_oid));
     const lbl = document.createElement("span");
-    lbl.textContent = "üzerinde inceleme";
+    lbl.textContent = t("üzerinde inceleme");
     sub.append(hashBtn, lbl);
     card.appendChild(sub);
   }
@@ -278,24 +346,26 @@ function buildMessageVerificationBadge(verified) {
   const sigBadge = document.createElement("span");
   if (verified === true) {
     sigBadge.className = "badge badge-verified";
-    sigBadge.title = "İmza ve AEAD doğrulandı";
+    sigBadge.title = t("İmza ve AEAD doğrulandı");
     sigBadge.appendChild(createIcon("shield-check", { size: 11 }));
     const s = document.createElement("span");
-    s.textContent = "Doğrulandı";
+    s.textContent = t("Doğrulandı");
     sigBadge.appendChild(s);
   } else {
     sigBadge.className = "badge badge-warning";
-    sigBadge.title = "Mesaj imzası doğrulanmadı";
+    sigBadge.title = t("Mesaj imzası doğrulanmadı");
     sigBadge.appendChild(createIcon("shield-alert", { size: 11 }));
     const s = document.createElement("span");
-    s.textContent = "Doğrulanmadı";
+    s.textContent = t("Doğrulanmadı");
     sigBadge.appendChild(s);
   }
   return sigBadge;
 }
 
-function buildMessageItem(msg, actions) {
-  if (msg.channel === "sistem-olaylari") {
+function buildMessageItem(msg, actions, state, chat) {
+  const member = state.members.find(m => m.user_pubkey_hash === msg.author_pubkey_hash);
+  const person = identity(member, state, msg.author_hint);
+  if (msg.channel === "sistem-olaylari" && msg.kind !== "chat_note") {
     const sysCard = document.createElement("div");
     sysCard.className = "chat-system-card";
     sysCard.appendChild(createIcon("layers", { size: 14, className: "text-blue" }));
@@ -306,7 +376,7 @@ function buildMessageItem(msg, actions) {
     head.className = "row-wrap text-xs text-muted";
     const author = document.createElement("span");
     author.className = "font-semibold text-secondary";
-    author.textContent = msg.author_hint || "Sistem";
+    author.textContent = member ? person.name : t("Sistem");
     const epoch = document.createElement("span");
     epoch.className = "epoch-pill";
     epoch.textContent = `Epoch ${msg.epoch}`;
@@ -325,10 +395,14 @@ function buildMessageItem(msg, actions) {
 
   const row = document.createElement("article");
   row.className = "chat-msg";
+  if (msg.mentions?.includes(currentUser(state))) row.classList.add("is-mentioned");
+  row.dataset.messageId = msg.message_id;
+  row.tabIndex = -1;
+  chat.rows.set(msg.message_id, row);
 
   const avatar = document.createElement("div");
   avatar.className = "chat-msg-avatar";
-  avatar.textContent = avatarInitials(msg.author_hint, msg.author_pubkey_hash);
+  avatar.textContent = person.initials;
 
   const body = document.createElement("div");
   body.className = "chat-msg-body";
@@ -338,19 +412,26 @@ function buildMessageItem(msg, actions) {
 
   const author = document.createElement("span");
   author.className = "chat-msg-author";
-  author.textContent = msg.author_hint || "Anonim Üye";
+  author.textContent = person.name;
 
-  const hashPill = document.createElement("span");
-  hashPill.className = "epoch-pill";
-  hashPill.textContent = String(msg.author_pubkey_hash ?? "").slice(0, 8);
-
+  const handle = document.createElement("span");
+  handle.className = "text-secondary";
+  handle.textContent = person.handle;
   const time = document.createElement("span");
   time.className = "chat-msg-time";
   time.textContent = formatUnixTime(msg.created_at_unix);
 
   const sigBadge = buildMessageVerificationBadge(msg.verified);
 
-  meta.append(author, hashPill, time, sigBadge);
+  meta.append(author);
+  if (!member?.confirmed_profile && isDisplayHint(msg.author_hint)) {
+    const pending = document.createElement("span");
+    pending.className = "text-xs text-muted";
+    pending.textContent = t("Ad onaylanmadı");
+    meta.append(pending);
+  }
+  if (person.handle) meta.append(handle);
+  meta.append(time, sigBadge);
 
   if (msg.kind === "commit_ping") {
     const pingTag = document.createElement("span");
@@ -361,9 +442,59 @@ function buildMessageItem(msg, actions) {
 
   const text = document.createElement("div");
   text.className = "chat-msg-text";
-  appendRichMessageContent(text, msg.message, msg.inline_commit_refs, actions.onOpenSplitDiff);
+  if (msg.hidden) {
+    text.textContent = t("Bu mesaj gizlendi.");
+  } else if (msg.retracted) {
+    text.textContent = t("Bu mesaj geri çekildi.");
+  } else {
+    appendRichMessageContent(text, msg.message, msg.inline_commit_refs, actions.onOpenSplitDiff);
+  }
+  if (msg.is_reply && !msg.hidden) {
+    const source = chat.sources.get(msg.reply_to);
+    if (source) {
+      const jump = chatButton(excerpt(source), () => {
+        const target = chat.rows.get(source.message_id);
+        target?.scrollIntoView({ block: "center" });
+        target?.focus({ preventScroll: true });
+      });
+      jump.className = "chat-reply-link";
+      body.append(jump);
+    } else {
+      const unavailable = document.createElement("span");
+      unavailable.className = "text-xs text-muted";
+      unavailable.textContent = excerpt(null);
+      body.append(unavailable);
+    }
+  }
+  if (msg.generation && !msg.hidden && !msg.retracted) {
+    const edited = document.createElement("span");
+    edited.className = "text-xs text-muted";
+    edited.textContent = t("Düzenlendi");
+    meta.append(edited);
+  }
+  if (chat.writable && chat.sources.has(msg.message_id)) {
+    meta.append(chatButton(t("Yanıtla"), () => chat.reply(msg.message_id)));
+    if (msg.can_edit) meta.append(chatButton(t("Mesajı düzenle"), () => actions.onReviseMessage(msg, false)));
+    if (msg.can_retract) meta.append(chatButton(t("Mesajı geri çek"), () => actions.onReviseMessage(msg, true)));
+  }
+  if (msg.can_moderate && !msg.retracted && actions.onSetChatMessageHidden) {
+    const visibility = document.createElement("button");
+    visibility.type = "button";
+    visibility.className = "btn btn-ghost btn-sm";
+    visibility.textContent = msg.hidden ? t("Mesajı geri aç") : t("Mesajı gizle");
+    visibility.addEventListener("click", async () => {
+      visibility.disabled = true;
+      try {
+        await actions.onSetChatMessageHidden(msg);
+      } finally {
+        visibility.disabled = false;
+      }
+    });
+    meta.append(visibility);
+  }
 
   body.append(meta, text);
+  if (chat.sources.has(msg.message_id)) body.append(messageMarks(msg, chat));
 
   if (msg.kind === "review_comment") {
     body.appendChild(buildReviewCard(msg, actions));
@@ -384,7 +515,7 @@ function buildMessageItem(msg, actions) {
           oid: msg.commit_oid,
           short_oid: String(msg.commit_oid).slice(0, 8),
           message_summary: msg.message,
-          author_name: msg.author_hint,
+          author_name: person.name,
           timestamp_unix: msg.created_at_unix,
         },
         actions,
@@ -399,7 +530,7 @@ function buildMessageItem(msg, actions) {
 function buildSplitDiffPane(splitDiffCommit, actions) {
   const pane = document.createElement("section");
   pane.className = "split-diff-pane";
-  pane.setAttribute("aria-label", "Yan Yana Commit Fark Paneli");
+  pane.setAttribute("aria-label", t("Yan Yana Commit Fark Paneli"));
 
   const header = document.createElement("div");
   header.className = "split-diff-header";
@@ -411,7 +542,7 @@ function buildSplitDiffPane(splitDiffCommit, actions) {
   hash.textContent = `#${splitDiffCommit.summary?.short_oid || String(splitDiffCommit.oid ?? "").slice(0, 8)}`;
   const title = document.createElement("span");
   title.className = "text-sm font-semibold truncate";
-  title.textContent = splitDiffCommit.summary?.message_summary || "Commit Farkı";
+  title.textContent = splitDiffCommit.summary?.message_summary || t("Commit Farkı");
   left.append(hash, title);
 
   const right = document.createElement("div");
@@ -424,7 +555,7 @@ function buildSplitDiffPane(splitDiffCommit, actions) {
   const modeBtn = document.createElement("button");
   modeBtn.type = "button";
   modeBtn.className = "btn btn-sm btn-ghost";
-  modeBtn.title = splitPaneUseColumns ? "Birleşik görünüme geç" : "Yan yana görünüme geç";
+  modeBtn.title = splitPaneUseColumns ? t("Birleşik görünüme geç") : t("Yan yana görünüme geç");
   modeBtn.setAttribute("aria-label", modeBtn.title);
   modeBtn.appendChild(createIcon("columns", { size: 13 }));
   modeBtn.addEventListener("click", () => {
@@ -435,13 +566,13 @@ function buildSplitDiffPane(splitDiffCommit, actions) {
   const codeBtn = document.createElement("button");
   codeBtn.type = "button";
   codeBtn.className = "btn btn-sm btn-ghost";
-  codeBtn.textContent = "Koda Git";
+  codeBtn.textContent = t("Koda Git");
   codeBtn.addEventListener("click", () => actions.onJumpToCommit(splitDiffCommit.oid));
 
   const closeBtn = document.createElement("button");
   closeBtn.type = "button";
   closeBtn.className = "btn btn-ghost btn-icon";
-  closeBtn.setAttribute("aria-label", "Diff panelini kapat");
+  closeBtn.setAttribute("aria-label", t("Diff panelini kapat"));
   closeBtn.appendChild(createIcon("x", { size: 15 }));
   closeBtn.addEventListener("click", () => actions.onCloseSplitDiff());
 
@@ -483,7 +614,27 @@ export function renderChatView(container, activeRepo, state, actions) {
     return;
   }
 
-  const scrollKey = `${activeRepo.repo_id}:${state.activeChannel}`;
+  const channel = state.channels.find(ch => (ch.id ?? ch.name) === state.activeChannel);
+  const displayName = channel?.name ?? state.activeChannel;
+  const selfId = currentUser(state);
+  const scrollKey = `${selfId}:${activeRepo.repo_id}:${state.activeChannel}`;
+  if (channel && selfId && !resumeMemory.has(scrollKey)) {
+    const initial = { ...channel.resume };
+    resumeMemory.set(scrollKey, initial);
+    if (initial.draft) channelDraftMemory.set(scrollKey, initial.draft);
+    if (initial.oid) channelOidMemory.set(scrollKey, initial.oid);
+    if (initial.reply_to) replyMemory.set(scrollKey, initial.reply_to);
+  }
+  const resume = channel && resumeMemory.get(scrollKey);
+  function persist() {
+    if (!resume) return;
+    Object.assign(resume, {
+      draft: channelDraftMemory.get(scrollKey) ?? "",
+      oid: channelOidMemory.get(scrollKey) ?? "",
+      reply_to: replyMemory.get(scrollKey) ?? null,
+    });
+    void actions.onSaveConversation(scrollKey, activeRepo.repo_id, state.activeChannel, { ...resume });
+  }
   const prevScrollEl = container.querySelector(".chat-messages");
   if (prevScrollEl && prevScrollEl.dataset.scrollKey) {
     const atBottom =
@@ -503,17 +654,14 @@ export function renderChatView(container, activeRepo, state, actions) {
 
   const leftHead = document.createElement("div");
   leftHead.className = "row";
-  leftHead.appendChild(createIcon("hash", { size: 15, className: "text-blue" }));
-  const chTitle = document.createElement("span");
-  chTitle.className = "font-semibold";
-  chTitle.textContent = state.activeChannel;
+  leftHead.appendChild(createIcon("lock", { size: 15 }));
   const countBadge = document.createElement("span");
   countBadge.className = "nav-badge";
-  countBadge.textContent = `${state.messages.length} mesaj`;
+  countBadge.textContent = t("{count} mesaj", {count: state.messages.length});
   const e2eeNote = document.createElement("span");
   e2eeNote.className = "text-xs text-muted";
-  e2eeNote.textContent = "Şifreli sohbet";
-  leftHead.append(chTitle, countBadge, e2eeNote);
+  e2eeNote.textContent = t("Şifreli sohbet");
+  leftHead.append(e2eeNote, countBadge);
 
   const fetchBtn = document.createElement("button");
   fetchBtn.type = "button";
@@ -525,14 +673,97 @@ export function renderChatView(container, activeRepo, state, actions) {
   fetchBtn.appendChild(fetchLbl);
   fetchBtn.addEventListener("click", () => actions.onFetchAndRefresh());
 
-  subheader.append(leftHead, fetchBtn);
+  const controls = document.createElement("div");
+  controls.className = "row-wrap";
+  if (channel && canManageChatChannels(state) &&
+      !["genel", "sistem-olaylari"].includes(state.activeChannel)) {
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "btn btn-sm";
+    edit.append(createIcon(channel.archived ? "history" : "settings", { size: 14 }),
+      channel.archived ? t("Kanalı geri aç") : t("Kanalı düzenle"));
+    edit.addEventListener("click", () => actions.onOpenChannelEditor(channel));
+    controls.append(edit);
+  }
+  function tool(icon, label, run) {
+    const button = chatButton(label, run);
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.replaceChildren(createIcon(icon, { size: 16 }));
+    controls.append(button);
+    return button;
+  }
+  tool("search", t("Mesajlarda ara") + " (Ctrl+F)", actions.onSearchChat);
+  if (resume) {
+    const mute = tool("bell-off", t("Kanalı sessize al"), () => {
+      resume.muted = !resume.muted;
+      mute.setAttribute("aria-pressed", String(resume.muted));
+      persist();
+    });
+    mute.dataset.chatMute = "";
+    mute.setAttribute("aria-pressed", String(Boolean(resume.muted)));
+  }
+  if (selfId) {
+    const key = chatDndKey(state);
+    const dnd = tool("moon", t("Rahatsız etme"), () => {
+      const quiet = localStorage.getItem(key) !== "1";
+      localStorage.setItem(key, quiet ? "1" : "0");
+      dnd.setAttribute("aria-pressed", String(quiet));
+    });
+    dnd.dataset.chatDnd = "";
+    dnd.setAttribute("aria-pressed", String(localStorage.getItem(key) === "1"));
+  }
+  controls.append(fetchBtn);
+  subheader.append(leftHead, controls);
+  if (channel?.details?.topic) {
+    const topic = document.createElement("div");
+    topic.className = "channel-topic";
+    topic.textContent = channel.details.topic;
+    subheader.append(topic);
+  }
 
   const msgList = document.createElement("div");
   msgList.className = "chat-messages";
   msgList.dataset.scrollKey = scrollKey;
+  const readOnly = state.members.some(member => member.is_self && member.role === "ReadOnly");
+  const chat = {
+    writable: !channel?.archived && !readOnly,
+    sources: new Map(state.messages.filter(m => m.kind === "chat_note" && !m.hidden && !m.retracted && m.message_id)
+      .map(m => [m.message_id, m])),
+    rows: new Map(),
+    mark(target, kind, enabled) {
+      return actions.onSendChannelMessage(state.activeChannel, "", null, null,
+        { repoId: activeRepo.repo_id, target, kind, enabled });
+    },
+    reply(id) {
+      if (sending) return;
+      if (id) replyMemory.set(scrollKey, id);
+      else replyMemory.delete(scrollKey);
+      persist();
+      updateReply();
+      textarea.focus();
+    },
+  };
+  const pins = [...chat.sources.values()].filter(m => m.marks?.pinned);
+  if (pins.length) {
+    const panel = document.createElement("details");
+    panel.className = "chat-pins";
+    const summary = document.createElement("summary");
+    summary.textContent = t("Sabitlenen mesajlar") + " (" + pins.length + ")";
+    panel.append(summary);
+    for (const pin of pins) {
+      panel.append(chatButton(excerpt(pin), () => {
+        panel.open = false;
+        const target = chat.rows.get(pin.message_id);
+        target?.scrollIntoView({ block: "center" });
+        target?.focus({ preventScroll: true });
+      }));
+    }
+    subheader.append(panel);
+  }
   msgList.dataset.msgCount = String(state.messages.length);
   msgList.setAttribute("role", "log");
-  msgList.setAttribute("aria-label", `#${state.activeChannel} şifreli mesaj akışı`);
+  msgList.setAttribute("aria-label", t("#{channel} şifreli mesaj akışı", {channel: displayName}));
 
   if (state.channelLoadStatus === "error") {
     const warning = document.createElement("div");
@@ -541,10 +772,13 @@ export function renderChatView(container, activeRepo, state, actions) {
     const retry = document.createElement("button");
     retry.type = "button";
     retry.className = "btn";
-    retry.textContent = "Yeniden dene";
+    retry.textContent = t("Yeniden dene");
     retry.addEventListener("click", () => actions.onSelectChannel(state.activeChannel));
-    warning.append("Bu kanalın mesajları yüklenemedi.", retry);
+    warning.append(t("Bu kanalın mesajları yüklenemedi."), retry);
     msgList.append(warning);
+    chatPane.append(subheader, msgList);
+    container.replaceChildren(chatPane);
+    return;
   }
 
   if (state.messages.length === 0 && state.channelLoadStatus !== "error") {
@@ -554,16 +788,16 @@ export function renderChatView(container, activeRepo, state, actions) {
     const title = document.createElement("div");
     title.className = "empty-state-title";
     title.textContent = state.channelLoadStatus === "ready"
-      ? `#${state.activeChannel} kanalında henüz mesaj yok`
-      : "Mesajlar yükleniyor…";
+      ? t("#{channel} kanalında henüz mesaj yok", {channel: displayName})
+      : t("Mesajlar yükleniyor…");
     const desc = document.createElement("div");
     desc.className = "empty-state-desc";
-    desc.textContent = state.channelLoadStatus === "ready" ? "Ekibinize bir mesaj yazın." : "";
+    desc.textContent = state.channelLoadStatus === "ready" && !channel?.archived ? t("Ekibinize bir mesaj yazın.") : "";
     empty.append(title, desc);
     msgList.appendChild(empty);
   } else {
     for (const msg of state.messages) {
-      msgList.appendChild(buildMessageItem(msg, actions));
+      msgList.appendChild(buildMessageItem(msg, actions, state, chat));
     }
   }
 
@@ -573,11 +807,39 @@ export function renderChatView(container, activeRepo, state, actions) {
 
   const textarea = document.createElement("textarea");
   textarea.className = "textarea";
-  textarea.placeholder = `#${state.activeChannel} kanalına mesaj yaz…`;
-  textarea.setAttribute("aria-label", "Mesaj metni");
+  textarea.placeholder = t("#{channel} kanalına mesaj yaz…", {channel: displayName});
+  textarea.setAttribute("aria-label", t("Mesaj metni"));
   textarea.value = channelDraftMemory.get(scrollKey) ?? "";
+  const suggestions = document.createElement("div");
+  suggestions.className = "chat-suggestions";
+  function suggest() {
+    suggestions.replaceChildren();
+    const end = textarea.selectionStart;
+    const match = textarea.value.slice(0, end).match(/(?:^|\s)@([a-zA-Z0-9_]{0,32})$/);
+    if (!match || end !== textarea.selectionEnd) return;
+    for (const member of state.members) {
+      const person = identity(member, state);
+      if (!person.handle.startsWith("@" + match[1].toLowerCase())) continue;
+      const button = chatButton(person.name + " " + person.handle, () => {
+        textarea.setRangeText(person.handle + " ", end - match[1].length - 1, end, "end");
+        textarea.focus();
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      button.addEventListener("keydown", event => {
+        if (event.key === "Escape") {
+          suggestions.replaceChildren();
+          textarea.focus();
+          event.stopPropagation();
+        }
+      });
+      suggestions.append(button);
+      if (suggestions.childElementCount === 6) break;
+    }
+  }
   textarea.addEventListener("input", () => {
+    suggest();
     channelDraftMemory.set(scrollKey, textarea.value);
+    persist();
   });
 
   const bar = document.createElement("div");
@@ -586,11 +848,12 @@ export function renderChatView(container, activeRepo, state, actions) {
   const oidInput = document.createElement("input");
   oidInput.type = "text";
   oidInput.className = "input mono";
-  oidInput.placeholder = "Değişiklik bağlantısı veya kimliği";
+  oidInput.placeholder = t("Değişiklik bağlantısı veya kimliği");
   oidInput.setAttribute("aria-label", "Commit OID");
   oidInput.value = channelOidMemory.get(scrollKey) ?? "";
   oidInput.addEventListener("input", () => {
     channelOidMemory.set(scrollKey, oidInput.value);
+    persist();
   });
 
   const pingBtn = document.createElement("button");
@@ -598,7 +861,7 @@ export function renderChatView(container, activeRepo, state, actions) {
   pingBtn.className = "btn btn-sm";
   pingBtn.appendChild(createIcon("git-commit", { size: 13 }));
   const pingLbl = document.createElement("span");
-  pingLbl.textContent = "Değişiklik ekle";
+  pingLbl.textContent = t("Mesajla paylaş");
   pingBtn.appendChild(pingLbl);
 
   const sendBtn = document.createElement("button");
@@ -606,21 +869,22 @@ export function renderChatView(container, activeRepo, state, actions) {
   sendBtn.className = "btn btn-sm btn-primary";
   sendBtn.appendChild(createIcon("send", { size: 13 }));
   const sendLbl = document.createElement("span");
-  sendLbl.textContent = "Gönder";
+  sendLbl.textContent = t("Gönder");
   sendBtn.appendChild(sendLbl);
+
 
   let sending = false;
 
   function setComposerBusy(busy) {
     sending = busy;
     sendBtn.disabled = busy;
-    pingBtn.disabled = busy;
+    pingBtn.disabled = busy || replyMemory.has(scrollKey);
     textarea.disabled = busy;
     oidInput.disabled = busy;
   }
 
   async function doSendMessage() {
-    if (sending) {
+    if (sending || readOnly) {
       return;
     }
     const text = textarea.value.trim();
@@ -629,10 +893,15 @@ export function renderChatView(container, activeRepo, state, actions) {
     }
     setComposerBusy(true);
     try {
-      const ok = await actions.onSendChannelMessage(state.activeChannel, text);
+      const target = replyMemory.get(scrollKey);
+      replyMemory.delete(scrollKey);
+      const ok = await actions.onSendChannelMessage(state.activeChannel, text, target);
+      if (ok === false && target) replyMemory.set(scrollKey, target);
+      updateReply();
       if (ok !== false) {
         if (channelDraftMemory.get(scrollKey)?.trim() === text) {
           channelDraftMemory.delete(scrollKey);
+          persist();
           const visibleComposer = container.querySelector(".chat-composer textarea");
           const visibleLog = container.querySelector(".chat-messages");
           if (visibleLog?.dataset.scrollKey === scrollKey && visibleComposer?.value.trim() === text) {
@@ -646,7 +915,7 @@ export function renderChatView(container, activeRepo, state, actions) {
   }
 
   pingBtn.addEventListener("click", async () => {
-    if (sending) {
+    if (sending || readOnly) {
       return;
     }
     const text = textarea.value.trim();
@@ -659,6 +928,7 @@ export function renderChatView(container, activeRepo, state, actions) {
       if (ok !== false) {
         channelDraftMemory.delete(scrollKey);
         channelOidMemory.delete(scrollKey);
+        persist();
         textarea.value = "";
         oidInput.value = "";
       }
@@ -673,7 +943,18 @@ export function renderChatView(container, activeRepo, state, actions) {
   });
 
   textarea.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (!event.isComposing && suggestions.childElementCount && ["ArrowDown", "Escape"].includes(event.key)) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === "ArrowDown") suggestions.firstChild.focus();
+      else suggestions.replaceChildren();
+      return;
+    }
+    if (event.key === "Escape" && !event.isComposing && replyMemory.has(scrollKey)) {
+      event.preventDefault();
+      event.stopPropagation();
+      chat.reply(null);
+    } else if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       if (!sending) {
         doSendMessage();
@@ -681,10 +962,49 @@ export function renderChatView(container, activeRepo, state, actions) {
     }
   });
 
-  bar.append(oidInput, pingBtn, sendBtn);
-  composer.append(textarea, bar);
+  const share = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.textContent = t("Değişiklik paylaş");
+  share.open = Boolean(oidInput.value);
+  const fields = document.createElement("div");
+  fields.className = "row-wrap";
+  fields.append(oidInput, pingBtn);
+  oidInput.addEventListener("keydown", event => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      pingBtn.click();
+    }
+  });
+  share.append(summary, fields);
+  bar.append(share, sendBtn);
+  if (readOnly) {
+    setComposerBusy(true);
+    textarea.placeholder = t("Salt okunur erişimle mesaj gönderemezsin.");
+  }
+  const context = document.createElement("div");
+  context.className = "chat-context";
+  function updateReply() {
+    const target = replyMemory.get(scrollKey);
+    context.hidden = !target;
+    context.replaceChildren();
+    pingBtn.disabled = readOnly || sending || !!target;
+    if (!target) return;
+    const preview = document.createElement("span");
+    preview.textContent = t("Yanıtla") + " · " + excerpt(chat.sources.get(target));
+    context.append(preview, chatButton(t("Vazgeç"), () => chat.reply(null)));
+  }
+  updateReply();
+  composer.append(context, suggestions, textarea, bar);
 
-  chatPane.append(subheader, msgList, composer);
+  chatPane.append(subheader, msgList);
+  if (channel?.archived) {
+    const archived = document.createElement("div");
+    archived.className = "chat-composer text-muted";
+    archived.append(createIcon("archive", { size: 16 }), t(" Kanal arşivlendi. Mesaj geçmişini okuyabilirsiniz."));
+    chatPane.append(archived);
+  } else {
+    chatPane.append(composer);
+  }
 
   if (state.splitDiffCommit) {
     const layout = document.createElement("div");
@@ -696,13 +1016,27 @@ export function renderChatView(container, activeRepo, state, actions) {
   }
 
   const saved = channelScrollMemory.get(scrollKey);
-  if (saved) {
-    if (saved.atBottom || state.messages.length > saved.count) {
-      msgList.scrollTop = msgList.scrollHeight;
-    } else {
-      msgList.scrollTop = saved.top;
-    }
+  const anchor = chat.rows.get(resume?.last_read);
+  const latest = state.messages.at(-1)?.message_id;
+  if (anchor && latest !== resume.last_read) {
+    const jump = chatButton(t("Son okunan mesaja git"), () => {
+      anchor.scrollIntoView({block: "center"});
+      anchor.focus({preventScroll:true});
+    });
+    controls.prepend(jump);
+    if (!saved || saved.atBottom) anchor.scrollIntoView({block: "start"});
+    else msgList.scrollTop = saved.top;
   } else {
-    msgList.scrollTop = msgList.scrollHeight;
+    msgList.scrollTop = saved && !saved.atBottom ? saved.top : msgList.scrollHeight;
   }
+  function markRead() {
+    if (!resume || !latest || resume.last_read === latest || document.hidden ||
+        !msgList.isConnected || !msgList.clientHeight || state.channelLoadStatus !== "ready") return;
+    if (msgList.scrollHeight - msgList.scrollTop - msgList.clientHeight < 28) {
+      resume.last_read = latest;
+      persist();
+    }
+  }
+  msgList.addEventListener("scroll", markRead, {passive:true});
+  requestAnimationFrame(markRead);
 }

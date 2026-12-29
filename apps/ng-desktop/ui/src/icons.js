@@ -6,6 +6,9 @@
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 const ICON_DEFS = Object.freeze({
+  "star": [
+    ["path", { d: "M12 2 15 8.5 22 9.5 17 14.5 18.2 22 12 18.5 5.8 22 7 14.5 2 9.5 9 8.5Z" }],
+  ],
   "shield": [
     ["path", { d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" }],
   ],
@@ -93,6 +96,10 @@ const ICON_DEFS = Object.freeze({
     ["ellipse", { cx: "12", cy: "5", rx: "9", ry: "3" }],
     ["path", { d: "M3 5v14a9 3 0 0 0 18 0V5" }],
     ["path", { d: "M3 12a9 3 0 0 0 18 0" }],
+  ],
+  "moon": [["path", { d: "M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10Z" }]],
+  "bell-off": [
+    ["path", { d: "M3 3l18 18M6 7v3c0 4-2 5-3 7h14M10 21h4M9 4a6 6 0 0 1 9 5v2l1 3" }],
   ],
   "search": [
     ["circle", { cx: "11", cy: "11", r: "8" }],
@@ -224,6 +231,15 @@ const ICON_DEFS = Object.freeze({
   "send": [
     ["line", { x1: "22", y1: "2", x2: "11", y2: "13" }],
     ["polygon", { points: "22 2 15 22 11 13 2 9 22 2" }],
+  ],
+  "like": [
+    ["path", { d: "M7 10H3v11h4zM7 10l5-8c2 0 3 1 3 3l-1 4h5a2 2 0 0 1 2 2.5l-2 8a2 2 0 0 1-2 1.5H7" }],
+  ],
+  "heart": [
+    ["path", { d: "M12 21 4 13C-2 6 6-1 12 6c6-7 14 0 8 7z" }],
+  ],
+  "celebrate": [
+    ["path", { d: "m3 21 5-14 9 9zM6 13l5 5m2-11 2-4m2 8 5-1m-6-2 4-4M9 3h1m10 12h1" }],
   ],
   "eye": [
     ["path", { d: "M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" }],

@@ -1,5 +1,6 @@
 use ng_core::{
-    init_identity_local, load_repo_state, AllowAllGate, MemoryVault, RepoSyncMode, SecretVault,
+    init_identity_local, load_repo_state, save_repo_state, AllowAllGate, LocalStore, MemoryVault,
+    RepoSyncMode, SecretVault,
 };
 use ng_crypto::*;
 use ng_p2p::*;
@@ -16,6 +17,70 @@ async fn user(dir: &Path) -> P2pResult<P2pClient> {
 fn commit(p: &Path, text: &str) {
     fs::write(p.join("readme"), text).unwrap();
     create_worktree_commit(p, text, "user", "u@example.com", None).unwrap();
+}
+
+#[tokio::test]
+async fn empty_project_name_survives_join_and_repairs_existing_copy() -> P2pResult<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let admin = user(&root.join("admin")).await?;
+    let member_state_dir = root.join("member");
+    let member = user(&member_state_dir).await?;
+    let source = root.join("source");
+    let joined = root.join("joined");
+    let name = "Atlas Ortak Çalışma";
+    let id = admin
+        .init_repo(&source, name, RepoPolicy::default(), None)
+        .await?;
+    fs::write(source.join("local-draft.txt"), "unpublished")?;
+    admin
+        .invite_member(&source, &member.identity, Role::Member)
+        .await?;
+    let ticket = admin.node.ticket(Some(id)).await?;
+    assert_eq!(member.clone_repo(&joined, &ticket).await?, id);
+    let registry = LocalStore::new(&member_state_dir);
+    let state = load_repo_state(&joined)?;
+    assert_eq!(state.repo_name, name);
+    assert!(member.materialize_local(&joined).await?.is_empty());
+    assert!(!joined.join("local-draft.txt").exists());
+    assert_eq!(
+        state
+            .current_epoch()?
+            .member_role(&member.identity.pubkey_hash()),
+        Some(Role::Member)
+    );
+    let mut entry = registry.list_repos()?.remove(0);
+    assert_eq!(entry.repo_name, name);
+    let mut state = state;
+    state.repo_name = "Üyenin yazdığı ad".into();
+    save_repo_state(&joined, &state)?;
+    member.push(&joined, None).await?;
+    let original = load_repo_state(&joined)?;
+    let mut state = original.clone();
+    state.repo_name = id.to_string();
+    entry.repo_name = id.to_string();
+    save_repo_state(&joined, &state)?;
+    registry.register_repo(entry.clone())?;
+
+    assert!(member.fetch(&joined, &ticket).await?.is_empty());
+    let repaired = load_repo_state(&joined)?;
+    assert_eq!(repaired.repo_name, name);
+    assert_eq!(repaired.repo_id, original.repo_id);
+    assert_eq!(repaired.epochs, original.epochs);
+    assert_eq!(repaired.latest_manifest, original.latest_manifest);
+    assert_eq!(registry.list_repos()?[0].repo_name, name);
+    let mut named_copy = repaired;
+    named_copy.repo_name = "Mevcut yerel ad".into();
+    entry.repo_name = named_copy.repo_name.clone();
+    save_repo_state(&joined, &named_copy)?;
+    registry.register_repo(entry)?;
+    member.materialize_local(&joined).await?;
+    assert_eq!(load_repo_state(&joined)?.repo_name, named_copy.repo_name);
+    assert_eq!(registry.list_repos()?[0].repo_name, named_copy.repo_name);
+    assert_eq!(load_repo_state(&source)?.repo_name, name);
+    member.node.shutdown().await?;
+    admin.node.shutdown().await?;
+    Ok(())
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn collab() -> P2pResult<()> {
@@ -69,6 +134,13 @@ async fn collab() -> P2pResult<()> {
         None,
     )
     .await?;
+    let previous = bob.read_verified_feed(&b).await?;
+    LocalStore::new(root.join("b")).save_member_profile_draft(
+        id,
+        &bob.stream().author_pubkey_hash,
+        "Bob QA",
+        "bob_qa",
+    )?;
     bob.send_social_event(
         &b,
         SocialEventKind::ChatNote {
@@ -81,6 +153,11 @@ async fn collab() -> P2pResult<()> {
     assert!(
         matches!(&alice.read_feed(&a).await?[1].kind,SocialEventKind::ChatNote{message,..} if message=="knk güncelledim")
     );
+    let feed = alice.read_verified_feed(&a).await?;
+    assert_eq!(feed[0].event_hash, previous[0].event_hash);
+    assert_eq!(feed[0].payload.author_display_hint, "");
+    assert_eq!(feed[1].payload.author_display_hint, "Bob QA");
+    assert_eq!(feed[1].author_pubkey_hash, bob.stream().author_pubkey_hash);
     let bt = bob.node.ticket(Some(id)).await?;
     let refs = alice.fetch(&a, &bt).await?;
     let remote = refs

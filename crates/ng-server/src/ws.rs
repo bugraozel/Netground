@@ -111,7 +111,7 @@ async fn ensure_active_member(
         &access.latest_epoch,
         access.role,
         user,
-        &[Role::Admin, Role::Member, Role::ReadOnly],
+        &[Role::Admin, Role::Member, Role::ReadOnly, Role::Moderator],
     )?;
     Ok(())
 }

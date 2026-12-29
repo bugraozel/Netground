@@ -262,6 +262,7 @@ pub enum AgentTierArg {
     Read,
     Draft,
     WriteGuarded,
+    ProjectFull,
 }
 
 impl From<AgentTierArg> for AgentTier {
@@ -270,6 +271,7 @@ impl From<AgentTierArg> for AgentTier {
             AgentTierArg::Read => Self::Read,
             AgentTierArg::Draft => Self::Draft,
             AgentTierArg::WriteGuarded => Self::WriteGuarded,
+            AgentTierArg::ProjectFull => Self::ProjectFull,
         }
     }
 }
@@ -282,7 +284,7 @@ pub struct McpPolicyGrantArgs {
     /// Tracked repository UUID or local repository path.
     #[arg(long)]
     pub repo: String,
-    /// Authorization tier (`read`, `draft`, or `write-guarded`; `admin` is forbidden).
+    /// Project access tier. `project-full` skips approval unless the project requires it.
     #[arg(long, value_enum)]
     pub tier: AgentTierArg,
 }
@@ -805,7 +807,8 @@ pub async fn execute_cli(cli: Cli, ctx: &CliContext) -> Result<String, CliError>
         }
         Command::Feed(args) => {
             let client = build_offline_client(ctx, &data_dir);
-            let items = client.read_feed(&args.path).await?;
+            let mut items = client.read_feed(&args.path).await?;
+            ng_core::chat::project(&mut items);
             let fingerprint = client.state_root_fingerprint(&args.path)?;
             Ok(format_feed_output(
                 &items,
@@ -1346,6 +1349,7 @@ fn format_role(role: Role) -> &'static str {
         Role::Admin => "admin",
         Role::Member => "member",
         Role::ReadOnly => "read-only",
+        Role::Moderator => "moderator",
     }
 }
 
@@ -1380,6 +1384,7 @@ pub fn format_feed_output(
         return lines.join("\n");
     }
 
+    let visibility = ng_core::chat_visibility(items);
     for item in items {
         let rel = format_relative_timestamp(item.payload.created_at_unix, now_unix);
         let author = if item.payload.author_display_hint.is_empty() {
@@ -1414,6 +1419,16 @@ pub fn format_feed_output(
                 ));
             }
             SocialEventKind::ChatNote { message, mentions } => {
+                if visibility
+                    .get(&item.event_hash)
+                    .is_some_and(|change| change.hidden)
+                {
+                    lines.push(format!(
+                        "#{} [e{}] {} ({}) note — [message hidden]",
+                        item.seq, item.epoch, author, rel
+                    ));
+                    continue;
+                }
                 let message = sanitize(message);
                 let mention_suffix = if mentions.is_empty() {
                     String::new()
@@ -1426,6 +1441,9 @@ pub fn format_feed_output(
                     item.seq, item.epoch, author, rel, message, mention_suffix
                 ));
             }
+            SocialEventKind::ChatVisibility { .. }
+            | SocialEventKind::TaskLabels { .. }
+            | SocialEventKind::ChatChannels { .. } => {}
             SocialEventKind::ReviewComment {
                 commit_oid,
                 file_path,

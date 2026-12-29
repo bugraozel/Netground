@@ -5,11 +5,11 @@
 
   /* Core Surfaces */
   --bg-rail: #090B0E;
-  --bg-canvas: #0E1014;
+  --bg-canvas: #171b23;
   --bg-sidebar: #12151C;
-  --bg-elevated: #161920;
-  --bg-hover: #1D212B;
-  --bg-active: #232836;
+  --bg-elevated: #1d2330;
+  --bg-hover: #262e3d;
+  --bg-active: #2c384c;
   --bg-code: #0B0D11;
   --bg-overlay: rgba(5, 7, 10, 0.74);
 
@@ -17,11 +17,12 @@
   --border-subtle: #1E2330;
   --border-default: #262C3A;
   --border-strong: #343C4F;
+  --border-control: #6b7d97;
 
   /* Text Hierarchy */
   --text-primary: #E6EDF3;
   --text-secondary: #9CA6B8;
-  --text-muted: #6C7689;
+  --text-muted: #a2aec1;
   --text-inverse: #090B0E;
 
   /* Semantic Accents */
@@ -29,7 +30,7 @@
   --accent-green-soft: rgba(34, 197, 94, 0.12);
   --accent-green-border: rgba(34, 197, 94, 0.36);
 
-  --accent-blue: #3B82F6;
+  --accent-blue: #79b4ff;
   --accent-blue-soft: rgba(59, 130, 246, 0.13);
   --accent-blue-border: rgba(59, 130, 246, 0.38);
 
@@ -37,7 +38,7 @@
   --accent-amber-soft: rgba(245, 158, 11, 0.12);
   --accent-amber-border: rgba(245, 158, 11, 0.38);
 
-  --accent-red: #EF4444;
+  --accent-red: #ff8585;
   --accent-red-soft: rgba(239, 68, 68, 0.12);
   --accent-red-border: rgba(239, 68, 68, 0.38);
 
@@ -52,7 +53,7 @@
   --tok-kw: #A78BFA;
   --tok-str: #86EFAC;
   --tok-num: #FCD34D;
-  --tok-com: #64748B;
+  --tok-com: #97a5bc;
   --tok-fn: #60A5FA;
   --tok-type: #38BDF8;
   --tok-attr: #FDBA74;
@@ -65,9 +66,9 @@
   --font-sans: "Inter", "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "Geist Mono", "Cascadia Code", "SFMono-Regular", Consolas, ui-monospace, monospace;
 
-  --text-xs: 11px;
-  --text-sm: 12px;
-  --text-base: 13px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
   --text-md: 14px;
   --text-lg: 16px;
   --text-xl: 20px;
@@ -94,9 +95,9 @@
 
   /* Shell Dimensions */
   --rail-width: 60px;
-  --sidebar-width: 264px;
+  --sidebar-width: 248px;
   --inspector-width: 300px;
-  --topbar-height: 48px;
+  --topbar-height: 56px;
 
   /* Shadows */
   --shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.56), 0 0 0 1px var(--border-strong);
@@ -218,4 +219,45 @@ kbd,
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-rail: #e2e8f0;
+  --bg-sidebar: #f1f4f8;
+  --bg-canvas: #fff;
+  --bg-elevated: #f8fafc;
+  --bg-code: #f4f6fa;
+  --bg-hover: #e7edf5;
+  --bg-active: #dae7fa;
+  --border-subtle: #dce3ec;
+  --border-default: #cad3df;
+  --border-strong: #8797ad;
+  --border-control: #697d96;
+  --text-primary: #16243a;
+  --text-secondary: #394c63;
+  --text-muted: #506078;
+  --text-inverse: white;
+  --accent-green: #086740;
+  --accent-blue: #174fa2;
+  --accent-amber: #824800;
+  --accent-red: #ae2337;
+  --tone-info: var(--accent-blue);
+  --tone-link: var(--accent-blue);
+  --tone-warning: var(--accent-amber);
+  --tone-error: var(--accent-red);
+  --tone-success: var(--accent-green);
+  --tok-kw: #6434a2;
+  --tok-str: #076432;
+  --tok-num: #84450b;
+  --tok-com: #55667a;
+  --tok-fn: #0e4e96;
+  --tok-type: #00637a;
+  --tok-attr: #924706;
+  --tok-meta: #334f90;
+  --tok-bool: #9c2864;
+  --tok-punct: #47546b;
+  --tok-hash: #124994;
+  --shadow-modal: 0 16px 48px #11244433;
+  --shadow-popover: 0 6px 22px #11244426;
 }

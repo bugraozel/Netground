@@ -305,6 +305,36 @@ impl HttpWsTransport {
 
 #[async_trait]
 impl SyncTransport for HttpWsTransport {
+    async fn supports_chat_moderation(&self, repo_id: Uuid) -> Result<bool, SyncError> {
+        let response = self
+            .client
+            .get(self.url(&format!("/v1/repos/{repo_id}/chat-moderation")))
+            .bearer_auth(self.require_token().await?)
+            .send()
+            .await
+            .map_err(|error| SyncError::Network(error.to_string()))?;
+        match response.status() {
+            StatusCode::NO_CONTENT => Ok(true),
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => Ok(false),
+            _ => Err(map_error_response(response).await),
+        }
+    }
+
+    async fn supports_chat_channels(&self, repo_id: Uuid) -> Result<bool, SyncError> {
+        let response = self
+            .client
+            .get(self.url(&format!("/v1/repos/{repo_id}/chat-channels")))
+            .bearer_auth(self.require_token().await?)
+            .send()
+            .await
+            .map_err(|error| SyncError::Network(error.to_string()))?;
+        match response.status() {
+            StatusCode::NO_CONTENT => Ok(true),
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => Ok(false),
+            _ => Err(map_error_response(response).await),
+        }
+    }
+
     async fn fetch_profiles(
         &self,
         repo_id: Uuid,

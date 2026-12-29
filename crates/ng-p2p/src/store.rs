@@ -365,6 +365,35 @@ impl P2pRepoStore {
         .map(|d| metadata(d))
         .collect()
     }
+
+    pub(crate) async fn blob_continuation(
+        &self,
+        record: &Record,
+        epoch: u64,
+    ) -> P2pResult<Option<Record>> {
+        let Some(stream) = record.stream() else {
+            return Ok(None);
+        };
+        let kind = "manifest";
+        let entries: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT data FROM journal WHERE repo=? AND kind=? AND stream=? ORDER BY seq DESC",
+        )
+        .bind(record.repo_id())
+        .bind(kind)
+        .bind(postcard::to_stdvec(&stream)?)
+        .fetch_all(&self.db)
+        .await?;
+        for entry in entries {
+            let candidate = metadata(&entry)?;
+            if candidate.epoch() == epoch {
+                return Ok(Some(candidate));
+            }
+            if candidate.epoch() < epoch {
+                break;
+            }
+        }
+        Ok(None)
+    }
     pub async fn quarantined(&self, id: Uuid, stream: StreamId) -> P2pResult<bool> {
         Ok(sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM quarantine WHERE repo=? AND (stream=? OR stream=X''))",
@@ -381,11 +410,84 @@ impl P2pRepoStore {
         self.insert(r, true).await
     }
 
+    /// Backfill either an exact signed control chain or a signed blob page.
+    pub(crate) async fn backfill(
+        &self,
+        records: Vec<Record>,
+        continuation: Record,
+    ) -> P2pResult<()> {
+        if records.is_empty() {
+            return Err(P2pError::Denied);
+        }
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let epochs = decode_epochs(
+            sqlx::query_scalar(
+                "SELECT data FROM journal WHERE repo=? AND kind='epoch' ORDER BY seq",
+            )
+            .bind(continuation.repo_id())
+            .fetch_all(&mut *tx)
+            .await?,
+        )?;
+        let epoch = epochs.last().ok_or(P2pError::NotFound)?;
+        if continuation.epoch() != epoch.epoch {
+            return Err(P2pError::StaleEpoch {
+                latest_epoch: epoch.epoch,
+            });
+        }
+        let blob = matches!(
+            (records.as_slice(), &continuation),
+            ([Record::Blobs(_)], Record::Manifest(_))
+        );
+        if records.iter().any(|record| {
+            record.repo_id() != continuation.repo_id()
+                || record.stream() != continuation.stream()
+                || record.epoch() >= epoch.epoch
+                || !blob && kind(record) != kind(&continuation)
+        }) {
+            return Err(P2pError::Denied);
+        }
+        match &continuation {
+            Record::Social(s) => verify_social(s, epoch)?,
+            Record::Manifest(m) => verify_manifest(m, epoch)?,
+            _ => return Err(P2pError::Denied),
+        }
+        let mut entries = records
+            .into_iter()
+            .map(|record| (record, true))
+            .collect::<Vec<_>>();
+        if !blob {
+            entries.push((continuation, false));
+            for pair in entries.windows(2) {
+                let (seq, _, hash) = chain(&pair[0].0);
+                let (next, prev, _) = chain(&pair[1].0);
+                if seq.checked_add(1) != Some(next) || prev != Some(hash) {
+                    return Err(P2pError::Denied);
+                }
+            }
+        }
+        self.finish_insert(tx, entries).await
+    }
+
     async fn insert(&self, r: Record, historical: bool) -> P2pResult<()> {
         self.check_admission(&r)?;
-        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        self.finish_insert(tx, vec![(r, historical)]).await
+    }
+
+    async fn finish_insert(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+        entries: Vec<(Record, bool)>,
+    ) -> P2pResult<()> {
         let mut created = Vec::new();
-        let result = self.append(&mut tx, r, historical, &mut created).await;
+        let result = async {
+            for (record, historical) in entries {
+                self.append(&mut tx, record, historical, &mut created)
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
         // A detected fork commits its proof but still reports an error to the sender.
         if matches!(result, Ok(()) | Err(P2pError::Equivocation)) {
             if let Err(e) = tx.commit().await {

@@ -28,8 +28,10 @@ use zeroize::Zeroizing;
 
 pub mod approval;
 pub mod backup;
+pub mod chat;
 pub mod member_profiles;
 pub mod store;
+pub mod task_labels;
 pub mod vault;
 
 pub use approval::{
@@ -109,6 +111,39 @@ pub fn members_with_role(
         ));
     }
     Ok(members)
+}
+
+/// An explicit handoff promotes the selected active member and demotes the
+/// signer in the same transition. A stale confirmation is never reused.
+pub fn members_after_handoff(
+    epoch: &EpochBundle,
+    expected: u64,
+    signer: [u8; 32],
+    target: [u8; 32],
+) -> Result<Vec<MemberEntry>, CoreError> {
+    if epoch.epoch != expected
+        || signer == target
+        || epoch.member_role(&signer) != Some(Role::Admin)
+        || matches!(epoch.member_role(&target), None | Some(Role::Admin))
+    {
+        return Err(CoreError::InvalidArgument(
+            "project_membership_changed".into(),
+        ));
+    }
+    let mut updated = members_with_role(epoch, target, Role::Admin)?;
+    for member in &mut updated {
+        if member.user_pubkey_hash == signer {
+            member.role = Role::Member;
+        }
+    }
+    Ok(updated)
+}
+
+#[derive(Clone, Copy)]
+enum AccessChange {
+    Role(Role),
+    Revoke(Option<[u8; 32]>),
+    Handoff(u64),
 }
 
 /// Public identity metadata returned after initializing a local Netground identity.
@@ -220,6 +255,38 @@ pub struct DecryptedFeedItem {
     pub event_hash: [u8; 32],
     pub author_pubkey_hash: [u8; 32],
     pub payload: SocialEventPayload,
+}
+
+/// A verified visibility decision for one signed message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ChatVisibility {
+    pub epoch: u64,
+    pub generation: u64,
+    event_hash: [u8; 32],
+    pub hidden: bool,
+}
+
+/// Resolve concurrent changes in the same order on each device.
+pub fn chat_visibility(items: &[DecryptedFeedItem]) -> HashMap<[u8; 32], ChatVisibility> {
+    let mut visibility = HashMap::new();
+    for item in items {
+        if let SocialEventKind::ChatVisibility {
+            target,
+            generation,
+            hidden,
+        } = &item.payload.kind
+        {
+            let change = ChatVisibility {
+                epoch: item.epoch,
+                generation: *generation,
+                event_hash: item.event_hash,
+                hidden: *hidden,
+            };
+            let current = visibility.entry(*target).or_insert(change);
+            *current = (*current).max(change);
+        }
+    }
+    visibility
 }
 
 /// Generate a fresh root + device identity and persist keys locally in `vault` and `state_dir`
@@ -420,6 +487,10 @@ impl<T: SyncTransport> NetgroundClient<T> {
         invite: &MemberInviteBundle,
         role: Role,
     ) -> Result<u64, CoreError> {
+        if role == Role::Moderator {
+            self.require_chat_moderation(load_server_state(path)?.repo_id)
+                .await?;
+        }
         let mut state = load_server_state(path)?;
         let cached_policy = state.current_policy()?;
         let invite_hash = invite.pubkey_hash();
@@ -488,7 +559,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
         path: &Path,
         target_pubkey_hash: [u8; 32],
     ) -> Result<u64, CoreError> {
-        self.change_member_access(path, target_pubkey_hash, None)
+        self.change_member_access(path, target_pubkey_hash, AccessChange::Revoke(None))
             .await
     }
 
@@ -499,7 +570,32 @@ impl<T: SyncTransport> NetgroundClient<T> {
         target_pubkey_hash: [u8; 32],
         role: Role,
     ) -> Result<u64, CoreError> {
-        self.change_member_access(path, target_pubkey_hash, Some(role))
+        if role == Role::Moderator {
+            self.require_chat_moderation(load_server_state(path)?.repo_id)
+                .await?;
+        }
+        self.change_member_access(path, target_pubkey_hash, AccessChange::Role(role))
+            .await
+    }
+
+    /// Reject a stale, previously verified leave request after syncing epochs.
+    pub async fn revoke_at_transition(
+        &self,
+        path: &Path,
+        target: [u8; 32],
+        expected: [u8; 32],
+    ) -> Result<u64, CoreError> {
+        self.change_member_access(path, target, AccessChange::Revoke(Some(expected)))
+            .await
+    }
+
+    pub async fn transfer_admin(
+        &self,
+        path: &Path,
+        target: [u8; 32],
+        expected: u64,
+    ) -> Result<u64, CoreError> {
+        self.change_member_access(path, target, AccessChange::Handoff(expected))
             .await
     }
 
@@ -507,16 +603,20 @@ impl<T: SyncTransport> NetgroundClient<T> {
         &self,
         path: &Path,
         target_pubkey_hash: [u8; 32],
-        role: Option<Role>,
+        change: AccessChange,
     ) -> Result<u64, CoreError> {
         let mut state = load_server_state(path)?;
         let cached_policy = state.current_policy()?;
-        let summary = match role {
-            Some(role) => format!(
+        let summary = match change {
+            AccessChange::Handoff(_) => format!(
+                "transfer administration to {} and become Member",
+                short_hex(&target_pubkey_hash)
+            ),
+            AccessChange::Role(role) => format!(
                 "change member {} to {role:?}",
                 short_hex(&target_pubkey_hash)
             ),
-            None => format!("revoke member {}", short_hex(&target_pubkey_hash)),
+            AccessChange::Revoke(_) => format!("revoke member {}", short_hex(&target_pubkey_hash)),
         };
         enforce_strict_mode(
             &cached_policy,
@@ -544,8 +644,14 @@ impl<T: SyncTransport> NetgroundClient<T> {
         }
 
         let prev_epoch = state.current_epoch()?.clone();
-        let new_members = match role {
-            Some(role) => {
+        let new_members = match change {
+            AccessChange::Handoff(expected) => members_after_handoff(
+                &prev_epoch,
+                expected,
+                root_public.pubkey_hash(),
+                target_pubkey_hash,
+            )?,
+            AccessChange::Role(role) => {
                 if prev_epoch.member_role(&root_public.pubkey_hash()) != Some(Role::Admin) {
                     return Err(CoreError::InvalidArgument(
                         "Yalnızca yöneticiler rol değiştirebilir.".into(),
@@ -556,7 +662,15 @@ impl<T: SyncTransport> NetgroundClient<T> {
                 }
                 members_with_role(&prev_epoch, target_pubkey_hash, role)?
             }
-            None => {
+            AccessChange::Revoke(expected) => {
+                if expected.is_some_and(|hash| hash != prev_epoch.transition_hash())
+                    || prev_epoch.member_role(&root_public.pubkey_hash()) != Some(Role::Admin)
+                    || target_pubkey_hash == root_public.pubkey_hash()
+                {
+                    return Err(CoreError::InvalidArgument(
+                        "project_membership_changed".into(),
+                    ));
+                }
                 if prev_epoch.member_role(&target_pubkey_hash).is_none() {
                     return Err(CoreError::InvalidArgument(
                         "target member is not active in this repository".into(),
@@ -761,7 +875,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
             .members
             .iter()
             .find(|m| m.user_pubkey_hash == self_hash)
-            .is_some_and(|m| matches!(m.role, Role::Admin | Role::Member));
+            .is_some_and(|m| m.role.can_write());
         if !can_write {
             return Err(CoreError::Sync(SyncError::Forbidden));
         }
@@ -838,7 +952,7 @@ impl<T: SyncTransport> NetgroundClient<T> {
             .members
             .iter()
             .find(|m| m.user_pubkey_hash == self_hash)
-            .is_some_and(|m| matches!(m.role, Role::Admin | Role::Member));
+            .is_some_and(|m| m.role.can_write());
         if !can_write {
             return Err(CoreError::Sync(SyncError::Forbidden));
         }
@@ -1087,10 +1201,20 @@ impl<T: SyncTransport> NetgroundClient<T> {
 
     /// Send an encrypted chat note (including channel-prefixed team messages) to the social feed.
     pub async fn send_chat_note(&self, path: &Path, message: &str) -> Result<u64, CoreError> {
+        self.send_tagged_chat_note(path, message, Vec::new()).await
+    }
+
+    /// The metadata is signed and encrypted together with the original chat payload.
+    pub async fn send_tagged_chat_note(
+        &self,
+        path: &Path,
+        message: &str,
+        mentions: Vec<String>,
+    ) -> Result<u64, CoreError> {
         let preview: String = message.chars().take(80).collect();
         let kind = SocialEventKind::ChatNote {
             message: message.to_owned(),
-            mentions: Vec::new(),
+            mentions,
         };
         self.send_social_event(path, kind, preview).await
     }
@@ -1120,6 +1244,60 @@ impl<T: SyncTransport> NetgroundClient<T> {
             status,
         };
         self.send_social_event(path, kind, preview).await
+    }
+
+    async fn require_chat_moderation(&self, repo_id: Uuid) -> Result<(), CoreError> {
+        if !self.transport.supports_chat_moderation(repo_id).await? {
+            return Err(CoreError::Sync(SyncError::Protocol(
+                "Sohbet moderasyonu için Netground sunucusunu güncelleyin.".into(),
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn publish_chat_visibility(
+        &self,
+        path: &Path,
+        target: [u8; 32],
+        generation: u64,
+        hidden: bool,
+    ) -> Result<u64, CoreError> {
+        let kind = SocialEventKind::ChatVisibility {
+            target,
+            generation,
+            hidden,
+        };
+        let preview = if hidden {
+            "Sohbet mesajını gizle"
+        } else {
+            "Sohbet mesajını geri aç"
+        };
+        self.send_social_event(path, kind, preview.into()).await
+    }
+
+    pub async fn publish_task_labels(
+        &self,
+        path: &Path,
+        revision: u64,
+        change: ng_social::TaskLabelChange,
+    ) -> Result<u64, CoreError> {
+        let kind = SocialEventKind::TaskLabels { revision, change };
+        self.send_social_event(path, kind, "Proje görev etiketlerini güncelle".into())
+            .await
+    }
+
+    pub async fn publish_chat_channels(
+        &self,
+        path: &Path,
+        revision: u64,
+        channels: Vec<ng_social::ChatChannelChange>,
+    ) -> Result<u64, CoreError> {
+        self.send_social_event(
+            path,
+            SocialEventKind::ChatChannels { revision, channels },
+            "Sohbet kanallarını yönet".into(),
+        )
+        .await
     }
 
     async fn send_social_event(
@@ -1160,9 +1338,22 @@ impl<T: SyncTransport> NetgroundClient<T> {
             .members
             .iter()
             .find(|m| m.user_pubkey_hash == self_hash)
-            .is_some_and(|m| matches!(m.role, Role::Admin | Role::Member));
+            .is_some_and(|m| ng_social::role_allows_event(m.role, kind.object_type()));
         if !can_post {
             return Err(CoreError::Sync(SyncError::Forbidden));
+        }
+        if matches!(
+            kind,
+            SocialEventKind::ChatVisibility { .. } | SocialEventKind::TaskLabels { .. }
+        ) {
+            self.require_chat_moderation(state.repo_id).await?;
+        }
+        if matches!(kind, SocialEventKind::ChatChannels { .. })
+            && !self.transport.supports_chat_channels(state.repo_id).await?
+        {
+            return Err(CoreError::Sync(SyncError::Protocol(
+                "Kanal yönetimi için Netground sunucusunu güncelleyin.".into(),
+            )));
         }
         let (_vcs_keys, social_keys) =
             backup::unwrap_all_epoch_keys_for_kem(&state.epochs, &device.kem)?;

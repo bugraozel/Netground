@@ -1,3 +1,6 @@
+import { t } from "../i18n.js";
+import { identity } from "../identity.js";
+import { memberRoles } from "./inspector.js";
 /**
  * Backup Vault (`.ngbak` & Server Snapshots) and Security / Key Center
  * (Identity summary, Invite Bundle export, Recovery Kit creation,
@@ -49,7 +52,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   snapTitle.className = "card-title";
   snapTitle.appendChild(createIcon("clock", { size: 16 }));
   const stText = document.createElement("span");
-  stText.textContent = `Sunucudaki yedekler (${state.snapshots.length})`;
+  stText.textContent = t("Sunucudaki yedekler ({count})", {count: state.snapshots.length});
   snapTitle.appendChild(stText);
 
   const refreshBtn = document.createElement("button");
@@ -57,7 +60,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   refreshBtn.className = "btn btn-sm";
   refreshBtn.appendChild(createIcon("refresh", { size: 13 }));
   const rLbl = document.createElement("span");
-  rLbl.textContent = "Yenile";
+  rLbl.textContent = t("Yenile");
   refreshBtn.appendChild(rLbl);
   refreshBtn.addEventListener("click", () => actions.onRefreshSnapshots());
 
@@ -71,8 +74,8 @@ export function renderVaultView(container, activeRepo, state, actions) {
   const labelInput = document.createElement("input");
   labelInput.type = "text";
   labelInput.className = "input";
-  labelInput.placeholder = "Yeni snapshot etiketi (ör. v1.0-release-hazir)";
-  labelInput.setAttribute("aria-label", "Snapshot etiketi");
+  labelInput.placeholder = t("Yeni snapshot etiketi (ör. v1.0-release-hazir)");
+  labelInput.setAttribute("aria-label", t("Snapshot etiketi"));
   labelInput.required = true;
 
   const createBtn = document.createElement("button");
@@ -80,7 +83,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   createBtn.className = "btn btn-primary";
   createBtn.appendChild(createIcon("plus", { size: 14 }));
   const cLbl = document.createElement("span");
-  cLbl.textContent = "Sunucuda yedek oluştur";
+  cLbl.textContent = t("Sunucuda yedek oluştur");
   createBtn.appendChild(cLbl);
 
   createForm.append(labelInput, createBtn);
@@ -103,7 +106,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   if (state.snapshots.length === 0) {
     const emptySnap = document.createElement("div");
     emptySnap.className = "text-sm text-muted";
-    emptySnap.textContent = "Henüz kayıtlı sunucu snapshot noktası yok.";
+    emptySnap.textContent = t("Henüz kayıtlı sunucu snapshot noktası yok.");
     snapBody.appendChild(emptySnap);
   } else {
     const tableWrap = document.createElement("div");
@@ -113,7 +116,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
 
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
-    for (const col of ["Etiket", "Manifest", "Zaman", "Snapshot ID"]) {
+    for (const col of [t("Etiket"), t("Manifest"), t("Zaman"), t("Snapshot ID")]) {
       const th = document.createElement("th");
       th.textContent = col;
       hr.appendChild(th);
@@ -125,7 +128,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
       const tr = document.createElement("tr");
 
       const lblTd = document.createElement("td");
-      lblTd.textContent = snap.label || "Şifreli etiket (yerel anahtar mevcut değil)";
+      lblTd.textContent = snap.label || t("Şifreli etiket (yerel anahtar mevcut değil)");
 
       const seqTd = document.createElement("td");
       seqTd.className = "mono";
@@ -164,7 +167,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   exportTitle.className = "card-title";
   exportTitle.appendChild(createIcon("archive", { size: 16 }));
   const et = document.createElement("span");
-  et.textContent = "Yedeği bu cihaza kaydet";
+  et.textContent = t("Yedeği bu cihaza kaydet");
   exportTitle.appendChild(et);
   exportHead.appendChild(exportTitle);
 
@@ -173,14 +176,14 @@ export function renderVaultView(container, activeRepo, state, actions) {
   const exportHint = document.createElement("div");
   exportHint.className = "text-xs text-muted";
   exportHint.textContent =
-    "Bu cihazın erişebildiği ve doğrulayabildiği proje verileri şifreli bir .ngbak dosyasına yazılır. Kurtarma kitinizi ayrı saklayın.";
+    t("Bu cihazın erişebildiği ve doğrulayabildiği proje verileri şifreli bir .ngbak dosyasına yazılır. Kurtarma kitinizi ayrı saklayın.");
 
   const outField = document.createElement("div");
   outField.className = "field";
   const outLabel = document.createElement("label");
   outLabel.className = "field-label";
   outLabel.htmlFor = "vault-export-path";
-  outLabel.textContent = "Çıktı Dosya Yolu";
+  outLabel.textContent = t("Çıktı Dosya Yolu");
   const outInput = document.createElement("input");
   outInput.id = "vault-export-path";
   outInput.type = "text";
@@ -194,14 +197,14 @@ export function renderVaultView(container, activeRepo, state, actions) {
   exportBtn.className = "btn btn-primary";
   exportBtn.appendChild(createIcon("download", { size: 14 }));
   const expLbl = document.createElement("span");
-  expLbl.textContent = "Yedek dosyası oluştur";
+  expLbl.textContent = t("Yedek dosyası oluştur");
   exportBtn.appendChild(expLbl);
 
   exportBody.appendChild(exportHint);
   if (activeRepo?.has_uncommitted_changes) {
     const localChanges = document.createElement("p");
     localChanges.className = "status-banner status-banner--warning";
-    localChanges.textContent = "Bu cihazda kaydedilmemiş değişiklikler var. Bu değişiklikler proje yedeğine dahil edilmez.";
+    localChanges.textContent = t("Bu cihazda kaydedilmemiş değişiklikler var. Bu değişiklikler proje yedeğine dahil edilmez.");
     exportBody.appendChild(localChanges);
   }
   exportBody.append(outField, exportBtn);
@@ -211,7 +214,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
     if (!outFile) {
       return;
     }
-    if (!window.confirm("Şifreli proje yedeği belirttiğiniz konuma yazılsın mı?")) return;
+    if (!window.confirm(t("Şifreli proje yedeği belirttiğiniz konuma yazılsın mı?"))) return;
     exportBtn.disabled = true;
     try {
       await actions.onExportColdBackup(outFile);
@@ -230,7 +233,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   restoreTitle.className = "card-title";
   restoreTitle.appendChild(createIcon("upload", { size: 16 }));
   const rt = document.createElement("span");
-  rt.textContent = "Yedekten geri yükle";
+  rt.textContent = t("Yedekten geri yükle");
   restoreTitle.appendChild(rt);
   restoreHead.appendChild(restoreTitle);
 
@@ -239,7 +242,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   const restoreHint = document.createElement("div");
   restoreHint.className = "text-xs text-muted";
   restoreHint.textContent =
-    "Bir yedek dosyası ve kurtarma kiti seçin. Dosyalar seçtiğiniz boş klasöre yazılır.";
+    t("Bir yedek dosyası ve kurtarma kiti seçin. Dosyalar seçtiğiniz boş klasöre yazılır.");
 
   function makeField(id, labelText, type, placeholder, folderPicker = false) {
     const f = document.createElement("div");
@@ -265,7 +268,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
       pickBtn.className = "btn btn-sm";
       pickBtn.appendChild(createIcon("folder", { size: 13 }));
       const pickLabel = document.createElement("span");
-      pickLabel.textContent = "Klasör Seç...";
+      pickLabel.textContent = t("Klasör Seç...");
       pickBtn.appendChild(pickLabel);
       pickBtn.addEventListener("click", async () => {
         const path = await actions.onPickFolder();
@@ -283,25 +286,25 @@ export function renderVaultView(container, activeRepo, state, actions) {
 
   const bakField = makeField(
     "vault-restore-backup",
-    ".ngbak Arşiv Yolu",
+    t(".ngbak Arşiv Yolu"),
     "text",
     "C:\\yedek\\depo.ngbak",
   );
   const kitField = makeField(
     "vault-restore-kit",
-    "Kurtarma kiti dosyası",
+    t("Kurtarma kiti dosyası"),
     "text",
     "C:\\yedek\\recovery-kit.json",
   );
   const passField = makeField(
     "vault-restore-pass",
-    "Kurtarma kiti parolası",
+    t("Kurtarma kiti parolası"),
     "password",
-    "Parolanızı girin",
+    t("Parolanızı girin"),
   );
   const destField = makeField(
     "vault-restore-dest",
-    "Hedef Klasör",
+    t("Hedef Klasör"),
     "text",
     "C:\\projeler\\kurtarilan-depo",
     true,
@@ -312,7 +315,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   restoreBtn.className = "btn btn-success";
   restoreBtn.appendChild(createIcon("shield-check", { size: 14 }));
   const resLbl = document.createElement("span");
-  resLbl.textContent = "Geri yükle";
+  resLbl.textContent = t("Geri yükle");
   restoreBtn.appendChild(resLbl);
 
   restoreBody.append(
@@ -325,7 +328,7 @@ export function renderVaultView(container, activeRepo, state, actions) {
   );
   restoreBody.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!window.confirm("Yedekteki proje seçtiğiniz boş klasöre geri yüklensin mi?")) {
+    if (!window.confirm(t("Yedekteki proje seçtiğiniz boş klasöre geri yüklensin mi?"))) {
       passField.input.value = "";
       return;
     }
@@ -358,7 +361,8 @@ export function renderVaultView(container, activeRepo, state, actions) {
  * @param {object} state
  * @param {object} actions
  */
-export function renderSecurityView(container, activeRepo, state, actions) {
+export function renderSecurityView(container, activeRepo, state, actions, section) {
+  const admin = state.members.some(m => m.is_self && m.role === "Admin");
   if (!container) {
     return;
   }
@@ -375,7 +379,7 @@ export function renderSecurityView(container, activeRepo, state, actions) {
   idTitle.className = "card-title";
   idTitle.appendChild(createIcon("key", { size: 16, className: "text-green" }));
   const idT = document.createElement("span");
-  idT.textContent = "Kimlik doğrulama ayrıntıları";
+  idT.textContent = t("Kimlik doğrulama ayrıntıları");
   idTitle.appendChild(idT);
   idHead.appendChild(idTitle);
 
@@ -388,17 +392,17 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     warn.appendChild(createIcon("alert-triangle", { size: 14 }));
     const txt = document.createElement("span");
     txt.textContent =
-      "Henüz yerel bir kök kimlik oluşturulmadı. Başlangıç ekranından veya Ayarlar bölümünden kimliğinizi oluşturun.";
+      t("Henüz yerel bir kök kimlik oluşturulmadı. Başlangıç ekranından veya Ayarlar bölümünden kimliğinizi oluşturun.");
     warn.appendChild(txt);
     idBody.appendChild(warn);
   } else {
     const list = document.createElement("div");
     list.className = "kv-list";
     list.append(
-      makeKvRow("Kısa Parmak İzi", state.identity.short_fingerprint, true),
-      makeKvRow("Genel Anahtar Özeti", state.identity.pubkey_hash, true),
-      makeKvRow("Kök Kimlik Kasada", state.identity.has_root_identity ? "Mevcut" : "Yok"),
-      makeKvRow("PQC Takımı", state.identity.pqc_suite, true),
+      makeKvRow(t("Kısa Parmak İzi"), state.identity.short_fingerprint, true),
+      makeKvRow(t("Genel Anahtar Özeti"), state.identity.pubkey_hash, true),
+      makeKvRow(t("Kök Kimlik Kasada"), state.identity.has_root_identity ? t("Mevcut") : t("Yok")),
+      makeKvRow(t("PQC Takımı"), state.identity.pqc_suite, true),
     );
     idBody.appendChild(list);
 
@@ -409,10 +413,10 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     copyPubBtn.className = "btn btn-sm";
     copyPubBtn.appendChild(createIcon("copy", { size: 13 }));
     const cpl = document.createElement("span");
-    cpl.textContent = "Genel Anahtar Özetini Kopyala";
+    cpl.textContent = t("Genel Anahtar Özetini Kopyala");
     copyPubBtn.appendChild(cpl);
     copyPubBtn.addEventListener("click", () =>
-      actions.onCopyText(state.identity.pubkey_hash, "Genel anahtar özeti"),
+      actions.onCopyText(state.identity.pubkey_hash, t("Genel anahtar özeti")),
     );
     copyRow.appendChild(copyPubBtn);
     idBody.appendChild(copyRow);
@@ -420,7 +424,7 @@ export function renderSecurityView(container, activeRepo, state, actions) {
   idCard.append(idHead, idBody);
   const identityDetails = document.createElement("details");
   const identityLabel = document.createElement("summary");
-  identityLabel.textContent = "Kimlik ve güvenlik kanıtları";
+  identityLabel.textContent = t("Kimlik ve güvenlik kanıtları");
   identityDetails.append(identityLabel, idCard);
 
   // Two-col grid: Invite Bundle Export + Recovery Kit Creation
@@ -435,7 +439,7 @@ export function renderSecurityView(container, activeRepo, state, actions) {
   ieTitle.className = "card-title";
   ieTitle.appendChild(createIcon("user-plus", { size: 16 }));
   const iet = document.createElement("span");
-  iet.textContent = "Kimlik paketini paylaş";
+  iet.textContent = t("Kimlik paketini paylaş");
   ieTitle.appendChild(iet);
   ieHead.appendChild(ieTitle);
 
@@ -444,8 +448,8 @@ export function renderSecurityView(container, activeRepo, state, actions) {
   const ieOut = document.createElement("input");
   ieOut.type = "text";
   ieOut.className = "input mono";
-  ieOut.placeholder = "İsteğe bağlı çıktı dosya yolu (davet.json)";
-  ieOut.setAttribute("aria-label", "Davet paketi dosya yolu");
+  ieOut.placeholder = t("İsteğe bağlı çıktı dosya yolu (davet.json)");
+  ieOut.setAttribute("aria-label", t("Davet paketi dosya yolu"));
 
   const ieBtnRow = document.createElement("div");
   ieBtnRow.className = "row-wrap";
@@ -453,7 +457,7 @@ export function renderSecurityView(container, activeRepo, state, actions) {
   ieBtn.type = "submit";
   ieBtn.className = "btn btn-primary";
   ieBtn.disabled = !state.identity;
-  ieBtn.textContent = "Davet JSON Oluştur";
+  ieBtn.textContent = t("Davet JSON Oluştur");
   ieBtnRow.appendChild(ieBtn);
 
   ieBody.append(ieOut, ieBtnRow);
@@ -466,10 +470,10 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     copyInv.className = "btn btn-sm";
     copyInv.appendChild(createIcon("copy", { size: 13 }));
     const cil = document.createElement("span");
-    cil.textContent = "JSON Kopyala";
+    cil.textContent = t("JSON Kopyala");
     copyInv.appendChild(cil);
     copyInv.addEventListener("click", () =>
-      actions.onCopyText(latestInviteBundleJson, "Davet paketi"),
+      actions.onCopyText(latestInviteBundleJson, t("Davet paketi")),
     );
     ieBody.append(pre, copyInv);
   }
@@ -498,7 +502,7 @@ export function renderSecurityView(container, activeRepo, state, actions) {
   const kt = document.createElement("span");
   kitTitle.id = "recovery-kit-heading";
   kitTitle.tabIndex = -1;
-  kt.textContent = "Kurtarma kitini hazırla";
+  kt.textContent = t("Kurtarma kitini hazırla");
   kitTitle.appendChild(kt);
   kitHead.appendChild(kitTitle);
 
@@ -507,27 +511,27 @@ export function renderSecurityView(container, activeRepo, state, actions) {
   const kitHint = document.createElement("div");
   kitHint.className = "text-xs text-muted";
   kitHint.textContent =
-    "Kök kimliğiniz Argon2id ile şifrelenerek belirtilen yola 0600 izinleriyle kaydedilir.";
+    t("Kök kimliğiniz Argon2id ile şifrelenerek belirtilen yola 0600 izinleriyle kaydedilir.");
 
   const kitPath = document.createElement("input");
   kitPath.type = "text";
   kitPath.className = "input mono";
-  kitPath.placeholder = "Çıktı yolu (ör. C:\\guvenli\\recovery-kit.json)";
-  kitPath.setAttribute("aria-label", "Kurtarma kiti dosya yolu");
+  kitPath.placeholder = t("Çıktı yolu (ör. C:\\guvenli\\recovery-kit.json)");
+  kitPath.setAttribute("aria-label", t("Kurtarma kiti dosya yolu"));
   kitPath.required = true;
 
   const kitPass = document.createElement("input");
   kitPass.type = "password";
   kitPass.className = "input";
-  kitPass.placeholder = "Güçlü parola";
-  kitPass.setAttribute("aria-label", "Kurtarma kiti parolası");
+  kitPass.placeholder = t("Güçlü parola");
+  kitPass.setAttribute("aria-label", t("Kurtarma kiti parolası"));
   kitPass.required = true;
 
   const kitPassConfirm = document.createElement("input");
   kitPassConfirm.type = "password";
   kitPassConfirm.className = "input";
-  kitPassConfirm.placeholder = "Parola tekrarı";
-  kitPassConfirm.setAttribute("aria-label", "Kurtarma kiti parola tekrarı");
+  kitPassConfirm.placeholder = t("Parola tekrarı");
+  kitPassConfirm.setAttribute("aria-label", t("Kurtarma kiti parola tekrarı"));
   kitPassConfirm.required = true;
 
   const kitErr = document.createElement("div");
@@ -538,19 +542,19 @@ export function renderSecurityView(container, activeRepo, state, actions) {
   kitBtn.type = "submit";
   kitBtn.className = "btn btn-success";
   kitBtn.disabled = !state.identity?.has_root_identity;
-  kitBtn.textContent = "Kurtarma Kiti Kaydet";
+  kitBtn.textContent = t("Kurtarma Kiti Kaydet");
 
   kitBody.append(kitHint, kitPath, kitPass, kitPassConfirm, kitErr, kitBtn);
   kitBody.addEventListener("submit", async (event) => {
     event.preventDefault();
     kitErr.hidden = true;
     if (!kitPass.value) {
-      kitErr.textContent = "Parola boş olamaz.";
+      kitErr.textContent = t("Parola boş olamaz.");
       kitErr.hidden = false;
       return;
     }
     if (kitPass.value !== kitPassConfirm.value) {
-      kitErr.textContent = "Parolalar eşleşmiyor.";
+      kitErr.textContent = t("Parolalar eşleşmiyor.");
       kitErr.hidden = false;
       return;
     }
@@ -566,12 +570,11 @@ export function renderSecurityView(container, activeRepo, state, actions) {
   kitCard.append(kitHead, kitBody);
 
   topGrid.append(inviteExportCard, kitCard);
-  wrap.appendChild(topGrid);
+  if (section === "device") wrap.appendChild(topGrid);
 
   // Repo Policy, Strict Signing Mode & Membership
   if (activeRepo) {
-    const repoGrid = document.createElement("div");
-    repoGrid.className = "two-col-grid";
+
 
     // Strict Mode & Policy Card
     const policyCard = document.createElement("div");
@@ -582,7 +585,7 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     polTitle.className = "card-title";
     polTitle.appendChild(createIcon("shield", { size: 16 }));
     const pt = document.createElement("span");
-    pt.textContent = `Depo Politikası (${activeRepo.repo_name})`;
+    pt.textContent = t("Geçmiş ve imzalama");
     polTitle.appendChild(pt);
     polHead.appendChild(polTitle);
 
@@ -594,13 +597,13 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     const sLbl = document.createElement("label");
     sLbl.className = "field-label";
     sLbl.htmlFor = "sec-social-policy";
-    sLbl.textContent = "Sosyal Geçmiş Politikası";
+    sLbl.textContent = t("Sosyal Geçmiş Politikası");
     const socialSelect = document.createElement("select");
     socialSelect.id = "sec-social-policy";
     socialSelect.className = "select";
     for (const [val, txt] of [
-      ["FromJoin", "Katılım Sonrası (from-join)"],
-      ["Full", "Tam Geçmiş (full)"],
+      ["FromJoin", t("Katılım Sonrası (from-join)")],
+      ["Full", t("Tam Geçmiş (full)")],
     ]) {
       const opt = document.createElement("option");
       opt.value = val;
@@ -615,13 +618,13 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     const cLbl = document.createElement("label");
     cLbl.className = "field-label";
     cLbl.htmlFor = "sec-code-policy";
-    cLbl.textContent = "Kod Geçmişi Politikası";
+    cLbl.textContent = t("Kod Geçmişi Politikası");
     const codeSelect = document.createElement("select");
     codeSelect.id = "sec-code-policy";
     codeSelect.className = "select";
     for (const [val, txt] of [
-      ["Full", "Tam Geçmiş (full)"],
-      ["FreshBaseline", "Yeni Başlangıç Çizgisi (fresh-baseline)"],
+      ["Full", t("Tam Geçmiş (full)")],
+      ["FreshBaseline", t("Yeni Başlangıç Çizgisi (fresh-baseline)")],
     ]) {
       const opt = document.createElement("option");
       opt.value = val;
@@ -638,22 +641,33 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     strictCheck.type = "checkbox";
     strictCheck.checked = activeRepo.strict_human_presence === true;
     const strictText = document.createElement("span");
-    strictText.textContent = "Katı İmzalama Modu (Strict Human Presence)";
+    strictText.textContent = t("Paylaşımda insan onayını zorunlu tut");
     strictRow.append(strictCheck, strictText);
 
     const polNote = document.createElement("div");
     polNote.className = "text-xs text-muted";
     polNote.textContent =
-      "Politika değişikliği imzalı yeni bir epoch döndürür (Admin yetkisi gerekir).";
+      t("Bu değişiklik yeni bir imzalı üyelik dönemi başlatır. Yalnızca yöneticiler değiştirebilir.");
 
     const polBtn = document.createElement("button");
     polBtn.type = "submit";
     polBtn.className = "btn btn-primary";
-    polBtn.textContent = "Politikayı Güncelle ve Epoch Döndür";
+    polBtn.textContent = t("Ayarları güncelle");
 
-    polBody.append(socialField, codeField, strictRow, polNote, polBtn);
+    const consent = document.createElement("label");
+    const approve = document.createElement("input");
+    approve.type = "checkbox";
+    approve.required = true;
+    consent.append(approve, t("Yeni paylaşım kurallarını onaylıyorum."));
+    polBody.append(socialField, codeField, strictRow, polNote);
+    if (admin) polBody.append(consent, polBtn);
+    else socialSelect.disabled = codeSelect.disabled = strictCheck.disabled = true;
+    for (const control of [socialSelect, codeSelect, strictCheck]) {
+      control.addEventListener("change", () => { approve.checked = false; });
+    }
     polBody.addEventListener("submit", async (event) => {
       event.preventDefault();
+      if (!admin || !approve.checked) return;
       polBtn.disabled = true;
       try {
         await actions.onUpdateRepoPolicy({
@@ -678,7 +692,7 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     const it = document.createElement("span");
     invTitle.id = "member-admission-heading";
     invTitle.tabIndex = -1;
-    it.textContent = "Üyelik ver";
+    it.textContent = t("Üye davet et");
     invTitle.appendChild(it);
     invHead.appendChild(invTitle);
 
@@ -686,17 +700,17 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     invBody.className = "card-body";
     const invJson = document.createElement("textarea");
     invJson.className = "textarea mono";
-    invJson.placeholder = "Arkadaşınızın dışa aktardığı davet paketi JSON içeriğini yapıştırın";
-    invJson.setAttribute("aria-label", "Davet JSON içeriği");
+    invJson.placeholder = t("Arkadaşınızın dışa aktardığı davet paketi JSON içeriğini yapıştırın");
+    invJson.setAttribute("aria-label", t("Davet JSON içeriği"));
     invJson.required = true;
 
     const roleSelect = document.createElement("select");
     roleSelect.className = "select";
-    roleSelect.setAttribute("aria-label", "Üye rolü");
+    roleSelect.setAttribute("aria-label", t("Üye rolü"));
     for (const [val, txt] of [
-      ["Member", "Member (Üye)"],
-      ["ReadOnly", "ReadOnly (Salt Okunur)"],
-      ["Admin", "Admin (Yönetici)"],
+      ["Member", t("Üye")],
+      ["ReadOnly", t("Salt okunur")],
+      ["Admin", t("Yönetici")],
     ]) {
       const opt = document.createElement("option");
       opt.value = val;
@@ -707,17 +721,17 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     const invBtn = document.createElement("button");
     invBtn.type = "submit";
     invBtn.className = "btn btn-success";
-    invBtn.textContent = "Proje erişimi ver";
+    invBtn.textContent = t("Proje erişimi ver");
 
     const guide = document.createElement("p");
-    guide.textContent = "Davet ettiğiniz kişinin kimlik paketini doğrudan ondan alın. Paket size tanımadığınız bir yoldan ulaştıysa güvenilir başka bir kanaldan kimliği doğrulayın. Seçtiğiniz rol proje erişimini belirler.";
+    guide.textContent = t("Davet ettiğiniz kişinin kimlik paketini doğrudan ondan alın. Paket size tanımadığınız bir yoldan ulaştıysa güvenilir başka bir kanaldan kimliği doğrulayın. Seçtiğiniz rol proje erişimini belirler.");
     const confirmLabel = document.createElement("label");
     confirmLabel.className = "checkbox-row";
     const confirmed = document.createElement("input");
     confirmed.id = "invite-identity-confirm";
     confirmed.type = "checkbox";
     confirmed.required = true;
-    confirmLabel.append(confirmed, "Bu paketin doğru kişiye ait olduğunu doğruladım.");
+    confirmLabel.append(confirmed, t("Bu paketin doğru kişiye ait olduğunu doğruladım."));
     invJson.addEventListener("input", () => {
       confirmed.checked = false;
     });
@@ -740,12 +754,17 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     });
     inviteCard.append(invHead, invBody);
 
-    const projectSettings = document.createElement("details");
-    const projectLabel = document.createElement("summary");
-    projectLabel.textContent = "Geçmiş ve imzalama ayarları";
-    projectSettings.append(projectLabel, policyCard);
-    repoGrid.append(inviteCard, projectSettings);
-    wrap.appendChild(repoGrid);
+    if (section === "invite" && admin) {
+      wrap.append(inviteCard);
+      if (activeRepo.sync_mode === "P2p") {
+        const link = document.createElement("button");
+        link.className = "btn";
+        link.textContent = t("Üyelikten sonra katılım bağlantısını paylaş");
+        link.addEventListener("click", () => actions.onSettings("p2p"));
+        wrap.append(link);
+      }
+    }
+    if (section === "policy") wrap.append(policyCard);
 
     // Members & Safety Numbers Verification Cards
     const membersCard = document.createElement("div");
@@ -756,7 +775,7 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     memTitle.className = "card-title";
     memTitle.appendChild(createIcon("users", { size: 16 }));
     const mt = document.createElement("span");
-    mt.textContent = `Ekip Üyeleri ve Güvenlik Numaraları (${state.members.length})`;
+    mt.textContent = t("Ekip Üyeleri ve Güvenlik Numaraları ({count})", {count: state.members.length});
     memTitle.appendChild(mt);
     memHead.appendChild(memTitle);
 
@@ -766,7 +785,7 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     if (state.members.length === 0) {
       const emptyM = document.createElement("div");
       emptyM.className = "text-sm text-muted";
-      emptyM.textContent = "Kayıtlı üye bulunamadı.";
+      emptyM.textContent = t("Kayıtlı üye bulunamadı.");
       memBody.appendChild(emptyM);
     } else {
       const grid = document.createElement("div");
@@ -782,23 +801,28 @@ export function renderSecurityView(container, activeRepo, state, actions) {
         hashWrap.className = "row";
         const hash = document.createElement("span");
         hash.className = "mono text-xs font-semibold";
-        hash.textContent = String(member.user_pubkey_hash ?? "").slice(0, 16);
+        if (state.settingsTarget === member.user_pubkey_hash) {
+          card.classList.add("verify-target");
+          card.tabIndex = -1;
+        }
+        const person = identity(member, state);
+        hash.textContent = `${person.name} ${person.handle} · ${member.member_tag || member.user_pubkey_hash.slice(0, 16)}`;
         hashWrap.appendChild(hash);
         if (member.is_self) {
           const self = document.createElement("span");
           self.className = "badge badge-info";
-          self.textContent = "Sen";
+          self.textContent = t("Sen");
           hashWrap.appendChild(self);
         }
 
         const role = document.createElement("span");
         role.className = member.role === "Admin" ? "badge badge-verified" : "badge";
-        role.textContent = String(member.role ?? "Member");
+        role.textContent = memberRoles[member.role]?.label || t("Rol doğrulanamadı");
         top.append(hashWrap, role);
 
         const dev = document.createElement("div");
         dev.className = "text-xs text-muted";
-        dev.textContent = `${Number(member.device_count ?? 0)} cihaz`;
+        dev.textContent = t("{count} cihaz", {count: Number(member.device_count ?? 0)});
 
         const safetyRow = document.createElement("div");
         safetyRow.className = "member-safety-row";
@@ -808,23 +832,23 @@ export function renderSecurityView(container, activeRepo, state, actions) {
         const cp = document.createElement("button");
         cp.type = "button";
         cp.className = "btn btn-ghost btn-icon";
-        cp.setAttribute("aria-label", "Güvenlik numarasını kopyala");
+        cp.setAttribute("aria-label", t("Güvenlik numarasını kopyala"));
         cp.appendChild(createIcon("copy", { size: 13 }));
         cp.addEventListener("click", () =>
-          actions.onCopyText(member.safety_number, "Güvenlik numarası"),
+          actions.onCopyText(member.safety_number, t("Güvenlik numarası")),
         );
         safetyRow.append(sn, cp);
 
         card.append(top, dev, safetyRow);
 
-        if (!member.is_self) {
+        if (admin && !member.is_self) {
           const actionRow = document.createElement("div");
           actionRow.className = "row-wrap";
           if (pendingRevokeHash === member.user_pubkey_hash) {
             const confirmBtn = document.createElement("button");
             confirmBtn.type = "button";
             confirmBtn.className = "btn btn-sm btn-danger";
-            confirmBtn.textContent = "İptali Onayla";
+            confirmBtn.textContent = t("İptali Onayla");
             confirmBtn.addEventListener("click", async () => {
               confirmBtn.disabled = true;
               try {
@@ -837,7 +861,7 @@ export function renderSecurityView(container, activeRepo, state, actions) {
             const cancelBtn = document.createElement("button");
             cancelBtn.type = "button";
             cancelBtn.className = "btn btn-sm btn-ghost";
-            cancelBtn.textContent = "Vazgeç";
+            cancelBtn.textContent = t("Vazgeç");
             cancelBtn.addEventListener("click", () => {
               pendingRevokeHash = null;
               actions.onRerender();
@@ -849,7 +873,7 @@ export function renderSecurityView(container, activeRepo, state, actions) {
             revBtn.className = "btn btn-sm btn-danger";
             revBtn.appendChild(createIcon("user-minus", { size: 12 }));
             const rl = document.createElement("span");
-            rl.textContent = "Erişimi İptal Et";
+            rl.textContent = t("Erişimi İptal Et");
             revBtn.appendChild(rl);
             revBtn.addEventListener("click", () => {
               pendingRevokeHash = member.user_pubkey_hash;
@@ -867,9 +891,9 @@ export function renderSecurityView(container, activeRepo, state, actions) {
     }
 
     membersCard.append(memHead, memBody);
-    wrap.appendChild(membersCard);
+    if (section === "security") wrap.appendChild(membersCard);
   }
 
-  wrap.appendChild(identityDetails);
+  if (["device", "security"].includes(section)) wrap.appendChild(identityDetails);
   container.replaceChildren(wrap);
 }

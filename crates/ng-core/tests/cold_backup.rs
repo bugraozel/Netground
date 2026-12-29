@@ -639,6 +639,11 @@ async fn from_join_social_history_isolation_holds_across_multiple_invites() {
                 SocialEventKind::ChatNote { message, .. } => message,
                 SocialEventKind::CommitPing { message, .. } => message,
                 SocialEventKind::ReviewComment { body, .. } => body,
+                SocialEventKind::ChatVisibility { .. }
+                | SocialEventKind::TaskLabels { .. }
+                | SocialEventKind::ChatChannels { .. } => {
+                    panic!("unexpected project metadata in message-only history")
+                }
             })
             .collect()
     };

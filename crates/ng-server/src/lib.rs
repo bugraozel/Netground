@@ -134,6 +134,14 @@ pub async fn build_router(config: ServerConfig) -> Result<Router, ServerError> {
             ROUTE_REPO_BLOBS,
             post(routes::upload_blobs).layer(DefaultBodyLimit::max(MAX_BLOB_BATCH_BYTES)),
         )
+        .route(
+            "/v1/repos/{repo_id}/chat-channels",
+            get(routes::chat_moderation),
+        )
+        .route(
+            "/v1/repos/{repo_id}/chat-moderation",
+            get(routes::chat_moderation),
+        )
         .route(ROUTE_REPO_BLOBS_DOWNLOAD, post(routes::download_blobs))
         .route(
             ROUTE_REPO_MANIFEST,

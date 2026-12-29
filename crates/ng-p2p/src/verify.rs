@@ -2,8 +2,7 @@
 use crate::protocol::*;
 use crate::{P2pError, P2pResult};
 use ng_crypto::{
-    AadContext, EpochBundle, HybridSigningKeypair, HybridVerifyingKey, ObjectType, Role,
-    PROTOCOL_VERSION,
+    AadContext, EpochBundle, HybridSigningKeypair, HybridVerifyingKey, ObjectType, PROTOCOL_VERSION,
 };
 use ng_vcs::EncryptedBlobChunk;
 use std::collections::HashSet;
@@ -41,10 +40,7 @@ pub fn writer_key(epoch: &EpochBundle, stream: StreamId) -> P2pResult<&HybridVer
     epoch
         .members
         .iter()
-        .find(|m| {
-            m.user_pubkey_hash == stream.author_pubkey_hash
-                && matches!(m.role, Role::Admin | Role::Member)
-        })
+        .find(|m| m.user_pubkey_hash == stream.author_pubkey_hash && m.role.can_write())
         .and_then(|m| m.devices.iter().find(|d| d.device_id == stream.device_id))
         .map(|d| &d.signing_vk)
         .ok_or(P2pError::Denied)
@@ -89,9 +85,14 @@ pub fn verify_social(item: &P2pSocialEnvelope, epoch: &EpochBundle) -> P2pResult
     let e = &item.event;
     binding(epoch, e.repo_id, e.epoch)?;
     chain_shape(e.seq, e.prev_event_hash)?;
+    require(e.has_valid_aad(), "social AAD mismatch")?;
     require(
-        e.encrypted_payload.aad == context(e.repo_id, e.epoch, ObjectType::SocialEvent),
-        "social AAD mismatch",
+        epoch
+            .member_role(&e.author_pubkey_hash)
+            .is_some_and(|role| {
+                ng_social::role_allows_event(role, e.encrypted_payload.aad.object_type)
+            }),
+        "social event author lacks the required role",
     )?;
     ng_social::verify_event_signature(e, writer_key(epoch, item.stream())?)?;
     Ok(())

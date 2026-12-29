@@ -1,3 +1,4 @@
+import { t } from "./i18n.js";
 /**
  * Live MCP `WriteGuarded` Approval Modal (`#approval-modal`).
  *
@@ -13,12 +14,12 @@ import { formatUnixTime } from "./security_popover.js";
 /** Describe the scope the operation actually supplied to the approval gate. */
 export function formatApprovalAction(action) {
   const summaries = {
-    SaveLocal: ["Değişiklikleri bu cihazda kaydet", "Projedeki yerel değişiklikler sürüm geçmişine eklenir."],
-    Push: ["Ekiple değişiklik paylaş", "Yetkili ekip üyeleri kaydedilmiş proje geçmişini ve varsa bildirimi alabilir."],
-    SendPing: ["Ekibe bildirim gönder", "Yetkili ekip üyeleri mesajı alabilir."],
-    RestoreBackup: ["Yedekten proje geri yükle", "Arşivdeki proje verileri seçilen yerel klasöre yazılır."],
-    CreateBackup: ["Proje yedeği oluştur", "Proje verileri daha sonra kurtarmak üzere saklanır."],
-    AdminEpochChange: ["Proje güvenlik ayarlarını değiştir", "Değişiklik ekip üyelerinin proje erişimini etkileyebilir."],
+    SaveLocal: [t("Değişiklikleri bu cihazda kaydet"), t("Projedeki yerel değişiklikler sürüm geçmişine eklenir.")],
+    Push: [t("Ekiple değişiklik paylaş"), t("Yetkili ekip üyeleri kaydedilmiş proje geçmişini ve varsa bildirimi alabilir.")],
+    SendPing: [t("Ekibe bildirim gönder"), t("Yetkili ekip üyeleri mesajı alabilir.")],
+    RestoreBackup: [t("Yedekten proje geri yükle"), t("Arşivdeki proje verileri seçilen yerel klasöre yazılır.")],
+    CreateBackup: [t("Proje yedeği oluştur"), t("Proje verileri daha sonra kurtarmak üzere saklanır.")],
+    AdminEpochChange: [t("Proje güvenlik ayarlarını değiştir"), t("Değişiklik ekip üyelerinin proje erişimini etkileyebilir.")],
   };
   for (const [kind, [kindLabel, impact]] of Object.entries(summaries)) {
     const data = action?.[kind];
@@ -27,8 +28,8 @@ export function formatApprovalAction(action) {
     return { kindLabel, impact, repoName: String(data.repo_name ?? "—"), detail: String(detail ?? "") };
   }
   return {
-    kindLabel: "Kapsamı gösterilemeyen işlem",
-    impact: "Bu isteğin ayrıntıları doğrulanamadı.",
+    kindLabel: t("Kapsamı gösterilemeyen işlem"),
+    impact: t("Bu isteğin ayrıntıları doğrulanamadı."),
     repoName: "—",
     detail: "",
     unknown: true,
@@ -75,7 +76,7 @@ export function initApprovalModal({
   title.className = "modal-title text-amber";
   title.appendChild(createIcon("shield-alert", { size: 18 }));
   const titleText = document.createElement("span");
-  titleText.textContent = "İşlem için onay gerekli";
+  titleText.textContent = t("İşlem için onay gerekli");
   title.appendChild(titleText);
 
   const queuePill = document.createElement("span");
@@ -88,7 +89,7 @@ export function initApprovalModal({
   const warnText = document.createElement("div");
   warnText.className = "text-sm text-secondary";
   warnText.textContent =
-    "İsteği göndereni, projeyi ve işlemin etkisini kontrol edin.";
+    t("İsteği göndereni, projeyi ve işlemin etkisini kontrol edin.");
 
   const actionCard = document.createElement("div");
   actionCard.className = "approval-action-card";
@@ -112,15 +113,15 @@ export function initApprovalModal({
     return v;
   }
 
-  const agentVal = createKv("İsteği gönderen");
-  const repoVal = createKv("Proje");
+  const agentVal = createKv(t("İsteği gönderen"));
+  const repoVal = createKv(t("Proje"));
   const technical = document.createElement("details");
   const technicalLabel = document.createElement("summary");
-  technicalLabel.textContent = "İstek ayrıntıları";
+  technicalLabel.textContent = t("İstek ayrıntıları");
   const technicalList = document.createElement("div");
   technicalList.className = "kv-list";
-  const timeVal = createKv("Zaman", technicalList);
-  const reqIdVal = createKv("İstek kimliği", technicalList);
+  const timeVal = createKv(t("Zaman"), technicalList);
+  const reqIdVal = createKv(t("İstek kimliği"), technicalList);
   technical.append(technicalLabel, technicalList);
   const impactEl = document.createElement("p");
   const detailEl = document.createElement("div");
@@ -148,7 +149,7 @@ export function initApprovalModal({
   refreshBtn.hidden = true;
   refreshBtn.appendChild(createIcon("refresh", { size: 14 }));
   const refreshLbl = document.createElement("span");
-  refreshLbl.textContent = "Kuyruğu Yenile";
+  refreshLbl.textContent = t("Kuyruğu Yenile");
   refreshBtn.appendChild(refreshLbl);
 
   const denyBtn = document.createElement("button");
@@ -156,7 +157,7 @@ export function initApprovalModal({
   denyBtn.className = "btn btn-danger";
   denyBtn.appendChild(createIcon("x-circle", { size: 15 }));
   const denyLbl = document.createElement("span");
-  denyLbl.textContent = "Reddet";
+  denyLbl.textContent = t("Reddet");
   denyBtn.appendChild(denyLbl);
 
   const approveBtn = document.createElement("button");
@@ -164,7 +165,7 @@ export function initApprovalModal({
   approveBtn.className = "btn btn-success";
   approveBtn.appendChild(createIcon("check-circle", { size: 15 }));
   const appLbl = document.createElement("span");
-  appLbl.textContent = "Bir kez izin ver";
+  appLbl.textContent = t("Bir kez izin ver");
   approveBtn.appendChild(appLbl);
 
   footer.append(refreshBtn, denyBtn, approveBtn);
@@ -265,6 +266,16 @@ export function initApprovalModal({
       return;
     }
 
+    titleText.textContent = t("İşlem için onay gerekli");
+    warnText.textContent = t("İsteği göndereni, projeyi ve işlemin etkisini kontrol edin.");
+    agentVal.previousElementSibling.textContent = t("İsteği gönderen");
+    repoVal.previousElementSibling.textContent = t("Proje");
+    technicalLabel.textContent = t("İstek ayrıntıları");
+    timeVal.previousElementSibling.textContent = t("Zaman");
+    reqIdVal.previousElementSibling.textContent = t("İstek kimliği");
+    refreshLbl.textContent = t("Kuyruğu Yenile");
+    denyLbl.textContent = t("Reddet");
+    appLbl.textContent = t("Bir kez izin ver");
     const head = queue[0];
     const isNewOpen = container.hidden;
     const isNewRequest = currentRequestId !== head.request_id;

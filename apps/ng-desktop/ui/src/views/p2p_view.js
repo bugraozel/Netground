@@ -1,3 +1,4 @@
+import { t } from "../i18n.js";
 /**
  * Serverless P2P onboarding, peer management, sync status, and quarantine actions.
  */
@@ -21,7 +22,7 @@ function appendFolderPicker(field, input, actions) {
   row.className = "path-input-row";
   row.appendChild(input);
   row.appendChild(
-    makeButton("Klasör Seç...", "folder", async () => {
+    makeButton(t("Klasör Seç..."), "folder", async () => {
       const path = await actions.onPickFolder();
       if (path) {
         input.value = path;
@@ -41,7 +42,7 @@ function buildCreateRepoCard(state, actions) {
   title.className = "card-title";
   title.appendChild(createIcon("plus", { size: 16 }));
   const titleText = document.createElement("span");
-  titleText.textContent = "Proje oluştur";
+  titleText.textContent = t("Proje oluştur");
   title.appendChild(titleText);
   head.appendChild(title);
 
@@ -52,40 +53,40 @@ function buildCreateRepoCard(state, actions) {
   const nameLabel = document.createElement("label");
   nameLabel.className = "field-label";
   nameLabel.htmlFor = "p2p-create-name";
-  nameLabel.textContent = "Proje adı";
+  nameLabel.textContent = t("Proje adı");
   const nameInput = document.createElement("input");
   nameInput.id = "p2p-create-name";
   nameInput.className = "input";
   nameInput.required = true;
-  nameInput.placeholder = "Proje adı";
+  nameInput.placeholder = t("Proje adı");
   nameField.append(nameLabel, nameInput);
 
   const pathField = document.createElement("div");
   pathField.className = "field";
   const pathLabel = document.createElement("label");
   pathLabel.className = "field-label";
-  pathLabel.textContent = "Proje klasörü";
+  pathLabel.textContent = t("Proje klasörü");
   const pathInput = document.createElement("input");
   pathInput.id = "p2p-create-path";
   pathInput.className = "input mono";
   pathInput.required = true;
-  pathInput.placeholder = "Klasör seçin veya yol girin";
+  pathInput.placeholder = t("Klasör seçin veya yol girin");
   pathLabel.htmlFor = pathInput.id;
   appendFolderPicker(pathField, pathInput, actions);
   pathField.prepend(pathLabel);
 
   const templateLabel = document.createElement("div");
   templateLabel.className = "field-label";
-  templateLabel.textContent = "Başlangıç şablonu";
+  templateLabel.textContent = t("Başlangıç şablonu");
   const templateCards = document.createElement("div");
   templateCards.className = "template-card-grid";
   templateCards.setAttribute("role", "group");
-  templateCards.setAttribute("aria-label", "Başlangıç şablonu");
+  templateCards.setAttribute("aria-label", t("Başlangıç şablonu"));
   let selectedTemplate = "empty";
   const templates = [
-    ["empty", "Boş Proje", "Güvenli depo için temel dosyalar"],
-    ["web_static", "Web Başlangıcı", "HTML ve CSS ile statik site"],
-    ["rust_api", "Rust API", "Rust uygulama iskeleti"],
+    ["empty", t("Boş Proje"), t("Güvenli depo için temel dosyalar")],
+    ["web_static", t("Web Başlangıcı"), t("HTML ve CSS ile statik site")],
+    ["rust_api", "Rust API", t("Rust uygulama iskeleti")],
   ];
   for (const [value, name, description] of templates) {
     const option = document.createElement("button");
@@ -128,9 +129,9 @@ function buildCreateRepoCard(state, actions) {
   submit.type = "submit";
   submit.className = "btn btn-primary";
   submit.disabled = !state.identity;
-  submit.textContent = "Projeyi oluştur";
+  submit.textContent = t("Projeyi oluştur");
   const summary = document.createElement("p");
-  summary.textContent = "Dosyalar seçtiğiniz klasörde kalır. Projeyi oluşturmak ekip erişimi vermez. Ekibinizi daha sonra davet edebilirsiniz.";
+  summary.textContent = t("Dosyalar seçtiğiniz klasörde kalır. Projeyi oluşturmak ekip erişimi vermez. Ekibinizi daha sonra davet edebilirsiniz.");
   form.append(
     summary,
     nameField,
@@ -171,7 +172,7 @@ function buildCloneCard(state, actions) {
   title.className = "card-title";
   title.appendChild(createIcon("download", { size: 16 }));
   const titleText = document.createElement("span");
-  titleText.textContent = "Projeye katıl";
+  titleText.textContent = t("Projeye katıl");
   title.appendChild(titleText);
   head.appendChild(title);
 
@@ -182,24 +183,24 @@ function buildCloneCard(state, actions) {
   const ticketLabel = document.createElement("label");
   ticketLabel.className = "field-label";
   ticketLabel.htmlFor = "p2p-clone-ticket";
-  ticketLabel.textContent = "Proje katılım bağlantısı";
+  ticketLabel.textContent = t("Proje katılım bağlantısı");
   const ticket = document.createElement("textarea");
   ticket.id = "p2p-clone-ticket";
   ticket.className = "textarea mono";
   ticket.required = true;
-  ticket.placeholder = "Yöneticinin verdiği bağlantıyı yapıştırın";
+  ticket.placeholder = t("Yöneticinin verdiği bağlantıyı yapıştırın");
   ticketField.append(ticketLabel, ticket);
 
   const pathField = document.createElement("div");
   pathField.className = "field";
   const pathLabel = document.createElement("label");
   pathLabel.className = "field-label";
-  pathLabel.textContent = "Hedef klasör";
+  pathLabel.textContent = t("Hedef klasör");
   const path = document.createElement("input");
   path.id = "p2p-clone-path";
   path.className = "input mono";
   path.required = true;
-  path.placeholder = "Klasör seçin veya yol girin";
+  path.placeholder = t("Klasör seçin veya yol girin");
   pathLabel.htmlFor = path.id;
   appendFolderPicker(pathField, path, actions);
   pathField.prepend(pathLabel);
@@ -223,9 +224,9 @@ function buildCloneCard(state, actions) {
   submit.type = "submit";
   submit.className = "btn btn-success";
   submit.disabled = !state.identity;
-  submit.textContent = "Projeye katıl";
+  submit.textContent = t("Projeye katıl");
   const guide = document.createElement("p");
-  guide.textContent = "Kimlik paketini proje yöneticisine gönderin. Yönetici kimliğinizi doğrulayıp erişim verdikten sonra gönderdiği katılım bağlantısını açın. Bağlantı tek başına erişim vermez.";
+  guide.textContent = t("Kimlik paketini proje yöneticisine gönderin. Yönetici kimliğinizi doğrulayıp erişim verdikten sonra gönderdiği katılım bağlantısını açın. Bağlantı tek başına erişim vermez.");
   const identityButton = makeButton("Kimlik paketini kopyala", "copy", async () => {
     const bundle = await actions.onExportInviteBundle(null);
     if (bundle) await actions.onCopyText(bundle, "Kimlik paketi");
@@ -259,7 +260,7 @@ function buildNetworkCard(activeRepo, state, actions) {
   title.className = "card-title";
   title.appendChild(createIcon("server", { size: 16 }));
   const titleText = document.createElement("span");
-  titleText.textContent = "Ekip bağlantısı";
+  titleText.textContent = t("Ekip bağlantısı");
   title.appendChild(titleText);
   head.appendChild(title);
   const refresh = makeButton("Durumu Yenile", "refresh", () => actions.onRefreshP2p(), "btn btn-sm");
@@ -271,21 +272,21 @@ function buildNetworkCard(activeRepo, state, actions) {
   if (!activeRepo) {
     const empty = document.createElement("p");
     empty.className = "text-sm text-secondary";
-    empty.textContent = "Davet göndermek için bir proje açın.";
+    empty.textContent = t("Davet göndermek için bir proje açın.");
     body.appendChild(empty);
   } else {
     const repoName = document.createElement("div");
     repoName.className = "font-semibold";
     repoName.textContent = activeRepo.repo_name;
     const guide = document.createElement("p");
-    guide.textContent = "Önce ekip arkadaşınızın kimlik paketini güvenilir bir kanaldan alın. Yönetici kimliği doğrulayıp üyelik verdikten sonra katılım bağlantısını paylaşabilir.";
-    body.append(repoName, guide, makeButton("Üyeliği yönet", "user-plus",
-      () => actions.onOpenMemberAdmission()));
+    guide.textContent = t("Önce ekip arkadaşınızın kimlik paketini güvenilir bir kanaldan alın. Yönetici kimliği doğrulayıp üyelik verdikten sonra katılım bağlantısını paylaşabilir.");
+    const admin = state.members.some(m => m.is_self && m.role === "Admin");
+    if (admin) body.append(guide, makeButton(t("Üye davet et"), "user-plus", actions.onOpenMemberAdmission));
 
     if (state.p2pLoading) {
       const loading = document.createElement("div");
       loading.className = "status-banner";
-      loading.textContent = "Proje bağlantısı kontrol ediliyor…";
+      loading.textContent = t("Proje bağlantısı kontrol ediliyor…");
       body.appendChild(loading);
     }
     if (state.p2pError) {
@@ -298,19 +299,19 @@ function buildNetworkCard(activeRepo, state, actions) {
     const tech = document.createElement("details");
     tech.open = state.uiMode === "expert";
     const techSummary = document.createElement("summary");
-    techSummary.textContent = "Bağlantı ayrıntıları";
+    techSummary.textContent = t("Bağlantı ayrıntıları ve eş ekleme");
     tech.append(techSummary);
     if (state.p2pStatus) {
       const status = state.p2pStatus;
       const grid = document.createElement("dl");
       grid.className = "p2p-status-grid";
       for (const [label, value] of [
-        ["Düğüm", status.node_id],
+        [t("Düğüm"), status.node_id],
         ["Repo", status.repo_id],
         ["Epoch", String(status.epoch)],
-        ["Epoch 0 güven çapası", status.epoch0_hash],
-        ["Şifreli kayıt", String(status.records)],
-        ["Eş / Seed", String(status.peers.length)],
+        [t("Epoch 0 güven çapası"), status.epoch0_hash],
+        [t("Şifreli kayıt"), String(status.records)],
+        [t("Eş / Seed"), String(status.peers.length)],
       ]) {
         const item = document.createElement("div");
         const dt = document.createElement("dt");
@@ -325,12 +326,12 @@ function buildNetworkCard(activeRepo, state, actions) {
 
       body.appendChild(
         makeButton(
-          "Katılım bağlantısını kopyala",
+          t("Katılım bağlantısını kopyala"),
           "copy",
           async () => {
             try {
               const ticket = await actions.getRepoP2pTicket(activeRepo.repo_id);
-              actions.onCopyText(ticket, "katılım bağlantısı");
+              actions.onCopyText(ticket, t("katılım bağlantısı"));
             } catch (err) {
               actions.onShowError(err);
             }
@@ -338,7 +339,7 @@ function buildNetworkCard(activeRepo, state, actions) {
         ),
       );
       const syncButton = makeButton(
-        state.syncing ? "Eşitleniyor..." : "Güncellemeleri al",
+        state.syncing ? t("Eşitleniyor...") : t("Güncellemeleri al"),
         "refresh",
         () => actions.onSyncP2pRepo(),
         "btn btn-primary",
@@ -354,12 +355,12 @@ function buildNetworkCard(activeRepo, state, actions) {
     const peerTicketLabel = document.createElement("label");
     peerTicketLabel.className = "sr-only";
     peerTicketLabel.htmlFor = "p2p-peer-ticket";
-    peerTicketLabel.textContent = "Eş veya Seed davet bileti";
+    peerTicketLabel.textContent = t("Eş veya Seed davet bileti");
     const peerTicket = document.createElement("input");
     peerTicket.id = "p2p-peer-ticket";
     peerTicket.className = "input mono";
     peerTicket.required = true;
-    peerTicket.placeholder = "Eş veya Seed davet bileti";
+    peerTicket.placeholder = t("Eş veya Seed davet bileti");
     peerTicket.disabled = !state.identity || state.p2pLoading || state.syncing;
     const peerError = document.createElement("div");
     peerError.className = "status-banner status-banner--error";
@@ -375,7 +376,7 @@ function buildNetworkCard(activeRepo, state, actions) {
     addPeer.type = "submit";
     addPeer.className = "btn";
     addPeer.disabled = !state.identity || state.p2pLoading || state.syncing;
-    addPeer.textContent = "Eş / Seed Ekle";
+    addPeer.textContent = t("Eş / Seed Ekle");
     peerControls.append(peerTicketLabel, peerTicket, addPeer);
     peerForm.append(peerControls, peerError);
     peerForm.addEventListener("submit", async (event) => {
@@ -402,7 +403,7 @@ function buildNetworkCard(activeRepo, state, actions) {
       const node = document.createElement("span");
       node.className = "mono truncate";
       node.textContent = peer.node_id;
-      const remove = makeButton("Kaldır", "x", () => actions.onRemoveP2pPeer(peer.node_id), "btn btn-sm");
+      const remove = makeButton(t("Kaldır"), "x", () => actions.onRemoveP2pPeer(peer.node_id), "btn btn-sm");
       remove.disabled = state.syncing;
       row.append(node, remove);
       tech.append(row);
@@ -418,22 +419,21 @@ function buildNetworkCard(activeRepo, state, actions) {
       banner.setAttribute("role", "alert");
       const description = document.createElement("span");
       description.textContent =
-        `Güvenlik karantinası: ${finding.kind} çakışması, Epoch ${finding.epoch}. ` +
-        `Cihaz ${finding.device_id ?? "bilinmiyor"}; imzalayan ${finding.author_pubkey_hash ?? "bilinmiyor"}.`;
+        t("Güvenlik karantinası: {kind} çakışması, Epoch {epoch}. Cihaz {device}; imzalayan {author}.", {kind: finding.kind, epoch: finding.epoch, device: finding.device_id ?? t("bilinmiyor"), author: finding.author_pubkey_hash ?? t("bilinmiyor")});
       banner.appendChild(createIcon("shield-alert", { size: 16 }));
       banner.appendChild(description);
-      if (finding.author_pubkey_hash) {
+      if (admin && finding.author_pubkey_hash) {
         banner.appendChild(
           makeButton(
-            "Admin olarak üyeyi iptal et",
+            t("Admin olarak üyeyi iptal et"),
             "user-minus",
             () => {
               if (typeof globalThis.confirm !== "function") {
-                actions.onShowError(new Error("Üye iptali için onay iletişim kutusu kullanılamıyor."));
+                actions.onShowError(new Error(t("Üye iptali için onay iletişim kutusu kullanılamıyor.")));
                 return;
               }
               if (globalThis.confirm(
-                "Bu üyeyi yeni epoch ile iptal etmek istediğinizden emin misiniz?",
+                t("Bu üyeyi yeni epoch ile iptal etmek istediğinizden emin misiniz?"),
               )) {
                 actions.onRevokeMember(finding.author_pubkey_hash);
               }
@@ -463,17 +463,17 @@ export function buildProjectPicker(state, actions, { onOpen, onServer } = {}) {
   const buttons = document.createElement("div");
   buttons.className = "row-wrap";
   buttons.setAttribute("role", "group");
-  buttons.setAttribute("aria-label", "Proje işlemleri");
+  buttons.setAttribute("aria-label", t("Proje işlemleri"));
 
   const pane = document.createElement("div");
   const existing = document.createElement("section");
   existing.className = "card card-body stack";
   const heading = document.createElement("h2");
-  heading.textContent = "Bu cihazdaki projeler";
+  heading.textContent = t("Bu cihazdaki projeler");
   existing.append(heading);
   if (state.workspaces.length === 0) {
     const empty = document.createElement("p");
-    empty.textContent = "Henüz kayıtlı bir proje yok. Başlamak için boş bir klasörde proje oluşturun veya bir katılım bağlantısıyla ekibinizin projesine katılın.";
+    empty.textContent = t("Henüz kayıtlı bir proje yok. Başlamak için boş bir klasörde proje oluşturun veya bir katılım bağlantısıyla ekibinizin projesine katılın.");
     existing.append(empty);
   }
   for (const workspace of state.workspaces) {
@@ -484,9 +484,9 @@ export function buildProjectPicker(state, actions, { onOpen, onServer } = {}) {
   }
 
   const choices = [
-    ["Proje oluştur", "plus", () => buildCreateRepoCard(state, actions)],
-    ["Projeye katıl", "user-plus", () => buildCloneCard(state, actions)],
-    ["Mevcut projeyi aç", "folder-open", () => existing],
+    [t("Proje oluştur"), "plus", () => buildCreateRepoCard(state, actions)],
+    [t("Projeye katıl"), "user-plus", () => buildCloneCard(state, actions)],
+    [t("Mevcut projeyi aç"), "folder-open", () => existing],
   ];
   function select(index) {
     for (const [i, button] of [...buttons.children].entries()) {
@@ -501,7 +501,7 @@ export function buildProjectPicker(state, actions, { onOpen, onServer } = {}) {
   select(state.workspaces.length > 0 ? 2 : 0);
 
   if (onServer) {
-    chooser.append(makeButton("Sunucu ile çalışan projeler", "server", onServer));
+    chooser.append(makeButton(t("Sunucu ile çalışan projeler"), "server", onServer));
   }
   return chooser;
 }
@@ -512,8 +512,8 @@ export function renderP2pView(container, activeRepo, state, actions) {
   wrap.className = "panel-scroll stack";
   if (!activeRepo) {
     const text = document.createElement("p");
-    text.textContent = "Ekip davetlerini yönetmek için önce bir proje açın.";
-    wrap.append(text, makeButton("Projeleri aç", "folder", actions.onOpenRepoModal));
+    text.textContent = t("Ekip davetlerini yönetmek için önce bir proje açın.");
+    wrap.append(text, makeButton(t("Projeleri aç"), "folder", actions.onOpenRepoModal));
   } else {
     wrap.append(buildNetworkCard(activeRepo, state, actions));
   }

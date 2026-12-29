@@ -535,6 +535,71 @@ pub fn checkout_ref_safely(
     ref_name: &str,
     opts: SafeCheckoutOptions,
 ) -> Result<SafeCheckoutOutcome, VcsError> {
+    checkout_impl(repo_path, ref_name, opts, None)
+}
+
+struct BranchChange<'a> {
+    current: &'a str,
+    expected_head: &'a str,
+    target: FullName,
+    expected_tip: Option<&'a str>,
+}
+
+/// Switch symbolic HEAD without moving the previous branch. A missing expected
+/// tip means create a new branch at the reviewed commit, never replace one.
+pub fn switch_local_branch(
+    path: &Path,
+    current: &str,
+    expected_head: &str,
+    target: &str,
+    expected_tip: Option<&str>,
+) -> Result<(), VcsError> {
+    if target.is_empty()
+        || target.starts_with('-')
+        || target.eq_ignore_ascii_case("HEAD")
+        || target.eq_ignore_ascii_case(current)
+        || target.len() > 200
+        || target
+            .split('/')
+            .any(|part| validate_entry_name(part).is_err())
+        || target.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return Err(VcsError::InvalidRefName(target.to_owned()));
+    }
+    let name = format!("refs/heads/{target}");
+    let target =
+        FullName::try_from(name.as_str()).map_err(|_| VcsError::InvalidRefName(name.clone()))?;
+    let change = BranchChange {
+        current,
+        expected_head,
+        target,
+        expected_tip,
+    };
+    let source = if expected_tip.is_some() {
+        name
+    } else {
+        format!("refs/heads/{current}")
+    };
+    checkout_impl(
+        path,
+        &source,
+        SafeCheckoutOptions {
+            require_fast_forward: false,
+            allow_unborn_head: false,
+        },
+        Some(&change),
+    )?;
+    Ok(())
+}
+
+fn checkout_impl(
+    repo_path: &Path,
+    ref_name: &str,
+    opts: SafeCheckoutOptions,
+    switch: Option<&BranchChange<'_>>,
+) -> Result<SafeCheckoutOutcome, VcsError> {
     // Step A: Refuse dirty worktrees (modified or deleted tracked files) before mutating anything.
     let status = inspect_repo_status(repo_path)?;
     let mut dirty_paths: Vec<String> = status
@@ -570,6 +635,28 @@ pub fn checkout_ref_safely(
     let target_oid = target_commit.id;
     let previous_head = head.commit_oid.map(|oid| oid.to_hex().to_string());
     let new_head = target_oid.to_hex().to_string();
+
+    if let Some(change) = switch {
+        if head.branch.as_deref() != Some(change.current)
+            || previous_head.as_deref() != Some(change.expected_head)
+            || new_head != change.expected_tip.unwrap_or(change.expected_head)
+        {
+            return Err(VcsError::Git("branch changed during review".into()));
+        }
+        if !status.untracked.is_empty() {
+            return Err(VcsError::DirtyWorktree {
+                paths: status.untracked,
+            });
+        }
+        if repo.git_dir().join("index.lock").exists()
+            || repo.git_dir().join("worktrees").exists()
+            || (new_head != change.expected_head && repo.git_dir().join("index").exists())
+        {
+            return Err(VcsError::Git(
+                "external Git index or linked worktree requires Git checkout".into(),
+            ));
+        }
+    }
 
     if opts.require_fast_forward {
         if let Some(local_oid) = head.commit_oid {
@@ -623,7 +710,7 @@ pub fn checkout_ref_safely(
     let updated_files = to_write.len();
     let removed_files = to_remove.len();
     apply_snapshot_and_advance_head(
-        &repo, &workdir, &head, target_oid, &to_remove, &to_write, true,
+        &repo, &workdir, &head, target_oid, &to_remove, &to_write, switch,
     )?;
 
     Ok(SafeCheckoutOutcome {
@@ -735,7 +822,7 @@ pub fn restore_worktree_to_commit(
     let updated_files = to_write.len();
     let removed_files = to_remove.len();
     apply_snapshot_and_advance_head(
-        &repo, &workdir, &head, target_oid, &to_remove, &to_write, false,
+        &repo, &workdir, &head, target_oid, &to_remove, &to_write, None,
     )?;
 
     Ok(SafeCheckoutOutcome {
@@ -975,7 +1062,7 @@ fn apply_snapshot_and_advance_head(
     target_oid: ObjectId,
     to_remove: &[String],
     to_write: &[(String, EntryKind, ObjectId)],
-    skip_head_if_equal: bool,
+    switch: Option<&BranchChange<'_>>,
 ) -> Result<(), VcsError> {
     if !to_remove.is_empty() || !to_write.is_empty() {
         let journal = RollbackJournal::create(workdir)?;
@@ -1070,9 +1157,7 @@ fn apply_snapshot_and_advance_head(
                 let _ = kind;
             }
 
-            if !skip_head_if_equal || head.commit_oid != Some(target_oid) {
-                advance_head_ref(repo, head, target_oid)?;
-            }
+            advance_head_ref(repo, head, target_oid, switch)?;
             Ok(())
         })();
 
@@ -1111,9 +1196,7 @@ fn apply_snapshot_and_advance_head(
         return Ok(());
     }
 
-    if !skip_head_if_equal || head.commit_oid != Some(target_oid) {
-        advance_head_ref(repo, head, target_oid)?;
-    }
+    advance_head_ref(repo, head, target_oid, switch)?;
     Ok(())
 }
 
@@ -1218,7 +1301,46 @@ fn advance_head_ref(
     repo: &gix::Repository,
     head: &HeadState,
     target_oid: ObjectId,
+    switch: Option<&BranchChange<'_>>,
 ) -> Result<(), VcsError> {
+    if let Some(change) = switch {
+        use gix::refs::Target;
+        let old = FullName::try_from(head.target_ref.as_str())
+            .map_err(|_| VcsError::InvalidRefName(head.target_ref.clone()))?;
+        let tip = head
+            .commit_oid
+            .ok_or_else(|| VcsError::Git("missing branch tip".into()))?;
+        let expected = if change.expected_tip.is_some() {
+            PreviousValue::ExistingMustMatch(Target::Object(target_oid))
+        } else {
+            PreviousValue::MustNotExist
+        };
+        let symbolic =
+            FullName::try_from("HEAD").map_err(|_| VcsError::InvalidRefName("HEAD".into()))?;
+        return edit_refs_with_committer(
+            repo,
+            vec![
+                RefEdit::update(
+                    old.clone(),
+                    tip,
+                    PreviousValue::ExistingMustMatch(Target::Object(tip)),
+                    "verify source branch",
+                ),
+                RefEdit::update(
+                    change.target.clone(),
+                    target_oid,
+                    expected,
+                    "netground branch",
+                ),
+                RefEdit::update(
+                    symbolic,
+                    Target::Symbolic(change.target.clone()),
+                    PreviousValue::ExistingMustMatch(Target::Symbolic(old)),
+                    "netground switch",
+                ),
+            ],
+        );
+    }
     if head.commit_oid == Some(target_oid) {
         return Ok(());
     }

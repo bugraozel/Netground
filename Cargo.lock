@@ -4694,6 +4694,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "blake3",
  "chrono",
  "gix",
  "ng-core",
@@ -4716,6 +4717,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "toml_edit",
+ "unicode-normalization",
  "uuid",
  "zeroize",
 ]

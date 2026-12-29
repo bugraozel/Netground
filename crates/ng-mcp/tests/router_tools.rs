@@ -11,7 +11,9 @@ use ng_crypto::{
     CodeHistoryPolicy, EncryptedEnvelope, EpochBundle, HybridSigningKeypair, HybridVerifyingKey,
     RepoPolicy, SocialHistoryPolicy,
 };
-use ng_mcp::{AgentTier, AuditDecision, EncryptedAuditLog, McpError, McpPolicyStore, McpRouter};
+use ng_mcp::{
+    AgentTier, AuditDecision, EncryptedAuditLog, McpError, McpPolicyStore, McpRouter, RequiredTier,
+};
 use ng_social::SignedSocialEvent;
 use ng_sync::{SnapshotRecord, SyncError, SyncTransport};
 use ng_vcs::{inspect_repo_status, EncryptedBlobChunk, SignedManifest};
@@ -878,6 +880,110 @@ async fn router_enforces_tier_boundaries_and_draft_commit_is_local_only() {
 }
 
 #[tokio::test]
+async fn full_project_grant_skips_approval_only_for_its_repo_and_until_revoked() {
+    let env = setup_env(false).await;
+    let tier: AgentTier = serde_json::from_str("\"project-full\"").unwrap();
+    assert!(!tier.satisfies(RequiredTier::Admin));
+    env.policy
+        .grant_repo("antigravity", env.repo_a_id, tier)
+        .unwrap();
+    let gate = Arc::new(CountingGate::new(false));
+    let router = McpRouter::new(
+        env.transport.clone(),
+        env.vault.clone(),
+        &env.state_dir,
+        env.policy.clone(),
+        env.audit.clone(),
+        gate.clone(),
+    );
+    assert!(matches!(
+        router
+            .call_tool(
+                "antigravity",
+                "netground_send_ping",
+                json!({ "repo_id": env.repo_b_id, "message": "out of scope" })
+            )
+            .await,
+        Err(McpError::AccessDenied(_))
+    ));
+    for (tool, args) in [
+        (
+            "netground_send_ping",
+            json!({ "repo_id": env.repo_a_id, "message": "QA" }),
+        ),
+        (
+            "netground_commit_and_push",
+            json!({ "repo_id": env.repo_a_id, "commit_message": "QA commit" }),
+        ),
+        (
+            "netground_backup_create",
+            json!({ "repo_id": env.repo_a_id, "label": "QA backup" }),
+        ),
+    ] {
+        router.call_tool("antigravity", tool, args).await.unwrap();
+        assert_eq!(
+            env.audit.read_all().unwrap().last().unwrap().decision,
+            AuditDecision::Allowed
+        );
+    }
+    assert_eq!(gate.count(), 0);
+    env.policy
+        .revoke_repo("antigravity", env.repo_a_id)
+        .unwrap();
+    assert!(matches!(
+        router
+            .call_tool(
+                "antigravity",
+                "netground_send_ping",
+                json!({ "repo_id": env.repo_a_id, "message": "revoked" })
+            )
+            .await,
+        Err(McpError::AccessDenied(_))
+    ));
+    assert_eq!(gate.count(), 0);
+}
+
+#[tokio::test]
+async fn full_project_grant_preserves_mandatory_project_approval() {
+    let env = setup_env(true).await;
+    env.policy
+        .grant_repo("antigravity", env.repo_a_id, AgentTier::ProjectFull)
+        .unwrap();
+    let gate = Arc::new(CountingGate::new(false));
+    let router = McpRouter::new(
+        env.transport.clone(),
+        env.vault.clone(),
+        &env.state_dir,
+        env.policy.clone(),
+        env.audit.clone(),
+        gate.clone(),
+    );
+    let args = json!({ "repo_id": env.repo_a_id, "message": "QA" });
+    assert!(matches!(
+        router
+            .call_tool("antigravity", "netground_send_ping", args.clone())
+            .await,
+        Err(McpError::ApprovalDenied)
+    ));
+    assert_eq!(gate.count(), 1);
+    assert_eq!(
+        env.audit.read_all().unwrap().last().unwrap().decision,
+        AuditDecision::DeniedByHuman
+    );
+
+    gate.set_allow(true);
+    router
+        .call_tool("antigravity", "netground_send_ping", args)
+        .await
+        .unwrap();
+    assert_eq!(gate.count(), 2);
+    assert_eq!(
+        env.audit.read_all().unwrap().last().unwrap().decision,
+        AuditDecision::Approved
+    );
+}
+
+#[tokio::test]
 async fn router_prompts_exactly_once_when_strict_human_presence_is_on() {
     let env = setup_env(true).await;
     env.policy
@@ -1308,4 +1414,36 @@ async fn router_diff_does_not_false_positive_truncated_when_file_contains_marker
         diff.contains("+... [diff truncated at 512 KiB]\n"),
         "unexpected diff: {diff:?}"
     );
+}
+
+#[tokio::test]
+async fn moved_checkout_does_not_redirect_an_existing_grant() {
+    let env = setup_env(false).await;
+    env.policy
+        .grant_repo("codex", env.repo_a_id, AgentTier::Read)
+        .unwrap();
+    let router = McpRouter::new(
+        env.transport.clone(),
+        env.vault.clone(),
+        &env.state_dir,
+        env.policy.clone(),
+        env.audit.clone(),
+        Arc::new(CountingGate::new(false)),
+    );
+    let args = json!({"repo_id":env.repo_a_id});
+    router
+        .call_tool("codex", "netground_repo_status", args.clone())
+        .await
+        .unwrap();
+    std::fs::rename(&env.repo_a_dir, env.repo_a_dir.with_extension("moved")).unwrap();
+    std::fs::rename(&env.repo_b_dir, &env.repo_a_dir).unwrap();
+    assert!(router
+        .call_tool("codex", "netground_repo_status", args)
+        .await
+        .is_err());
+    let listed = router
+        .read_resource("codex", "netground://repos")
+        .await
+        .unwrap();
+    assert!(!listed.to_string().contains("beta-hidden"));
 }
