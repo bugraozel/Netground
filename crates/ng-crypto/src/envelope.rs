@@ -46,6 +46,8 @@ pub enum ObjectType {
     ProjectTaskLabels = 10,
     ProjectChatChannels = 11,
     LocalConversation = 12,
+    InviteGrant = 13,
+    InviteRevocation = 14,
 }
 
 /// Mandatory authenticated associated data binding every ciphertext to its context.

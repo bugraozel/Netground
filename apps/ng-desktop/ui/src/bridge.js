@@ -60,6 +60,10 @@ export const COMMANDS = Object.freeze({
   RESTORE_COLD_BACKUP: "restore_cold_backup",
   UPDATE_REPO_POLICY: "update_repo_policy",
   INVITE_MEMBER: "invite_member",
+  CREATE_INVITE_GRANT: "create_invite_grant",
+  LIST_INVITE_GRANTS: "list_invite_grants",
+  REVOKE_INVITE_GRANT: "revoke_invite_grant",
+  ADMIT_MEMBER_WITH_INVITE: "admit_member_with_invite",
   ACCEPT_LEAVE: "accept_leave",
   LEAVE_REQUEST: "leave_request",
   TRANSFER_ADMIN: "transfer_admin",
@@ -371,6 +375,44 @@ export function updateRepoPolicy(repoId, patch) {
 
 export function inviteMember(repoId, inviteJson, role = "Member") {
   return invokeCommand(COMMANDS.INVITE_MEMBER, { repoId, inviteJson, role });
+}
+
+export function createInviteGrant(
+  repoId,
+  role,
+  ttlHours,
+  maxUses,
+  audienceInviteJson = null,
+  note = null,
+) {
+  return invokeCommand(COMMANDS.CREATE_INVITE_GRANT, {
+    repoId,
+    role,
+    ttlHours,
+    maxUses,
+    audienceInviteJson,
+    note,
+  });
+}
+
+export function listInviteGrants(repoId) {
+  return invokeCommand(COMMANDS.LIST_INVITE_GRANTS, { repoId });
+}
+
+export function revokeInviteGrant(repoId, inviteId, reason = "manual") {
+  return invokeCommand(COMMANDS.REVOKE_INVITE_GRANT, {
+    repoId,
+    inviteId,
+    reason,
+  });
+}
+
+export function admitMemberWithInvite(repoId, inviteId, memberInviteJson) {
+  return invokeCommand(COMMANDS.ADMIT_MEMBER_WITH_INVITE, {
+    repoId,
+    inviteId,
+    memberInviteJson,
+  });
 }
 
 export function revokeMember(repoId, pubkeyHashHex) {

@@ -1168,3 +1168,194 @@ fn forged_signed_bundle_rejects_slot_and_member_invariant_violations() {
     let orphaned_slots = resign_epoch_bundle(orphaned_slots, &admin.signing);
     assert!(verify_epoch_bundle(&orphaned_slots, Some(&e0)).is_err());
 }
+
+#[test]
+fn invite_grant_and_revocation_enforce_roles_bounds_audience_and_expiry() {
+    use ng_crypto::{
+        check_invite_grant_usable, create_invite_grant, create_invite_revocation,
+        verify_invite_grant, verify_invite_revocation, InviteRevocationReason,
+        MAX_INVITE_NOTE_CHARS, MAX_INVITE_TTL_SECS, MAX_INVITE_USES,
+    };
+
+    assert_eq!(ObjectType::InviteGrant as u8, 13);
+    assert_eq!(ObjectType::InviteRevocation as u8, 14);
+
+    let admin = UserRootIdentity::generate();
+    let admin_dev = DeviceIdentity::generate();
+    let member = UserRootIdentity::generate();
+    let member_dev = DeviceIdentity::generate();
+    let moderator = UserRootIdentity::generate();
+    let moderator_dev = DeviceIdentity::generate();
+    let reader = UserRootIdentity::generate();
+    let reader_dev = DeviceIdentity::generate();
+    let outsider = UserRootIdentity::generate();
+
+    let repo_id = Uuid::new_v4();
+    let policy = RepoPolicy::default();
+    let (e0, vcs0, soc0) = create_initial_epoch(repo_id, &admin, &admin_dev, policy).unwrap();
+    let (e1, _vcs1, _soc1) = rotate_epoch(
+        &e0,
+        &[vcs0],
+        &[soc0],
+        vec![
+            MemberEntry::from_identities(&admin, &admin_dev, Role::Admin),
+            MemberEntry::from_identities(&member, &member_dev, Role::Member),
+            MemberEntry::from_identities(&moderator, &moderator_dev, Role::Moderator),
+            MemberEntry::from_identities(&reader, &reader_dev, Role::ReadOnly),
+        ],
+        policy,
+        &admin.signing,
+        admin.pubkey_hash(),
+        &[],
+    )
+    .unwrap();
+
+    let now = 1_700_000_000i64;
+    let expires = now + 3600;
+
+    // Non-admins cannot issue grants (root or device keys).
+    for (u, d) in [
+        (&member, &member_dev),
+        (&moderator, &moderator_dev),
+        (&reader, &reader_dev),
+    ] {
+        assert!(create_invite_grant(
+            &e1,
+            Role::Member,
+            None,
+            now,
+            expires,
+            1,
+            "bad".into(),
+            &u.signing,
+            u.pubkey_hash()
+        )
+        .is_err());
+        assert!(create_invite_grant(
+            &e1,
+            Role::Member,
+            None,
+            now,
+            expires,
+            1,
+            "bad".into(),
+            &d.signing,
+            u.pubkey_hash()
+        )
+        .is_err());
+    }
+
+    // Bounds validation: TTL, max_uses, control/bidi chars, note length.
+    for (exp, uses, note) in [
+        (now, 1, "zero ttl"),
+        (now - 1, 1, "neg ttl"),
+        (now + MAX_INVITE_TTL_SECS + 1, 1, "too long ttl"),
+        (expires, 0, "zero uses"),
+        (expires, MAX_INVITE_USES + 1, "too many uses"),
+        (expires, 1, "bad\nctrl"),
+        (expires, 1, "bad\u{202e}bidi"),
+    ] {
+        assert!(create_invite_grant(
+            &e1,
+            Role::Member,
+            None,
+            now,
+            exp,
+            uses,
+            note.into(),
+            &admin_dev.signing,
+            admin.pubkey_hash()
+        )
+        .is_err());
+    }
+    let too_long_note = "a".repeat(MAX_INVITE_NOTE_CHARS + 1);
+    assert!(create_invite_grant(
+        &e1,
+        Role::Member,
+        None,
+        now,
+        expires,
+        1,
+        too_long_note,
+        &admin_dev.signing,
+        admin.pubkey_hash()
+    )
+    .is_err());
+
+    // Valid audience-bound grant signed by admin device key.
+    let bound = create_invite_grant(
+        &e1,
+        Role::Member,
+        Some(outsider.pubkey_hash()),
+        now,
+        expires,
+        1,
+        "  Welcome  ".into(),
+        &admin_dev.signing,
+        admin.pubkey_hash(),
+    )
+    .unwrap();
+    assert_eq!(bound.note, "Welcome");
+    verify_invite_grant(&bound, &e1).unwrap();
+    assert!(verify_invite_grant(&bound, &e0).is_err());
+    let h1 = bound.grant_hash();
+
+    // Tampered field fails verification and changes hash.
+    let mut tampered = bound.clone();
+    tampered.role = Role::Admin;
+    assert_ne!(tampered.grant_hash(), h1);
+    assert!(verify_invite_grant(&tampered, &e1).is_err());
+
+    // Usability checks: happy path, expiry boundary, exhausted/replay, wrong audience, revoked.
+    check_invite_grant_usable(&bound, outsider.pubkey_hash(), now, 0, false).unwrap();
+    assert!(check_invite_grant_usable(&bound, outsider.pubkey_hash(), expires, 0, false).is_err());
+    assert!(
+        check_invite_grant_usable(&bound, outsider.pubkey_hash(), expires + 1, 0, false).is_err()
+    );
+    assert!(check_invite_grant_usable(&bound, outsider.pubkey_hash(), now, 1, false).is_err());
+    assert!(check_invite_grant_usable(&bound, member.pubkey_hash(), now, 0, false).is_err());
+    assert!(check_invite_grant_usable(&bound, outsider.pubkey_hash(), now, 0, true).is_err());
+
+    // Open grant allows any candidate while unexpired and under max_uses.
+    let open = create_invite_grant(
+        &e1,
+        Role::ReadOnly,
+        None,
+        now,
+        expires,
+        2,
+        "Open link".into(),
+        &admin.signing,
+        admin.pubkey_hash(),
+    )
+    .unwrap();
+    verify_invite_grant(&open, &e1).unwrap();
+    check_invite_grant_usable(&open, member.pubkey_hash(), now, 0, false).unwrap();
+    check_invite_grant_usable(&open, outsider.pubkey_hash(), now, 1, false).unwrap();
+    assert!(check_invite_grant_usable(&open, outsider.pubkey_hash(), now, 2, false).is_err());
+
+    // Revocation: non-admins fail, admin succeeds, tampered fails.
+    assert!(create_invite_revocation(
+        &e1,
+        bound.invite_id,
+        now + 10,
+        InviteRevocationReason::Leaked,
+        &moderator.signing,
+        moderator.pubkey_hash()
+    )
+    .is_err());
+    let rev = create_invite_revocation(
+        &e1,
+        bound.invite_id,
+        now + 10,
+        InviteRevocationReason::Leaked,
+        &admin_dev.signing,
+        admin.pubkey_hash(),
+    )
+    .unwrap();
+    verify_invite_revocation(&rev, &e1).unwrap();
+    assert!(verify_invite_revocation(&rev, &e0).is_err());
+    let mut bad_rev = rev;
+    bad_rev.reason = InviteRevocationReason::Manual;
+    assert!(verify_invite_revocation(&bad_rev, &e1).is_err());
+}

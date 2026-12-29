@@ -395,7 +395,8 @@ async fn run(
                     SocialEventKind::ChatNote { message, .. } => message,
                     SocialEventKind::ChatVisibility { .. }
                     | SocialEventKind::TaskLabels { .. }
-                    | SocialEventKind::ChatChannels { .. } => continue,
+                    | SocialEventKind::ChatChannels { .. }
+                    | SocialEventKind::InviteLifecycle { .. } => continue,
                     SocialEventKind::ReviewComment {
                         file_path, body, ..
                     } => format!("review {file_path} {body}"),

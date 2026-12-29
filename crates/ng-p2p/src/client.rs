@@ -719,6 +719,20 @@ impl P2pClient {
                             "Proje görev etiketlerini güncelle".into()
                         }
                         SocialEventKind::ChatChannels { .. } => "Sohbet kanallarını yönet".into(),
+                        SocialEventKind::InviteLifecycle { change } => match change {
+                            ng_social::InviteLedgerChange::Issue { .. } => {
+                                "Süreli davet oluştur".into()
+                            }
+                            ng_social::InviteLedgerChange::Revoke { .. } => {
+                                "Süreli daveti iptal et".into()
+                            }
+                            ng_social::InviteLedgerChange::Consume { .. } => {
+                                "Davet kullanımını kaydet".into()
+                            }
+                            ng_social::InviteLedgerChange::Carry { .. } => {
+                                "Davet kayıtlarını aktar".into()
+                            }
+                        },
                         _ => format!("{kind:?}"),
                     },
                 },

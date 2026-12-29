@@ -45,6 +45,10 @@ import {
   initRepo,
   initRepoP2p,
   inviteMember,
+  createInviteGrant,
+  listInviteGrants,
+  revokeInviteGrant,
+  admitMemberWithInvite,
   listChannels,
   listMcpGrants,
   listPendingApprovals,
@@ -1397,6 +1401,30 @@ async function loadFilePreview(repoId, relPath, rev = null) {
   }
 }
 
+let inviteGrantsSeq = 0;
+
+async function loadInviteGrantsData(repoId = store.getState().activeRepoId) {
+  if (!repoId || !hasTauriRuntime()) {
+    store.setState({ inviteGrants: [], inviteAudit: [], inviteIsAdmin: false });
+    return;
+  }
+  const seq = ++inviteGrantsSeq;
+  try {
+    const overview = await listInviteGrants(repoId);
+    if (seq !== inviteGrantsSeq || store.getState().activeRepoId !== repoId) {
+      return;
+    }
+    store.setState({
+      inviteGrants: Array.isArray(overview?.grants) ? overview.grants : [],
+      inviteAudit: Array.isArray(overview?.audit) ? overview.audit : [],
+      inviteIsAdmin: Boolean(overview?.is_admin),
+    });
+  } catch {
+    if (seq !== inviteGrantsSeq) return;
+    store.setState({ inviteGrants: [], inviteAudit: [], inviteIsAdmin: false });
+  }
+}
+
 async function loadMcpHubData() {
   if (!hasTauriRuntime()) {
     return;
@@ -1825,6 +1853,7 @@ const actions = {
       previousMode: entering ? current.activeMode : current.previousMode,
       returnKey: entering ? document.activeElement?.closest("[data-nav-key]")?.dataset.navKey : current.returnKey });
     if (category === "mcp") await loadMcpHubData();
+    if (category === "people" && current.activeRepoId) await loadInviteGrantsData(current.activeRepoId);
     if (category === "p2p" && store.selectActiveRepo()?.sync_mode === "P2p") await loadP2pHubData(current.activeRepoId);
     if (category === "vault") await actions.onRefreshSnapshots();
   },
@@ -3056,6 +3085,61 @@ const actions = {
       store.pushToast({ kind: "success", message: t("Üye için erişim kaydedildi.") });
       if (store.getState().activeRepoId === activeRepo.repo_id) {
         await refreshOverview(activeRepo.repo_id);
+        await loadInviteGrantsData(activeRepo.repo_id);
+      }
+      return true;
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+      return false;
+    }
+  },
+  async onRefreshInviteGrants() {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo) return;
+    await loadInviteGrantsData(activeRepo.repo_id);
+  },
+  async onCreateInviteGrant(role, ttlHours, maxUses, audienceInviteJson, note) {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo) return null;
+    try {
+      const created = await createInviteGrant(
+        activeRepo.repo_id,
+        role,
+        Number(ttlHours),
+        Number(maxUses),
+        audienceInviteJson || null,
+        note || null,
+      );
+      store.pushToast({ kind: "success", message: t("Süreli davet oluşturuldu.") });
+      await loadInviteGrantsData(activeRepo.repo_id);
+      return created;
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+      return null;
+    }
+  },
+  async onRevokeInviteGrant(inviteId, reason = "manual") {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo) return false;
+    try {
+      await revokeInviteGrant(activeRepo.repo_id, inviteId, reason);
+      store.pushToast({ kind: "warning", message: t("Davet iptal edildi.") });
+      await loadInviteGrantsData(activeRepo.repo_id);
+      return true;
+    } catch (err) {
+      store.pushToast({ kind: "error", message: errMessage(err) });
+      return false;
+    }
+  },
+  async onAdmitMemberWithInvite(inviteId, memberInviteJson) {
+    const activeRepo = store.selectActiveRepo();
+    if (!activeRepo) return false;
+    try {
+      await admitMemberWithInvite(activeRepo.repo_id, inviteId, memberInviteJson);
+      store.pushToast({ kind: "success", message: t("Üye süreli davetle eklendi.") });
+      if (store.getState().activeRepoId === activeRepo.repo_id) {
+        await refreshOverview(activeRepo.repo_id);
+        await loadInviteGrantsData(activeRepo.repo_id);
       }
       return true;
     } catch (err) {
@@ -3448,7 +3532,13 @@ store.subscribe((nextState, prevState) => {
     } else if (nextState.activeMode === "settings" && nextState.category === "vault") {
       shouldRenderContent = anyChanged(nextState, prevState, ["snapshots"]);
     } else if (nextState.activeMode === "settings" && ["security", "people", "labels", "profile"].includes(nextState.category)) {
-      shouldRenderContent = anyChanged(nextState, prevState, ["members", "taskLabels"]);
+      shouldRenderContent = anyChanged(nextState, prevState, [
+        "members",
+        "taskLabels",
+        "inviteGrants",
+        "inviteAudit",
+        "inviteIsAdmin",
+      ]);
     } else if (nextState.activeMode === "settings" && nextState.category === "mcp") {
       shouldRenderContent = anyChanged(nextState, prevState, [
         "mcpClient",

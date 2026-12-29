@@ -520,6 +520,10 @@ fn ui_shell_has_required_landmarks_tokens_and_core_modules() {
         "restore_cold_backup",
         "update_repo_policy",
         "invite_member",
+        "create_invite_grant",
+        "list_invite_grants",
+        "revoke_invite_grant",
+        "admit_member_with_invite",
         "transfer_admin",
         "leave_request",
         "accept_leave",
@@ -1232,8 +1236,8 @@ fn bridge_commands_match_tauri_commands_and_handler_registration() {
     let bridge_cmds: BTreeSet<String> = key_to_cmd.values().cloned().collect();
     assert_eq!(
         bridge_cmds.len(),
-        74,
-        "expected 74 canonical bridge commands"
+        78,
+        "expected 78 canonical bridge commands"
     );
 
     let invoked_cmds: BTreeSet<String> = bridge_args.keys().cloned().collect();

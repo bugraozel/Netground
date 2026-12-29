@@ -641,7 +641,8 @@ async fn from_join_social_history_isolation_holds_across_multiple_invites() {
                 SocialEventKind::ReviewComment { body, .. } => body,
                 SocialEventKind::ChatVisibility { .. }
                 | SocialEventKind::TaskLabels { .. }
-                | SocialEventKind::ChatChannels { .. } => {
+                | SocialEventKind::ChatChannels { .. }
+                | SocialEventKind::InviteLifecycle { .. } => {
                     panic!("unexpected project metadata in message-only history")
                 }
             })

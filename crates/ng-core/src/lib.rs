@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 pub mod approval;
 pub mod backup;
 pub mod chat;
+pub mod invites;
 pub mod member_profiles;
 pub mod store;
 pub mod task_labels;
@@ -1296,6 +1297,25 @@ impl<T: SyncTransport> NetgroundClient<T> {
             path,
             SocialEventKind::ChatChannels { revision, channels },
             "Sohbet kanallarını yönet".into(),
+        )
+        .await
+    }
+
+    pub async fn publish_invite_lifecycle(
+        &self,
+        path: &Path,
+        change: ng_social::InviteLedgerChange,
+    ) -> Result<u64, CoreError> {
+        let preview = match &change {
+            ng_social::InviteLedgerChange::Issue { .. } => "Süreli davet oluştur",
+            ng_social::InviteLedgerChange::Revoke { .. } => "Süreli daveti iptal et",
+            ng_social::InviteLedgerChange::Consume { .. } => "Davet kullanımını kaydet",
+            ng_social::InviteLedgerChange::Carry { .. } => "Davet kayıtlarını aktar",
+        };
+        self.send_social_event(
+            path,
+            SocialEventKind::InviteLifecycle { change },
+            preview.into(),
         )
         .await
     }

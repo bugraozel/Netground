@@ -11,6 +11,7 @@ pub mod epoch;
 pub mod hybrid_kem;
 pub mod hybrid_sig;
 pub mod identity;
+pub mod invite;
 pub mod membership;
 
 pub use envelope::{
@@ -23,6 +24,12 @@ pub use hybrid_sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
 pub use identity::{
     format_safety_number, Argon2Params, DeviceIdentity, DevicePublicBundle, RecoveryKit,
     UserPublicBundle, UserRootIdentity,
+};
+pub use invite::{
+    check_invite_grant_usable, create_invite_grant, create_invite_revocation, verify_invite_grant,
+    verify_invite_revocation, InviteRevocation, InviteRevocationReason, SignedInviteGrant,
+    INVITE_GRANT_SIG_DOMAIN, INVITE_REVOCATION_SIG_DOMAIN, MAX_INVITE_NOTE_CHARS,
+    MAX_INVITE_TTL_SECS, MAX_INVITE_USES,
 };
 pub use membership::{
     create_initial_epoch, rotate_epoch, unwrap_epoch_keys_for_member, verify_epoch_bundle,

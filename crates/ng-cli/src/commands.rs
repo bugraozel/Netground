@@ -1443,7 +1443,8 @@ pub fn format_feed_output(
             }
             SocialEventKind::ChatVisibility { .. }
             | SocialEventKind::TaskLabels { .. }
-            | SocialEventKind::ChatChannels { .. } => {}
+            | SocialEventKind::ChatChannels { .. }
+            | SocialEventKind::InviteLifecycle { .. } => {}
             SocialEventKind::ReviewComment {
                 commit_oid,
                 file_path,

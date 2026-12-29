@@ -69,6 +69,9 @@ export const DEFAULT_STATE = Object.freeze({
   channelLoadStatus: "idle",
   members: [],
   taskLabels: [],
+  inviteGrants: [],
+  inviteAudit: [],
+  inviteIsAdmin: false,
 
   // Backup Vault, MCP & AI state
   snapshots: [],
@@ -115,6 +118,9 @@ export function createStore(initialState = {}) {
     messages: Array.isArray(initialState.messages) ? [...initialState.messages] : [],
     members: Array.isArray(initialState.members) ? [...initialState.members] : [],
     taskLabels: Array.isArray(initialState.taskLabels) ? [...initialState.taskLabels] : [],
+    inviteGrants: Array.isArray(initialState.inviteGrants) ? [...initialState.inviteGrants] : [],
+    inviteAudit: Array.isArray(initialState.inviteAudit) ? [...initialState.inviteAudit] : [],
+    inviteIsAdmin: Boolean(initialState.inviteIsAdmin),
     snapshots: Array.isArray(initialState.snapshots) ? [...initialState.snapshots] : [],
     p2pEquivocations: Array.isArray(initialState.p2pEquivocations)
       ? [...initialState.p2pEquivocations]

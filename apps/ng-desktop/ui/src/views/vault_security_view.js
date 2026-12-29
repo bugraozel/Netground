@@ -13,6 +13,314 @@ import { formatUnixTime } from "../security_popover.js";
 let latestInviteBundleJson = "";
 let pendingRevokeHash = null;
 
+function inviteStatusMeta(status) {
+  switch (status) {
+    case "active":
+      return { cls: "badge badge-verified", label: t("Etkin") };
+    case "expired":
+      return { cls: "badge badge-warning", label: t("Süresi doldu") };
+    case "revoked":
+      return { cls: "badge badge-danger", label: t("İptal edildi") };
+    case "exhausted":
+      return { cls: "badge badge-info", label: t("Kullanıldı") };
+    default:
+      return { cls: "badge", label: String(status || "") };
+  }
+}
+
+function inviteAuditLabel(action) {
+  switch (action) {
+    case "issued":
+      return t("Oluşturuldu");
+    case "accepted":
+      return t("Kabul edildi");
+    case "revoked":
+      return t("İptal edildi");
+    default:
+      return String(action || "");
+  }
+}
+
+function buildInviteGrantsCard(activeRepo, state, actions) {
+  const card = document.createElement("div");
+  card.className = "card invite-grants-card";
+
+  const head = document.createElement("div");
+  head.className = "card-header";
+  const title = document.createElement("h2");
+  title.className = "card-title";
+  title.appendChild(createIcon("clock", { size: 16 }));
+  const tSpan = document.createElement("span");
+  tSpan.textContent = t("Süreli davetler ve iptal");
+  title.appendChild(tSpan);
+
+  const refreshBtn = document.createElement("button");
+  refreshBtn.type = "button";
+  refreshBtn.className = "btn btn-sm";
+  refreshBtn.textContent = t("Yenile");
+  refreshBtn.addEventListener("click", () => actions.onRefreshInviteGrants?.());
+  head.append(title, refreshBtn);
+
+  const body = document.createElement("div");
+  body.className = "card-body stack-sm";
+
+  const notice = document.createElement("p");
+  notice.className = "text-xs text-muted";
+  notice.textContent = t(
+    "Kullanılmamış bir daveti iptal etmek daha önce katılmış üyeleri çıkarmaz; mevcut üyeyi çıkarmak için erişimini iptal edin.",
+  );
+  body.appendChild(notice);
+
+  const form = document.createElement("form");
+  form.className = "stack-sm invite-grant-form";
+
+  const grid = document.createElement("div");
+  grid.className = "form-grid";
+
+  const roleWrap = document.createElement("div");
+  roleWrap.className = "field";
+  const roleLabel = document.createElement("label");
+  roleLabel.className = "field-label";
+  roleLabel.htmlFor = "grant-role-select";
+  roleLabel.textContent = t("Rol");
+  const roleSel = document.createElement("select");
+  roleSel.id = "grant-role-select";
+  roleSel.className = "select";
+  for (const [val, lbl] of [
+    ["Member", t("Üye")],
+    ["ReadOnly", t("Salt okunur")],
+    ["Moderator", t("Moderatör")],
+    ["Admin", t("Yönetici")],
+  ]) {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = lbl;
+    roleSel.appendChild(opt);
+  }
+  roleWrap.append(roleLabel, roleSel);
+
+  const ttlWrap = document.createElement("div");
+  ttlWrap.className = "field";
+  const ttlLabel = document.createElement("label");
+  ttlLabel.className = "field-label";
+  ttlLabel.htmlFor = "grant-ttl-select";
+  ttlLabel.textContent = t("Geçerlilik süresi");
+  const ttlSel = document.createElement("select");
+  ttlSel.id = "grant-ttl-select";
+  ttlSel.className = "select";
+  for (const [hours, lbl] of [
+    ["1", t("1 saat")],
+    ["24", t("24 saat")],
+    ["168", t("7 gün")],
+    ["720", t("30 gün")],
+  ]) {
+    const opt = document.createElement("option");
+    opt.value = hours;
+    opt.textContent = lbl;
+    if (hours === "24") opt.selected = true;
+    ttlSel.appendChild(opt);
+  }
+  ttlWrap.append(ttlLabel, ttlSel);
+
+  const usesWrap = document.createElement("div");
+  usesWrap.className = "field";
+  const usesLabel = document.createElement("label");
+  usesLabel.className = "field-label";
+  usesLabel.htmlFor = "grant-uses-input";
+  usesLabel.textContent = t("Kullanım hakkı");
+  const usesInput = document.createElement("input");
+  usesInput.id = "grant-uses-input";
+  usesInput.type = "number";
+  usesInput.className = "input";
+  usesInput.min = "1";
+  usesInput.max = "100";
+  usesInput.value = "1";
+  usesInput.required = true;
+  usesWrap.append(usesLabel, usesInput);
+
+  const noteWrap = document.createElement("div");
+  noteWrap.className = "field";
+  const noteLabel = document.createElement("label");
+  noteLabel.className = "field-label";
+  noteLabel.htmlFor = "grant-note-input";
+  noteLabel.textContent = t("Davet notu (isteğe bağlı)");
+  const noteInput = document.createElement("input");
+  noteInput.id = "grant-note-input";
+  noteInput.type = "text";
+  noteInput.className = "input";
+  noteInput.maxLength = 160;
+  noteWrap.append(noteLabel, noteInput);
+
+  grid.append(roleWrap, ttlWrap, usesWrap, noteWrap);
+
+  const audWrap = document.createElement("div");
+  audWrap.className = "field";
+  const audLabel = document.createElement("label");
+  audLabel.className = "field-label";
+  audLabel.htmlFor = "grant-audience-input";
+  audLabel.textContent = t("Hedef kimlik paketi (isteğe bağlı)");
+  const audInput = document.createElement("textarea");
+  audInput.id = "grant-audience-input";
+  audInput.className = "textarea mono";
+  audInput.rows = 2;
+  audWrap.append(audLabel, audInput);
+
+  const createBtn = document.createElement("button");
+  createBtn.type = "submit";
+  createBtn.className = "btn btn-primary";
+  createBtn.textContent = t("Süreli davet oluştur");
+
+  form.append(grid, audWrap, createBtn);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    createBtn.disabled = true;
+    try {
+      const created = await actions.onCreateInviteGrant?.(
+        roleSel.value,
+        Number(ttlSel.value),
+        Number(usesInput.value),
+        audInput.value.trim() || null,
+        noteInput.value.trim() || null,
+      );
+      if (created) {
+        noteInput.value = "";
+        audInput.value = "";
+        usesInput.value = "1";
+      }
+    } finally {
+      createBtn.disabled = false;
+    }
+  });
+  body.appendChild(form);
+
+  const grants = Array.isArray(state.inviteGrants) ? state.inviteGrants : [];
+  if (grants.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "text-sm text-muted";
+    empty.textContent = t("Henüz süreli davet oluşturulmadı.");
+    body.appendChild(empty);
+  } else {
+    const tWrap = document.createElement("div");
+    tWrap.className = "audit-table-wrap";
+    const table = document.createElement("table");
+    table.className = "data-table";
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    for (const col of [
+      t("Davet"),
+      t("Rol"),
+      t("Kapsam"),
+      t("Kullanım"),
+      t("Bitiş"),
+      t("Durum"),
+      t("İşlem"),
+    ]) {
+      const th = document.createElement("th");
+      th.textContent = col;
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+    const tbody = document.createElement("tbody");
+    for (const grant of grants) {
+      const tr = document.createElement("tr");
+
+      const idTd = document.createElement("td");
+      const idWrap = document.createElement("div");
+      idWrap.className = "stack-xs";
+      const labelEl = document.createElement("span");
+      labelEl.textContent = grant.note || grant.invite_id.slice(0, 8);
+      const codeEl = document.createElement("span");
+      codeEl.className = "mono text-xs text-muted";
+      codeEl.textContent = grant.invite_id.slice(0, 8);
+      idWrap.append(labelEl, codeEl);
+      idTd.appendChild(idWrap);
+
+      const roleTd = document.createElement("td");
+      roleTd.textContent = memberRoles[grant.role]?.label || String(grant.role);
+
+      const scopeTd = document.createElement("td");
+      scopeTd.className = "text-xs";
+      scopeTd.textContent = grant.audience_pubkey_hash ? t("Hedefe bağlı") : t("Açık");
+
+      const useTd = document.createElement("td");
+      useTd.className = "mono text-xs";
+      useTd.textContent = `${grant.used_count}/${grant.max_uses}`;
+
+      const expTd = document.createElement("td");
+      expTd.className = "mono text-xs text-muted";
+      expTd.textContent = formatUnixTime(grant.expires_at_unix);
+
+      const statusTd = document.createElement("td");
+      const meta = inviteStatusMeta(grant.status);
+      const sBadge = document.createElement("span");
+      sBadge.className = meta.cls;
+      sBadge.textContent = meta.label;
+      statusTd.appendChild(sBadge);
+
+      const actTd = document.createElement("td");
+      const actWrap = document.createElement("div");
+      actWrap.className = "row-wrap";
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn btn-sm";
+      copyBtn.textContent = t("Kodu kopyala");
+      copyBtn.addEventListener("click", () =>
+        actions.onCopyText(grant.grant_code, t("Davet kodu")),
+      );
+      actWrap.appendChild(copyBtn);
+      if (grant.status !== "revoked") {
+        const revBtn = document.createElement("button");
+        revBtn.type = "button";
+        revBtn.className = "btn btn-sm btn-danger";
+        revBtn.textContent = t("İptal et");
+        revBtn.addEventListener("click", () =>
+          actions.onRevokeInviteGrant?.(grant.invite_id, "manual"),
+        );
+        actWrap.appendChild(revBtn);
+      }
+      actTd.appendChild(actWrap);
+
+      tr.append(idTd, roleTd, scopeTd, useTd, expTd, statusTd, actTd);
+      tbody.appendChild(tr);
+    }
+    table.append(thead, tbody);
+    tWrap.appendChild(table);
+    body.appendChild(tWrap);
+  }
+
+  const auditEntries = Array.isArray(state.inviteAudit) ? state.inviteAudit : [];
+  const auditDetails = document.createElement("details");
+  auditDetails.className = "invite-audit-details";
+  const auditSummary = document.createElement("summary");
+  auditSummary.textContent = t("Davet denetim kaydı ({count})", { count: auditEntries.length });
+  auditDetails.appendChild(auditSummary);
+  if (auditEntries.length === 0) {
+    const emptyA = document.createElement("p");
+    emptyA.className = "text-xs text-muted";
+    emptyA.textContent = t("Henüz davet denetim kaydı yok.");
+    auditDetails.appendChild(emptyA);
+  } else {
+    const list = document.createElement("div");
+    list.className = "stack-xs";
+    for (const entry of auditEntries) {
+      const row = document.createElement("div");
+      row.className = "kv-row text-xs";
+      const left = document.createElement("span");
+      left.textContent = `${inviteAuditLabel(entry.action)} · ${entry.invite_id.slice(0, 8)}`;
+      const right = document.createElement("span");
+      right.className = "mono text-muted";
+      right.textContent = `${formatUnixTime(entry.timestamp_unix)}${entry.detail ? ` · ${entry.detail}` : ""}`;
+      row.append(left, right);
+      list.appendChild(row);
+    }
+    auditDetails.appendChild(list);
+  }
+  body.appendChild(auditDetails);
+
+  card.append(head, body);
+  return card;
+}
+
 function makeKvRow(key, value, mono = false) {
   const row = document.createElement("div");
   row.className = "kv-row";
@@ -756,6 +1064,7 @@ export function renderSecurityView(container, activeRepo, state, actions, sectio
 
     if (section === "invite" && admin) {
       wrap.append(inviteCard);
+      wrap.append(buildInviteGrantsCard(activeRepo, state, actions));
       if (activeRepo.sync_mode === "P2p") {
         const link = document.createElement("button");
         link.className = "btn";

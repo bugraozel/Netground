@@ -3464,3 +3464,226 @@ async fn signed_work_cards_and_review_roles() {
     owner.shutdown_p2p().await.unwrap();
     peer.shutdown_p2p().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_invite_grants_expiry_revocation_and_audit() {
+    use ng_core::invites::{InviteAuditAction, InviteStatus};
+
+    for hosted in [false, true] {
+        let t = TempDir::new().unwrap();
+        let (owner, owner_vault) = make_backend(t.path().join("owner"));
+        let (bob, _) = make_backend(t.path().join("bob"));
+        let (carol, _) = make_backend(t.path().join("carol"));
+        let (owner, bob, carol) = if hosted {
+            (owner, bob, carol)
+        } else {
+            (
+                owner.with_p2p_loopback(),
+                bob.with_p2p_loopback(),
+                carol.with_p2p_loopback(),
+            )
+        };
+        let mut _server = None;
+        let repo_id = if hosted {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let router = ng_server::build_router(ng_server::ServerConfig {
+                bind_addr: addr,
+                db_url: format!("sqlite://{}", t.path().join("db.sqlite").display()),
+                blob_dir: t.path().join("blobs"),
+                registration_invite_code: None,
+            })
+            .await
+            .unwrap();
+            _server = Some(tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap()
+            }));
+            let url = format!("http://{addr}");
+            owner.init_identity(&url, None).await.unwrap();
+            bob.init_identity(&url, None).await.unwrap();
+            carol.init_identity(&url, None).await.unwrap();
+            let mut policy = default_full_policy();
+            policy.social_history = SocialHistoryPolicy::FromJoin;
+            owner
+                .init_repo(&t.path().join("a"), "Invites", policy)
+                .await
+                .unwrap()
+                .repo_id
+        } else {
+            owner.init_identity_p2p().await.unwrap();
+            bob.init_identity_p2p().await.unwrap();
+            carol.init_identity_p2p().await.unwrap();
+            let mut policy = default_full_policy();
+            policy.social_history = SocialHistoryPolicy::FromJoin;
+            owner
+                .init_repo_p2p(&t.path().join("a"), "Invites", policy)
+                .await
+                .unwrap()
+                .repo_id
+        };
+
+        let bob_bundle = bob.export_invite_bundle(None).unwrap();
+        let carol_bundle = carol.export_invite_bundle(None).unwrap();
+
+        // Bounds check: 0 hours and 0 uses rejected.
+        assert!(owner
+            .create_invite_grant(repo_id, Role::Member, 0, 1, None, None)
+            .await
+            .is_err());
+        assert!(owner
+            .create_invite_grant(repo_id, Role::Member, 24, 0, None, None)
+            .await
+            .is_err());
+
+        // Audience-bound grant for Bob.
+        let bob_grant = owner
+            .create_invite_grant(
+                repo_id,
+                Role::Member,
+                24,
+                1,
+                Some(&bob_bundle),
+                Some("Bob QA"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob_grant.status, InviteStatus::Active);
+        assert!(bob_grant.grant_code.starts_with("nginv1:"));
+        assert!(bob_grant.audience_pubkey_hash.is_some());
+
+        // Wrong audience rejected cleanly.
+        assert!(owner
+            .admit_member_with_invite(repo_id, bob_grant.invite_id, &carol_bundle)
+            .await
+            .is_err());
+
+        // Valid admission for Bob via the bound grant.
+        owner
+            .admit_member_with_invite(repo_id, bob_grant.invite_id, &bob_bundle)
+            .await
+            .unwrap();
+        // Replay rejected.
+        assert!(owner
+            .admit_member_with_invite(repo_id, bob_grant.invite_id, &bob_bundle)
+            .await
+            .is_err());
+
+        // Second open grant revoked before use.
+        let open_grant = owner
+            .create_invite_grant(repo_id, Role::ReadOnly, 24, 2, None, Some("Open QA"))
+            .await
+            .unwrap();
+        owner
+            .revoke_invite_grant(repo_id, open_grant.invite_id, "leaked")
+            .await
+            .unwrap();
+        // Double revoke rejected.
+        assert!(owner
+            .revoke_invite_grant(repo_id, open_grant.invite_id, "manual")
+            .await
+            .is_err());
+        // Revoked grant cannot admit Carol.
+        assert!(owner
+            .admit_member_with_invite(repo_id, open_grant.invite_id, &carol_bundle)
+            .await
+            .is_err());
+
+        // Previously admitted Bob stays active after revoking the unused invite.
+        let members = owner.list_repo_members(repo_id).unwrap();
+        assert_eq!(members.len(), 2);
+
+        let overview = owner.list_invite_grants(repo_id).await.unwrap();
+        assert!(overview.is_admin);
+        assert_eq!(overview.grants.len(), 2);
+        assert_eq!(
+            overview
+                .grants
+                .iter()
+                .find(|g| g.invite_id == bob_grant.invite_id)
+                .unwrap()
+                .status,
+            InviteStatus::Exhausted
+        );
+        assert_eq!(
+            overview
+                .grants
+                .iter()
+                .find(|g| g.invite_id == open_grant.invite_id)
+                .unwrap()
+                .status,
+            InviteStatus::Revoked
+        );
+        assert!(overview
+            .audit
+            .iter()
+            .any(|e| e.action == InviteAuditAction::Issued));
+        assert!(
+            overview
+                .audit
+                .iter()
+                .any(|e| e.action == InviteAuditAction::Accepted
+                    && e.invite_id == bob_grant.invite_id)
+        );
+        assert!(
+            overview
+                .audit
+                .iter()
+                .any(|e| e.action == InviteAuditAction::Revoked
+                    && e.invite_id == open_grant.invite_id)
+        );
+
+        // Non-admin Bob cannot issue or revoke grants.
+        if hosted {
+            bob.clone_repo(repo_id, &t.path().join("b")).await.unwrap();
+        } else {
+            let ticket = owner.get_repo_p2p_ticket(repo_id, None).await.unwrap();
+            bob.clone_repo_p2p(&ticket, &t.path().join("b"))
+                .await
+                .unwrap();
+        }
+        assert!(bob
+            .create_invite_grant(repo_id, Role::Member, 24, 1, None, None)
+            .await
+            .is_err());
+        assert!(bob
+            .revoke_invite_grant(repo_id, bob_grant.invite_id, "manual")
+            .await
+            .is_err());
+
+        // Invite lifecycle events never leak into chat message list.
+        let msgs = owner
+            .read_channel_messages(repo_id, Some("genel"))
+            .await
+            .unwrap();
+        assert!(msgs.is_empty());
+
+        // P2P cold backup v2 preserves invite ledger & audit offline.
+        if !hosted {
+            let archive = t.path().join("invites.ngbak");
+            let kit = t.path().join("owner.ngkit");
+            let pass = "correct horse battery staple";
+            owner.export_recovery_kit(pass, &kit).unwrap();
+            owner.export_cold_backup(repo_id, &archive).await.unwrap();
+            let restored = DesktopBackend::new(
+                t.path().join("restored"),
+                owner_vault.clone(),
+                Arc::new(AllowAllGate),
+            )
+            .with_p2p_loopback();
+            restored
+                .restore_cold_backup(&archive, &kit, pass, &t.path().join("r"))
+                .await
+                .unwrap();
+            let ov = restored.list_invite_grants(repo_id).await.unwrap();
+            assert_eq!(ov.grants.len(), 2);
+            assert!(ov
+                .grants
+                .iter()
+                .any(|g| g.invite_id == open_grant.invite_id && g.status == InviteStatus::Revoked));
+            restored.shutdown_p2p().await.unwrap();
+            owner.shutdown_p2p().await.unwrap();
+            bob.shutdown_p2p().await.unwrap();
+            carol.shutdown_p2p().await.unwrap();
+        }
+    }
+}

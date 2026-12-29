@@ -59,6 +59,9 @@ pub enum SocialEventKind {
         revision: u64,
         channels: Vec<ChatChannelChange>,
     },
+    InviteLifecycle {
+        change: InviteLedgerChange,
+    },
 }
 
 impl SocialEventKind {
@@ -67,6 +70,10 @@ impl SocialEventKind {
             Self::ChatVisibility { .. } => ObjectType::ChatModeration,
             Self::TaskLabels { .. } => ObjectType::ProjectTaskLabels,
             Self::ChatChannels { .. } => ObjectType::ProjectChatChannels,
+            Self::InviteLifecycle {
+                change: InviteLedgerChange::Revoke { .. },
+            } => ObjectType::InviteRevocation,
+            Self::InviteLifecycle { .. } => ObjectType::InviteGrant,
             _ => ObjectType::SocialEvent,
         }
     }
@@ -76,9 +83,39 @@ pub fn role_allows_event(role: ng_crypto::Role, object_type: ObjectType) -> bool
     match object_type {
         ObjectType::SocialEvent => role.can_write(),
         ObjectType::ChatModeration | ObjectType::ProjectChatChannels => role.can_moderate(),
-        ObjectType::ProjectTaskLabels => role == ng_crypto::Role::Admin,
+        ObjectType::ProjectTaskLabels | ObjectType::InviteGrant | ObjectType::InviteRevocation => {
+            role == ng_crypto::Role::Admin
+        }
         _ => false,
     }
+}
+
+/// Baseline invite record carried forward when admitting members under `FromJoin`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteCarryRecord {
+    pub grant: ng_crypto::SignedInviteGrant,
+    pub admitted_members: Vec<[u8; 32]>,
+    pub revocation: Option<ng_crypto::InviteRevocation>,
+}
+
+/// Admin-signed invite lifecycle event sealed inside the encrypted project feed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InviteLedgerChange {
+    Issue {
+        grant: ng_crypto::SignedInviteGrant,
+    },
+    Revoke {
+        revocation: ng_crypto::InviteRevocation,
+    },
+    Consume {
+        invite_id: Uuid,
+        admitted_pubkey_hash: [u8; 32],
+        admitted_epoch: u64,
+        consumed_at_unix: i64,
+    },
+    Carry {
+        records: Vec<InviteCarryRecord>,
+    },
 }
 
 /// A channel update uses the original message routing key, even after a rename.
@@ -151,6 +188,8 @@ impl SignedSocialEvent {
                 | ObjectType::ChatModeration
                 | ObjectType::ProjectTaskLabels
                 | ObjectType::ProjectChatChannels
+                | ObjectType::InviteGrant
+                | ObjectType::InviteRevocation
         ) && aad.protocol_version == PROTOCOL_VERSION
             && aad.repo_id == self.repo_id
             && aad.epoch == self.epoch

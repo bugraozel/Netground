@@ -12,8 +12,10 @@ use ng_core::store::MemberProfileDraft;
 use ng_core::task_labels::TaskLabels;
 
 mod channel_details;
+mod invites;
 mod marks;
 mod work;
+pub use invites::{InviteAuditView, InviteGrantView, InviteOverviewView};
 pub use work::{WorkCard, WorkChange, WorkDraft, WorkStatus};
 mod project_status;
 pub use marks::MessageMarks;
@@ -1114,7 +1116,8 @@ impl DesktopBackend {
                     }
                     SocialEventKind::ChatVisibility { .. }
                     | SocialEventKind::TaskLabels { .. }
-                    | SocialEventKind::ChatChannels { .. } => continue,
+                    | SocialEventKind::ChatChannels { .. }
+                    | SocialEventKind::InviteLifecycle { .. } => continue,
                     SocialEventKind::ReviewComment {
                         commit_oid,
                         file_path,
@@ -2005,6 +2008,9 @@ impl DesktopBackend {
         let feed = self.feed_for_path(&repo_path).await?;
         let before = load_repo_state(&repo_path)?;
         let name = project_names::projected(&before, &feed);
+        let carried_invites =
+            ng_core::invites::InviteLedger::from_feed(repo_id, &before.epochs, &feed)
+                .carry_records();
         let labels: Vec<_> = TaskLabels::from_feed(&feed).labels().cloned().collect();
         let managed_channels: BTreeSet<_> = feed
             .iter()
@@ -2061,6 +2067,19 @@ impl DesktopBackend {
         {
             return Err(DesktopBackendError::InvalidArgument(
                 "Üye eklendi. Mevcut sohbet kanalları paylaşılamadı.".into(),
+            ));
+        }
+        if self
+            .carry_invite_ledger_if_needed(
+                &repo_path,
+                before.current_policy()?.social_history,
+                carried_invites,
+            )
+            .await
+            .is_err()
+        {
+            return Err(DesktopBackendError::InvalidArgument(
+                "Üye eklendi. Mevcut davet kayıtları paylaşılamadı.".into(),
             ));
         }
         Ok(epoch)

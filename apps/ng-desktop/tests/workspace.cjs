@@ -253,6 +253,39 @@ const server = http.createServer(async (req, res) => {
             };
             return { added: [], modified: [], deleted: [], untracked: [],
               ...(location.hash === '#sync' ? {head_branch:'main', head_oid:'a'.repeat(40), sync_state:location.search.slice(1)} : {}) };
+            case 'list_invite_grants': {
+              const admin = location.search !== '?member';
+              return { is_admin: admin, grants: window.inviteGrants || [], audit: window.inviteAudit || [] };
+            }
+            case 'create_invite_grant': {
+              const g = {
+                invite_id: '11111111-2222-3333-4444-555555555555',
+                grant_code: 'nginv1:mock',
+                role: args.role,
+                audience_pubkey_hash: args.audienceInviteJson ? 'b'.repeat(64) : null,
+                created_at_unix: 1700000000,
+                expires_at_unix: 1700000000 + args.ttlHours * 3600,
+                max_uses: args.maxUses,
+                used_count: 0,
+                note: args.note || '',
+                status: 'active',
+                issuer_pubkey_hash: 'a'.repeat(64)
+              };
+              window.inviteGrants = [g, ...(window.inviteGrants || [])];
+              window.inviteAudit = [
+                { seq: 1, epoch: 0, timestamp_unix: 1700000000, invite_id: g.invite_id, action: 'issued', actor_pubkey_hash: 'a'.repeat(64), detail: g.note },
+                ...(window.inviteAudit || [])
+              ];
+              return g;
+            }
+            case 'revoke_invite_grant': {
+              window.inviteGrants = (window.inviteGrants || []).map(g => g.invite_id === args.inviteId ? { ...g, status: 'revoked' } : g);
+              window.inviteAudit = [
+                { seq: 2, epoch: 0, timestamp_unix: 1700000020, invite_id: args.inviteId, action: 'revoked', actor_pubkey_hash: 'a'.repeat(64), detail: args.reason },
+                ...(window.inviteAudit || [])
+              ];
+              return 2;
+            }
             case 'read_mcp_audit': return location.hash==='#access' ? [
               {seq:1,agent_id:'antigravity',repo_id:'test',action:'old_action',timestamp_unix:100},
               {seq:4,agent_id:'antigravity',repo_id:'test',action:'repo_status',timestamp_unix:200,decision:'allowed'},
@@ -288,6 +321,28 @@ const server = http.createServer(async (req, res) => {
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     const url = 'http://127.0.0.1:' + server.address().port;
+    if(process.env.NG_TEST_INVITES==='1'){
+      await page.setViewportSize({width:1024,height:680});
+      await page.goto(url+'/#invites');
+      await page.locator('.chat-composer textarea').waitFor();
+      await page.getByRole('button',{name:'Davet et',exact:true}).click();
+      await page.locator('.invite-grants-card').waitFor();
+      await page.locator('#grant-note-input').fill('QA Davet');
+      await page.getByRole('button',{name:'Süreli davet oluştur',exact:true}).press('Enter');
+      const row=page.locator('.invite-grants-card').getByRole('row').filter({hasText:'QA Davet'});
+      await row.getByText('Etkin').waitFor();
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>document.documentElement.clientWidth),false,'unexpected horizontal overflow at 1024x680');
+      await row.getByRole('button',{name:'İptal et',exact:true}).press('Enter');
+      await row.getByText('İptal edildi').waitFor();
+      await page.locator('.invite-audit-details summary').click();
+      await page.locator('.invite-audit-details').getByText(/İptal edildi/).waitFor();
+      await page.goto(url+'/?member#invites');
+      await page.locator('.chat-composer textarea').waitFor();
+      assert.equal(await page.getByRole('button',{name:'Süreli davet oluştur',exact:true}).count(),0);
+      assert.deepEqual(errors,[]);
+      console.log('PASS expiring invites create, audit, revoke, no overflow and non-admin gating');
+      return;
+    }
     if(process.env.NG_TEST_ACCESS==='1'){
       await page.setViewportSize({width:1024,height:680});
       await page.goto(url+'/#access');

@@ -924,6 +924,79 @@ pub async fn invite_member(
 }
 
 #[tauri::command]
+pub async fn create_invite_grant(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    role: Role,
+    ttl_hours: u32,
+    max_uses: u32,
+    audience_invite_json: Option<String>,
+    note: Option<String>,
+) -> Result<crate::backend::InviteGrantView, String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .create_invite_grant(
+                repo_id,
+                role,
+                ttl_hours,
+                max_uses,
+                audience_invite_json.as_deref(),
+                note.as_deref(),
+            )
+            .await
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_invite_grants(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+) -> Result<crate::backend::InviteOverviewView, String> {
+    let backend = state.backend()?;
+    run_blocking_async(
+        move || async move { backend.list_invite_grants(repo_id).await.map_err(err_str) },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn revoke_invite_grant(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    invite_id: Uuid,
+    reason: String,
+) -> Result<u64, String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .revoke_invite_grant(repo_id, invite_id, &reason)
+            .await
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn admit_member_with_invite(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    invite_id: Uuid,
+    member_invite_json: String,
+) -> Result<u64, String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .admit_member_with_invite(repo_id, invite_id, &member_invite_json)
+            .await
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn list_task_labels(
     state: State<'_, AppState>,
     repo_id: Uuid,

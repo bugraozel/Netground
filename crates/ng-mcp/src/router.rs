@@ -1638,6 +1638,7 @@ impl<T: SyncTransport> McpRouter<T> {
                     SocialEventKind::ChatVisibility { .. }
                         | SocialEventKind::TaskLabels { .. }
                         | SocialEventKind::ChatChannels { .. }
+                        | SocialEventKind::InviteLifecycle { .. }
                 )
             })
             .collect();
@@ -2016,7 +2017,8 @@ fn feed_item_json(item: &DecryptedFeedItem, hidden: bool) -> Value {
         }),
         SocialEventKind::ChatVisibility { .. }
         | SocialEventKind::TaskLabels { .. }
-        | SocialEventKind::ChatChannels { .. } => {
+        | SocialEventKind::ChatChannels { .. }
+        | SocialEventKind::InviteLifecycle { .. } => {
             json!({ "type": "chat_visibility" })
         }
         SocialEventKind::ReviewComment {
