@@ -416,7 +416,11 @@ impl DesktopBackend {
                 seq: m.seq,
                 epoch: m.channel_epoch,
                 channel: m.channel_id.clone(),
-                kind: "private_message".to_owned(),
+                kind: if m.attachments.is_empty() {
+                    "private_message".to_owned()
+                } else {
+                    "private_attachment".to_owned()
+                },
                 author_hint: profiles
                     .get(&m.author_pubkey_hash)
                     .map_or_else(|| m.author_display_hint.clone(), |p| p.display_name.clone()),
@@ -441,6 +445,11 @@ impl DesktopBackend {
                 hidden: false,
                 can_moderate: false,
                 inline_commit_refs: Vec::new(),
+                attachments: m
+                    .attachments
+                    .iter()
+                    .map(attachments::attachment_view_from_meta)
+                    .collect(),
             })
             .collect())
     }

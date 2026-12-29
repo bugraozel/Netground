@@ -1603,3 +1603,166 @@ fn private_channel_epoch_keys_rotation_isolation_and_recovery_unwrap() {
     resign(&mut forged_fromjoin);
     assert!(verify_channel_epoch_bundle(&forged_fromjoin, Some(&cb0), &e1).is_err());
 }
+
+#[test]
+fn attachment_chunks_mime_sniffing_scope_isolation_and_filename_validation() {
+    use ng_crypto::{
+        clean_attachment_filename, open_attachment_chunks, seal_attachment_chunks, sniff_mime,
+        AllowedMime, AttachmentScopeKey, ChannelEpochKey, MAX_ATTACHMENT_BYTES,
+    };
+    use std::collections::HashMap;
+
+    assert_eq!(ObjectType::AttachmentBlob as u8, 18);
+
+    // MIME sniffing: raster formats allowed; SVG/HTML/XML spoof downgraded to octet-stream.
+    let valid_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
+    assert_eq!(sniff_mime(valid_png), AllowedMime::ImagePng);
+    assert!(sniff_mime(valid_png).is_safe_raster_preview());
+    assert_eq!(sniff_mime(b"\xff\xd8\xff\xe0test"), AllowedMime::ImageJpeg);
+    assert_eq!(
+        sniff_mime(b"RIFF\x10\x00\x00\x00WEBPxxxx"),
+        AllowedMime::ImageWebp
+    );
+    assert_eq!(sniff_mime(b"%PDF-1.7\n"), AllowedMime::ApplicationPdf);
+    assert!(!sniff_mime(b"%PDF-1.7\n").is_safe_raster_preview());
+    assert_eq!(sniff_mime(b"plain log line"), AllowedMime::TextPlain);
+    assert!(!sniff_mime(b"plain log line").is_safe_raster_preview());
+    assert_eq!(
+        sniff_mime(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"),
+        AllowedMime::ApplicationOctetStream
+    );
+    assert_eq!(
+        sniff_mime(b"  <?xml version=\"1.0\"?><svg></svg>"),
+        AllowedMime::ApplicationOctetStream
+    );
+    assert_eq!(
+        sniff_mime(b"<!DOCTYPE html><script>alert(1)</script>"),
+        AllowedMime::ApplicationOctetStream
+    );
+    assert!(!sniff_mime(b"<svg></svg>").is_safe_raster_preview());
+
+    // Filename validation: path traversal, bidi, control, reserved Windows names rejected.
+    assert_eq!(
+        clean_attachment_filename("screen_shot-1.png").unwrap(),
+        "screen_shot-1.png"
+    );
+    for bad in [
+        "",
+        "../secret.png",
+        "dir/file.png",
+        "dir\\file.png",
+        "C:evil.png",
+        "CON",
+        "aux.txt",
+        "lpt1.png",
+        ".hidden",
+        "trail.",
+        "bad\u{202e}gnp.exe",
+        "bad\x00.png",
+    ] {
+        assert!(
+            clean_attachment_filename(bad).is_err(),
+            "expected filename to be rejected: {bad:?}"
+        );
+    }
+
+    // Multi-chunk (> 1 MiB) Social attachment roundtrip, tamper & transplant checks.
+    let repo_id = Uuid::new_v4();
+    let soc_key = SocialEpochKey::generate(2);
+    let priv_key = ChannelEpochKey::generate(0);
+    let big_data: Vec<u8> = (0..1_500_000usize).map(|i| b'a' + (i % 26) as u8).collect();
+    let (meta, chunks) = seal_attachment_chunks(
+        repo_id,
+        2,
+        "genel",
+        "log.txt",
+        AttachmentScopeKey::Social(&soc_key),
+        &big_data,
+    )
+    .unwrap();
+    assert_eq!(meta.chunk_refs.len(), 2);
+    assert_eq!(meta.sniffed_mime, AllowedMime::TextPlain);
+    let map: HashMap<_, _> = chunks.into_iter().collect();
+
+    let opened = open_attachment_chunks(
+        repo_id,
+        2,
+        "genel",
+        &meta,
+        AttachmentScopeKey::Social(&soc_key),
+        &map,
+    )
+    .unwrap();
+    assert_eq!(opened, big_data);
+
+    // Cross-channel transplant rejected.
+    assert!(open_attachment_chunks(
+        repo_id,
+        2,
+        "duyurular",
+        &meta,
+        AttachmentScopeKey::Social(&soc_key),
+        &map,
+    )
+    .is_err());
+
+    // Social vs PrivateChannel key separation enforced.
+    assert!(open_attachment_chunks(
+        repo_id,
+        2,
+        "genel",
+        &meta,
+        AttachmentScopeKey::PrivateChannel(&priv_key),
+        &map,
+    )
+    .is_err());
+
+    // Tampered plaintext_blake3 and ciphertext_hash rejected.
+    let mut bad_digest = meta.clone();
+    bad_digest.plaintext_blake3[0] ^= 0x01;
+    assert!(open_attachment_chunks(
+        repo_id,
+        2,
+        "genel",
+        &bad_digest,
+        AttachmentScopeKey::Social(&soc_key),
+        &map,
+    )
+    .is_err());
+    let mut bad_ct = meta.clone();
+    bad_ct.chunk_refs[0].ciphertext_hash[0] ^= 0x01;
+    assert!(open_attachment_chunks(
+        repo_id,
+        2,
+        "genel",
+        &bad_ct,
+        AttachmentScopeKey::Social(&soc_key),
+        &map,
+    )
+    .is_err());
+
+    // Chunk reorder rejected.
+    let mut reordered = meta;
+    reordered.chunk_refs.swap(0, 1);
+    assert!(open_attachment_chunks(
+        repo_id,
+        2,
+        "genel",
+        &reordered,
+        AttachmentScopeKey::Social(&soc_key),
+        &map,
+    )
+    .is_err());
+
+    // Oversized (> 16 MiB) rejected before chunking.
+    let too_big = vec![b'x'; (MAX_ATTACHMENT_BYTES as usize) + 1];
+    assert!(seal_attachment_chunks(
+        repo_id,
+        2,
+        "genel",
+        "huge.bin",
+        AttachmentScopeKey::Social(&soc_key),
+        &too_big,
+    )
+    .is_err());
+}

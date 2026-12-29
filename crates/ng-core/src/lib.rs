@@ -1368,6 +1368,62 @@ impl<T: SyncTransport> NetgroundClient<T> {
         .await
     }
 
+    pub async fn upload_attachment_chunks(
+        &self,
+        path: &Path,
+        chunks: &[EncryptedBlobChunk],
+    ) -> Result<(), CoreError> {
+        let state = load_server_state(path)?;
+        upload_blobs_batched(&self.transport, state.repo_id, chunks).await
+    }
+
+    pub async fn download_attachment_chunks(
+        &self,
+        path: &Path,
+        blob_ids: &[[u8; 32]],
+    ) -> Result<Vec<EncryptedBlobChunk>, CoreError> {
+        let state = load_server_state(path)?;
+        download_blobs_batched(&self.transport, state.repo_id, blob_ids).await
+    }
+
+    pub async fn publish_attachment_message(
+        &self,
+        path: &Path,
+        channel_id: String,
+        caption: String,
+        attachments: Vec<ng_crypto::AttachmentMeta>,
+    ) -> Result<u64, CoreError> {
+        self.send_social_event(
+            path,
+            SocialEventKind::AttachmentMessage {
+                channel_id,
+                caption,
+                attachments,
+            },
+            "Şifreli dosya eki gönder".into(),
+        )
+        .await
+    }
+
+    pub async fn publish_private_channel_attachment(
+        &self,
+        path: &Path,
+        channel_id: String,
+        channel_epoch: u64,
+        sealed: ng_crypto::EncryptedEnvelope,
+    ) -> Result<u64, CoreError> {
+        self.send_social_event(
+            path,
+            SocialEventKind::PrivateChannelAttachment {
+                channel_id,
+                channel_epoch,
+                sealed,
+            },
+            "Özel kanala şifreli dosya eki gönder".into(),
+        )
+        .await
+    }
+
     async fn send_social_event(
         &self,
         path: &Path,

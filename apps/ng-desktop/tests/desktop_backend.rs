@@ -4098,3 +4098,262 @@ async fn private_channels_cryptographic_isolation_rotation_and_offline_restore()
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_attachments_chunks_mime_isolation_quota_and_backup() {
+    // Minimal valid 1x1 transparent PNG (magic header + IHDR + IDAT + IEND).
+    let valid_png: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let spoof_svg =
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert('xss')</script></svg>";
+    let big_log: Vec<u8> = (0..1_500_000usize).map(|i| b'A' + (i % 26) as u8).collect();
+
+    for hosted in [false, true] {
+        let t = TempDir::new().unwrap();
+        let (owner, owner_vault) = make_backend(t.path().join("owner"));
+        let (bob, _) = make_backend(t.path().join("bob"));
+        let (carol, _) = make_backend(t.path().join("carol"));
+        let (owner, bob, carol) = if hosted {
+            (owner, bob, carol)
+        } else {
+            (
+                owner.with_p2p_loopback(),
+                bob.with_p2p_loopback(),
+                carol.with_p2p_loopback(),
+            )
+        };
+        let mut _server = None;
+        let server_db_path = t.path().join("db.sqlite");
+        let blob_dir = t.path().join("blobs");
+        let repo_id = if hosted {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let router = ng_server::build_router(ng_server::ServerConfig {
+                bind_addr: addr,
+                db_url: format!("sqlite://{}", server_db_path.display()),
+                blob_dir: blob_dir.clone(),
+                registration_invite_code: None,
+            })
+            .await
+            .unwrap();
+            _server = Some(tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap()
+            }));
+            let url = format!("http://{addr}");
+            owner.init_identity(&url, None).await.unwrap();
+            bob.init_identity(&url, None).await.unwrap();
+            carol.init_identity(&url, None).await.unwrap();
+            owner
+                .init_repo(&t.path().join("a"), "Attach", default_full_policy())
+                .await
+                .unwrap()
+                .repo_id
+        } else {
+            owner.init_identity_p2p().await.unwrap();
+            bob.init_identity_p2p().await.unwrap();
+            carol.init_identity_p2p().await.unwrap();
+            owner
+                .init_repo_p2p(&t.path().join("a"), "Attach", default_full_policy())
+                .await
+                .unwrap()
+                .repo_id
+        };
+
+        let owner_hash = owner
+            .get_overview()
+            .await
+            .unwrap()
+            .identity
+            .unwrap()
+            .pubkey_hash;
+        let bob_bundle = bob.export_invite_bundle(None).unwrap();
+        let bob_hash = bob
+            .get_overview()
+            .await
+            .unwrap()
+            .identity
+            .unwrap()
+            .pubkey_hash;
+        let carol_bundle = carol.export_invite_bundle(None).unwrap();
+
+        owner
+            .invite_member(repo_id, &bob_bundle, Role::Member)
+            .await
+            .unwrap();
+        owner
+            .invite_member(repo_id, &carol_bundle, Role::Member)
+            .await
+            .unwrap();
+        if hosted {
+            bob.clone_repo(repo_id, &t.path().join("b")).await.unwrap();
+            carol
+                .clone_repo(repo_id, &t.path().join("c"))
+                .await
+                .unwrap();
+        } else {
+            let ticket = owner.get_repo_p2p_ticket(repo_id, None).await.unwrap();
+            bob.clone_repo_p2p(&ticket, &t.path().join("b"))
+                .await
+                .unwrap();
+            carol
+                .clone_repo_p2p(&ticket, &t.path().join("c"))
+                .await
+                .unwrap();
+        }
+
+        let input_dir = t.path().join("inputs");
+        std::fs::create_dir_all(&input_dir).unwrap();
+        let png_path = input_dir.join("sample.png");
+        let svg_path = input_dir.join("spoof.png");
+        let log_path = input_dir.join("big.log");
+        std::fs::write(&png_path, valid_png).unwrap();
+        std::fs::write(&svg_path, spoof_svg).unwrap();
+        std::fs::write(&log_path, &big_log).unwrap();
+
+        // 1. Public channel: PNG previewable, spoofed SVG blocked, 1.5 MiB multi-chunk log roundtrips.
+        let png_res = owner
+            .send_attachment(repo_id, "genel", &png_path, "Ekran")
+            .await
+            .unwrap();
+        assert!(png_res.attachments[0].previewable);
+        assert_eq!(png_res.attachments[0].mime, "image/png");
+        let png_id = png_res.attachments[0].attachment_id;
+
+        let svg_res = owner
+            .send_attachment(repo_id, "genel", &svg_path, "Sahte")
+            .await
+            .unwrap();
+        assert!(!svg_res.attachments[0].previewable);
+        assert_eq!(svg_res.attachments[0].mime, "application/octet-stream");
+        let svg_id = svg_res.attachments[0].attachment_id;
+
+        let log_res = owner
+            .send_attachment(repo_id, "genel", &log_path, "Buyuk log")
+            .await
+            .unwrap();
+        let log_id = log_res.attachments[0].attachment_id;
+
+        if !hosted {
+            bob.sync_p2p_repo(repo_id).await.unwrap();
+            carol.sync_p2p_repo(repo_id).await.unwrap();
+        } else {
+            bob.fetch_repo(repo_id).await.unwrap();
+            carol.fetch_repo(repo_id).await.unwrap();
+        }
+
+        let png_preview = bob.get_attachment_preview(repo_id, png_id).await.unwrap();
+        assert!(png_preview.previewable);
+        assert!(png_preview
+            .data_url
+            .as_deref()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+
+        let svg_preview = bob.get_attachment_preview(repo_id, svg_id).await.unwrap();
+        assert!(!svg_preview.previewable);
+        assert!(svg_preview.data_url.is_none());
+
+        // Safe save verifies full multi-chunk plaintext and refuses silent overwrite.
+        let save_dest = t.path().join("saved.log");
+        let saved = bob
+            .save_attachment(repo_id, log_id, &save_dest, false)
+            .await
+            .unwrap();
+        assert_eq!(saved.byte_len, big_log.len() as u64);
+        assert_eq!(std::fs::read(&save_dest).unwrap(), big_log);
+        assert!(bob
+            .save_attachment(repo_id, log_id, &save_dest, false)
+            .await
+            .is_err());
+
+        // 2. Private-channel attachment isolation: Bob (in) previews/saves; Carol (out) denied.
+        let priv_ch = owner
+            .create_private_channel(
+                repo_id,
+                "Gizli Ekler",
+                "Sadece çekirdek",
+                &[owner_hash, bob_hash],
+                Some("from_join"),
+            )
+            .await
+            .unwrap();
+        let priv_res = owner
+            .send_attachment(repo_id, &priv_ch.id, &png_path, "gizli-ek-aciklama")
+            .await
+            .unwrap();
+        let priv_att_id = priv_res.attachments[0].attachment_id;
+
+        if !hosted {
+            bob.sync_p2p_repo(repo_id).await.unwrap();
+            carol.sync_p2p_repo(repo_id).await.unwrap();
+        } else {
+            bob.fetch_repo(repo_id).await.unwrap();
+            carol.fetch_repo(repo_id).await.unwrap();
+        }
+
+        let bob_priv_prev = bob
+            .get_attachment_preview(repo_id, priv_att_id)
+            .await
+            .unwrap();
+        assert!(bob_priv_prev.previewable);
+        assert!(carol
+            .get_attachment_preview(repo_id, priv_att_id)
+            .await
+            .is_err());
+        assert!(carol
+            .save_attachment(repo_id, priv_att_id, &t.path().join("nope.png"), false)
+            .await
+            .is_err());
+
+        // Blind server / P2P DB contains zero plaintext caption or SVG/log payload.
+        if hosted {
+            let db_bytes = std::fs::read(&server_db_path).unwrap();
+            assert!(!db_bytes
+                .windows(b"gizli-ek-aciklama".len())
+                .any(|w| w == b"gizli-ek-aciklama"));
+            assert!(!db_bytes
+                .windows(b"alert('xss')".len())
+                .any(|w| w == b"alert('xss')"));
+        }
+
+        // 3. P2P .ngbak v2 offline cold backup preserves attachment chunks & decrypts after restore.
+        if !hosted {
+            let archive = t.path().join("att.ngbak");
+            let kit = t.path().join("owner.ngkit");
+            let pass = "correct horse battery staple";
+            owner.export_recovery_kit(pass, &kit).unwrap();
+            owner.export_cold_backup(repo_id, &archive).await.unwrap();
+            let restored = DesktopBackend::new(
+                t.path().join("restored"),
+                owner_vault.clone(),
+                Arc::new(AllowAllGate),
+            )
+            .with_p2p_loopback();
+            restored
+                .restore_cold_backup(&archive, &kit, pass, &t.path().join("r"))
+                .await
+                .unwrap();
+            let restored_log = t.path().join("restored.log");
+            restored
+                .save_attachment(repo_id, log_id, &restored_log, false)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&restored_log).unwrap(), big_log);
+            let restored_priv_prev = restored
+                .get_attachment_preview(repo_id, priv_att_id)
+                .await
+                .unwrap();
+            assert!(restored_priv_prev.previewable);
+
+            restored.shutdown_p2p().await.unwrap();
+            owner.shutdown_p2p().await.unwrap();
+            bob.shutdown_p2p().await.unwrap();
+            carol.shutdown_p2p().await.unwrap();
+        }
+    }
+}

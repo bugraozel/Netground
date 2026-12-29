@@ -142,6 +142,7 @@ impl DesktopBackend {
             let channel = match &item.payload.kind {
                 SocialEventKind::ChatNote { message, .. }
                 | SocialEventKind::CommitPing { message, .. } => parse_channel_prefix(message).0,
+                SocialEventKind::AttachmentMessage { channel_id, .. } => channel_id.clone(),
                 SocialEventKind::ReviewComment { .. } => "genel".into(),
                 _ => continue,
             };

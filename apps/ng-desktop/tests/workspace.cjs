@@ -133,6 +133,7 @@ const server = http.createServer(async (req, res) => {
               }
               return null;
             case 'read_channel_messages':
+              if (location.hash === '#attachments') return structuredClone([chat, ...(window.attachmentMsgs || [])]);
               if(location.hash==='#review')return [{...chat,kind:'review_comment',verified:true,
                 message:'check this',file_path:'work.txt',line_range:[2,3],commit_oid:'a'.repeat(40),
                 review_status:'changes_requested',marks:{resolved:!!window.done},author_pubkey_hash:'a'.repeat(64)}];
@@ -272,6 +273,57 @@ const server = http.createServer(async (req, res) => {
             };
             return { added: [], modified: [], deleted: [], untracked: [],
               ...(location.hash === '#sync' ? {head_branch:'main', head_oid:'a'.repeat(40), sync_state:location.search.slice(1)} : {}) };
+            case 'pick_attachment_file_dialog':
+              return 'C:\\Temp\\sample.png';
+            case 'send_attachment': {
+              const isSpoof = String(args.filePath || '').includes('spoof');
+              const att = {
+                attachment_id: isSpoof ? '22222222-2222-2222-2222-222222222222' : '11111111-1111-1111-1111-111111111111',
+                display_name: isSpoof ? 'spoof.png' : 'sample.png',
+                byte_len: isSpoof ? 72 : 68,
+                mime: isSpoof ? 'application/octet-stream' : 'image/png',
+                previewable: !isSpoof,
+              };
+              window.attachmentMsgs ??= [];
+              window.attachmentMsgs.push({
+                ...chat,
+                kind: 'attachment_message',
+                message: args.caption || '',
+                message_id: String(window.attachmentMsgs.length + 10).padStart(64, 'b'),
+                can_edit: false,
+                can_retract: false,
+                can_moderate: false,
+                attachments: [att],
+              });
+              return { seq: window.attachmentMsgs.length + 1, attachments: [att] };
+            }
+            case 'get_attachment_preview': {
+              if (args.attachmentId === '22222222-2222-2222-2222-222222222222') {
+                return {
+                  attachment_id: args.attachmentId,
+                  display_name: 'spoof.png',
+                  mime: 'application/octet-stream',
+                  byte_len: 72,
+                  previewable: false,
+                  data_url: null,
+                };
+              }
+              return {
+                attachment_id: args.attachmentId,
+                display_name: 'sample.png',
+                mime: 'image/png',
+                byte_len: 68,
+                previewable: true,
+                data_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+              };
+            }
+            case 'save_attachment':
+              return {
+                attachment_id: args.attachmentId,
+                display_name: 'sample.png',
+                byte_len: 68,
+                path: 'C:\\Temp\\saved-sample.png',
+              };
             case 'list_private_channels':
               return structuredClone(channels.filter(item => item.is_private).map(item => ({
                 id: item.id,
@@ -401,6 +453,34 @@ const server = http.createServer(async (req, res) => {
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     const url = 'http://127.0.0.1:' + server.address().port;
+    if(process.env.NG_TEST_ATTACHMENTS==='1'){
+      await page.setViewportSize({width:1024,height:680});
+      await page.goto(url+'/#attachments');
+      await page.locator('.chat-composer textarea').waitFor();
+      await page.locator('[data-action="attach-file"]').click();
+      const modal=page.getByRole('dialog');
+      await modal.locator('#attachment-file-path').fill('C:\\Temp\\sample.png');
+      await modal.locator('#attachment-caption').fill('Ekran goruntusu');
+      await modal.getByRole('button',{name:'Şifreleyip gönder',exact:true}).click();
+      const pngCard=page.locator('[data-attachment-id="11111111-1111-1111-1111-111111111111"]');
+      await pngCard.locator('img.chat-attachment-img').waitFor();
+      await page.locator('[data-action="attach-file"]').click();
+      const modal2=page.getByRole('dialog');
+      await modal2.locator('#attachment-file-path').fill('C:\\Temp\\spoof.png');
+      await modal2.getByRole('button',{name:'Şifreleyip gönder',exact:true}).click();
+      const svgCard=page.locator('[data-attachment-id="22222222-2222-2222-2222-222222222222"]');
+      await svgCard.getByText('Önizleme güvenlik nedeniyle kapalı').waitFor();
+      assert.equal(await svgCard.locator('img').count(),0,'spoofed SVG must never render inline img');
+      await pngCard.locator('[data-action="save-attachment"]').click();
+      await page.getByText('Dosya kaydedildi.').waitFor();
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>document.documentElement.clientWidth),false,'unexpected horizontal overflow at 1024x680');
+      await page.goto(url+'/?reader#attachments');
+      await page.locator('.chat-composer textarea').waitFor();
+      assert.equal(await page.locator('[data-action="attach-file"]').isVisible(),false);
+      assert.deepEqual(errors,[]);
+      console.log('PASS encrypted attachment PNG preview, SVG block, safe save, no overflow and read-only gating');
+      return;
+    }
     if(process.env.NG_TEST_PRIVATE_CHANNELS==='1'){
       await page.setViewportSize({width:1024,height:680});
       await page.goto(url+'/#private');

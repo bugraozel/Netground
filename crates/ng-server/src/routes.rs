@@ -735,13 +735,14 @@ fn validate_blob_chunk(
             "blob chunk epoch exceeds repository current epoch".into(),
         ));
     }
-    let expected_aad = AadContext {
-        protocol_version: PROTOCOL_VERSION,
-        repo_id,
-        epoch: chunk.epoch,
-        object_type: ObjectType::BlobChunk,
-    };
-    if chunk.envelope.aad != expected_aad {
+    if chunk.envelope.aad.protocol_version != PROTOCOL_VERSION
+        || chunk.envelope.aad.repo_id != repo_id
+        || chunk.envelope.aad.epoch != chunk.epoch
+        || !matches!(
+            chunk.envelope.aad.object_type,
+            ObjectType::BlobChunk | ObjectType::AttachmentBlob
+        )
+    {
         return Err(ApiError::BadRequest("blob chunk AAD mismatch".into()));
     }
     if chunk.envelope.ciphertext.len() > MAX_CHUNK_BYTES + MAX_BLOB_ENVELOPE_OVERHEAD {

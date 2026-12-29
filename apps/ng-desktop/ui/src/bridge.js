@@ -45,6 +45,10 @@ export const COMMANDS = Object.freeze({
   CREATE_PRIVATE_CHANNEL: "create_private_channel",
   UPDATE_PRIVATE_CHANNEL_MEMBERS: "update_private_channel_members",
   LIST_PRIVATE_CHANNELS: "list_private_channels",
+  PICK_ATTACHMENT_FILE_DIALOG: "pick_attachment_file_dialog",
+  SEND_ATTACHMENT: "send_attachment",
+  GET_ATTACHMENT_PREVIEW: "get_attachment_preview",
+  SAVE_ATTACHMENT: "save_attachment",
   READ_CHANNEL_MESSAGES: "read_channel_messages",
   SET_MESSAGE_MARK: "set_message_mark",
   SEND_CHANNEL_MESSAGE: "send_channel_message",
@@ -603,4 +607,32 @@ export function updatePrivateChannelMembers(
 
 export function listPrivateChannels(repoId) {
   return invokeCommand(COMMANDS.LIST_PRIVATE_CHANNELS, { repoId });
+}
+
+export function pickAttachmentFileDialog() {
+  return invokeCommand(COMMANDS.PICK_ATTACHMENT_FILE_DIALOG, {});
+}
+
+export function sendAttachment(repoId, channel, filePath, caption = "") {
+  return invokeCommand(COMMANDS.SEND_ATTACHMENT, {
+    repoId,
+    channel,
+    filePath,
+    caption,
+  });
+}
+
+export function getAttachmentPreview(repoId, attachmentId) {
+  return invokeCommand(COMMANDS.GET_ATTACHMENT_PREVIEW, {
+    repoId,
+    attachmentId,
+  });
+}
+
+export function saveAttachment(repoId, attachmentId, destPath = null) {
+  return invokeCommand(COMMANDS.SAVE_ATTACHMENT, {
+    repoId,
+    attachmentId,
+    destPath,
+  });
 }

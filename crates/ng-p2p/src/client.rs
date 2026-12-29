@@ -742,6 +742,12 @@ impl P2pClient {
                         SocialEventKind::PrivateChannelCarry { .. } => {
                             "Özel kanal paketlerini aktar".into()
                         }
+                        SocialEventKind::AttachmentMessage { .. } => {
+                            "Şifreli dosya eki gönder".into()
+                        }
+                        SocialEventKind::PrivateChannelAttachment { .. } => {
+                            "Özel kanala şifreli dosya eki gönder".into()
+                        }
                         _ => format!("{kind:?}"),
                     },
                 },
@@ -820,6 +826,38 @@ impl P2pClient {
             .into_iter()
             .map(|item| item.payload)
             .collect())
+    }
+
+    /// Sign and store encrypted attachment chunks in the P2P journal (accounted against repo quotas).
+    pub async fn store_attachment_chunks(
+        &self,
+        p: &Path,
+        chunks: &[EncryptedBlobChunk],
+    ) -> P2pResult<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.writes.lock().await;
+        let s = self.refresh(p, None).await?;
+        let store = self.node.store();
+        if store.quarantined(s.repo_id, self.stream()).await? {
+            return Err(P2pError::Quarantined);
+        }
+        for page in
+            SignedBlobBatch::sign_pages(s.repo_id, self.stream(), chunks, &self.device.signing)?
+        {
+            store.push(Record::Blobs(page)).await?;
+        }
+        Ok(())
+    }
+
+    /// Load a previously stored encrypted attachment chunk by its logical `blob_id`.
+    pub async fn load_attachment_chunk(
+        &self,
+        repo_id: Uuid,
+        blob_id: [u8; 32],
+    ) -> P2pResult<EncryptedBlobChunk> {
+        self.node.store().chunk(repo_id, blob_id).await
     }
 
     /// Return the signed metadata alongside each decrypted, non-quarantined event.

@@ -6,6 +6,7 @@ use thiserror::Error;
 use chrono as _;
 use serde_json as _;
 
+pub mod attachment;
 pub mod envelope;
 pub mod epoch;
 pub mod hybrid_kem;
@@ -15,6 +16,12 @@ pub mod invite;
 pub mod membership;
 pub mod private_channel;
 
+pub use attachment::{
+    clean_attachment_filename, open_attachment_chunks, seal_attachment_chunks, sniff_mime,
+    validate_attachment_filename, AllowedMime, AttachmentChunkRef, AttachmentMeta,
+    AttachmentScopeKey, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENT_CHUNK_BYTES, MAX_ATTACHMENT_NAME_CHARS, MAX_INLINE_PREVIEW_BYTES,
+};
 pub use envelope::{
     open_envelope, seal_envelope, unwrap_secret, wrap_secret_for_recipient, AadContext,
     EncryptedEnvelope, ObjectType, WrappedKeySlot,

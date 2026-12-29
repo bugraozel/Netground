@@ -11,11 +11,15 @@ use ng_core::member_profiles::{ProfileRegistry, ProfileRequest};
 use ng_core::store::MemberProfileDraft;
 use ng_core::task_labels::TaskLabels;
 
+mod attachments;
 mod channel_details;
 mod invites;
 mod marks;
 mod private_channels;
 mod work;
+pub use attachments::{
+    AttachmentPreviewView, AttachmentSendResult, AttachmentView, SavedAttachmentView,
+};
 pub use invites::{InviteAuditView, InviteGrantView, InviteOverviewView};
 pub use private_channels::PrivateChannelView;
 pub use work::{WorkCard, WorkChange, WorkDraft, WorkStatus};
@@ -229,6 +233,8 @@ pub struct ChannelMessageView {
     pub hidden: bool,
     pub can_moderate: bool,
     pub inline_commit_refs: Vec<CommitSummary>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1170,6 +1176,7 @@ impl DesktopBackend {
                     .map(str::to_owned),
                 _ => None,
             };
+            let mut attachment_views = Vec::new();
             let (kind, raw_message, commit_oid, file_path, line_range, review_status) =
                 match item.payload.kind {
                     SocialEventKind::CommitPing {
@@ -1180,13 +1187,30 @@ impl DesktopBackend {
                     SocialEventKind::ChatNote { message, .. } => {
                         ("chat_note", message, None, None, None, None)
                     }
+                    SocialEventKind::AttachmentMessage {
+                        channel_id,
+                        caption,
+                        attachments,
+                    } => {
+                        attachment_views = attachments
+                            .iter()
+                            .map(attachments::attachment_view_from_meta)
+                            .collect();
+                        let prefixed = if caption.is_empty() {
+                            format!("[#{channel_id}] ")
+                        } else {
+                            format!("[#{channel_id}] {caption}")
+                        };
+                        ("attachment_message", prefixed, None, None, None, None)
+                    }
                     SocialEventKind::ChatVisibility { .. }
                     | SocialEventKind::TaskLabels { .. }
                     | SocialEventKind::ChatChannels { .. }
                     | SocialEventKind::InviteLifecycle { .. }
                     | SocialEventKind::PrivateChannelEpoch { .. }
                     | SocialEventKind::PrivateChannelMessage { .. }
-                    | SocialEventKind::PrivateChannelCarry { .. } => continue,
+                    | SocialEventKind::PrivateChannelCarry { .. }
+                    | SocialEventKind::PrivateChannelAttachment { .. } => continue,
                     SocialEventKind::ReviewComment {
                         commit_oid,
                         file_path,
@@ -1280,6 +1304,7 @@ impl DesktopBackend {
                 hidden,
                 can_moderate: kind == "chat_note" && can_moderate,
                 inline_commit_refs,
+                attachments: attachment_views,
             });
         }
 
@@ -2769,6 +2794,7 @@ fn channel_catalog(items: &[ng_core::DecryptedFeedItem]) -> (Vec<ChannelInfo>, (
         let id = match &item.payload.kind {
             SocialEventKind::CommitPing { message, .. }
             | SocialEventKind::ChatNote { message, .. } => parse_channel_prefix(message).0,
+            SocialEventKind::AttachmentMessage { channel_id, .. } => channel_id.clone(),
             SocialEventKind::ReviewComment { .. } => "genel".to_owned(),
             SocialEventKind::ChatChannels { revision, channels } => {
                 updates.insert((item.epoch, *revision, item.event_hash), channels);

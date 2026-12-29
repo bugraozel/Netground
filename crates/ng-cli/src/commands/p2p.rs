@@ -399,7 +399,9 @@ async fn run(
                     | SocialEventKind::InviteLifecycle { .. }
                     | SocialEventKind::PrivateChannelEpoch { .. }
                     | SocialEventKind::PrivateChannelMessage { .. }
-                    | SocialEventKind::PrivateChannelCarry { .. } => continue,
+                    | SocialEventKind::PrivateChannelCarry { .. }
+                    | SocialEventKind::AttachmentMessage { .. }
+                    | SocialEventKind::PrivateChannelAttachment { .. } => continue,
                     SocialEventKind::ReviewComment {
                         file_path, body, ..
                     } => format!("review {file_path} {body}"),

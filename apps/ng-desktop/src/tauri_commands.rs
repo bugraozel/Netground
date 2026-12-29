@@ -1510,3 +1510,84 @@ pub async fn list_private_channels(
     })
     .await
 }
+
+#[tauri::command]
+pub async fn pick_attachment_file_dialog(window: tauri::Window) -> Result<Option<PathBuf>, String> {
+    Ok(rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .pick_file()
+        .await
+        .map(|file| file.path().to_owned()))
+}
+
+#[tauri::command]
+pub async fn send_attachment(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    channel: String,
+    file_path: String,
+    caption: String,
+) -> Result<crate::backend::AttachmentSendResult, String> {
+    let path = validate_non_empty_path(file_path, "file_path")?;
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .send_attachment(repo_id, &channel, &path, &caption)
+            .await
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_attachment_preview(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    attachment_id: Uuid,
+) -> Result<crate::backend::AttachmentPreviewView, String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .get_attachment_preview(repo_id, attachment_id)
+            .await
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_attachment(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    attachment_id: Uuid,
+    dest_path: Option<String>,
+) -> Result<Option<crate::backend::SavedAttachmentView>, String> {
+    let backend = state.backend()?;
+    let (target, allow_overwrite) = match dest_path {
+        Some(raw) if !raw.trim().is_empty() => (validate_non_empty_path(raw, "dest_path")?, false),
+        _ => {
+            let suggested = backend
+                .attachment_display_name(repo_id, attachment_id)
+                .await
+                .map_err(err_str)?;
+            let Some(chosen) = rfd::AsyncFileDialog::new()
+                .set_parent(&window)
+                .set_file_name(&suggested)
+                .save_file()
+                .await
+            else {
+                return Ok(None);
+            };
+            (chosen.path().to_owned(), true)
+        }
+    };
+    run_blocking_async(move || async move {
+        backend
+            .save_attachment(repo_id, attachment_id, &target, allow_overwrite)
+            .await
+            .map(Some)
+            .map_err(err_str)
+    })
+    .await
+}

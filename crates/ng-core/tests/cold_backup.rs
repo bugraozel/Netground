@@ -645,7 +645,9 @@ async fn from_join_social_history_isolation_holds_across_multiple_invites() {
                 | SocialEventKind::InviteLifecycle { .. }
                 | SocialEventKind::PrivateChannelEpoch { .. }
                 | SocialEventKind::PrivateChannelMessage { .. }
-                | SocialEventKind::PrivateChannelCarry { .. } => {
+                | SocialEventKind::PrivateChannelCarry { .. }
+                | SocialEventKind::AttachmentMessage { .. }
+                | SocialEventKind::PrivateChannelAttachment { .. } => {
                     panic!("unexpected project metadata in message-only history")
                 }
             })

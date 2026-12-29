@@ -188,3 +188,82 @@ async fn failed_blob_insert_cleans_up_new_ciphertext_files() -> P2pResult<()> {
     assert_eq!(store.count(id).await?, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn attachment_blob_pages_are_enforced_against_repo_quota() -> P2pResult<()> {
+    use ng_crypto::{seal_attachment_chunks, AttachmentScopeKey};
+
+    let dir = tempfile::tempdir()?;
+    let id = Uuid::new_v4();
+    let root = UserRootIdentity::generate();
+    let dev = DeviceIdentity::generate();
+    let (e0, _, soc_key) = create_initial_epoch(id, &root, &dev, RepoPolicy::default())?;
+    let policy = PinningPolicy::OpenWithQuota {
+        max_repos: 64,
+        max_repo_bytes: 64 * 1024,
+        max_total_bytes: 128 * 1024,
+    };
+    let store = P2pRepoStore::open(dir.path(), policy).await?;
+    store.push(Record::Epoch(e0)).await?;
+    let stream = StreamId {
+        author_pubkey_hash: root.pubkey_hash(),
+        device_id: dev.device_id,
+    };
+
+    // Small attachment fits within quota.
+    let (_, small_raw) = seal_attachment_chunks(
+        id,
+        0,
+        "genel",
+        "small.txt",
+        AttachmentScopeKey::Social(&soc_key),
+        b"small-encrypted-payload",
+    )?;
+    let small_chunks: Vec<EncryptedBlobChunk> = small_raw
+        .into_iter()
+        .map(|(blob_id, envelope)| EncryptedBlobChunk {
+            blob_id,
+            epoch: 0,
+            envelope,
+        })
+        .collect();
+    store
+        .push(Record::Blobs(SignedBlobBatch::sign(
+            id,
+            stream,
+            small_chunks,
+            &dev.signing,
+        )?))
+        .await?;
+
+    // Large attachment exceeds 64 KiB quota and must be rejected.
+    let big_bytes = vec![0x42u8; 128 * 1024];
+    let (_, big_raw) = seal_attachment_chunks(
+        id,
+        0,
+        "genel",
+        "big.bin",
+        AttachmentScopeKey::Social(&soc_key),
+        &big_bytes,
+    )?;
+    let big_chunks: Vec<EncryptedBlobChunk> = big_raw
+        .into_iter()
+        .map(|(blob_id, envelope)| EncryptedBlobChunk {
+            blob_id,
+            epoch: 0,
+            envelope,
+        })
+        .collect();
+    assert!(matches!(
+        store
+            .push(Record::Blobs(SignedBlobBatch::sign(
+                id,
+                stream,
+                big_chunks,
+                &dev.signing,
+            )?))
+            .await,
+        Err(P2pError::Quota)
+    ));
+    Ok(())
+}

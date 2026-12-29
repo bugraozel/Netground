@@ -51,6 +51,7 @@ pub enum ObjectType {
     ChannelEpochBundle = 15,
     ChannelMessage = 16,
     ChannelHistoryBag = 17,
+    AttachmentBlob = 18,
 }
 
 /// Mandatory authenticated associated data binding every ciphertext to its context.

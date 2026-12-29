@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ng_crypto::{
     open_private_channel_message, open_private_channel_metadata, unwrap_channel_epoch_keys,
-    verify_channel_epoch_bundle, ChannelEpochBundle, ChannelEpochKey, EpochBundle,
+    verify_channel_epoch_bundle, AttachmentMeta, ChannelEpochBundle, ChannelEpochKey, EpochBundle,
     HybridKemKeypair, PrivateChannelMetadata, Role, SocialHistoryPolicy,
+    MAX_ATTACHMENTS_PER_MESSAGE,
 };
-use ng_social::{PrivateChannelMessagePayload, SocialEventKind};
+use ng_social::{PrivateChannelAttachmentPayload, PrivateChannelMessagePayload, SocialEventKind};
 use uuid::Uuid;
 
 use crate::DecryptedFeedItem;
@@ -25,6 +26,7 @@ pub struct DecryptedPrivateMessage {
     pub author_display_hint: String,
     pub created_at_unix: i64,
     pub message: String,
+    pub attachments: Vec<AttachmentMeta>,
 }
 
 /// Verified projected state of a single cryptographically isolated private channel.
@@ -226,15 +228,20 @@ impl PrivateChannelLedger {
             );
         }
 
-        // 3. Decrypt authorized messages with membership & anti-backdating enforcement.
+        // 3. Decrypt authorized messages and attachments with membership & anti-backdating enforcement.
         for item in ordered {
-            let SocialEventKind::PrivateChannelMessage {
-                channel_id,
-                channel_epoch,
-                sealed,
-            } = &item.payload.kind
-            else {
-                continue;
+            let (channel_id, channel_epoch, sealed, is_attachment) = match &item.payload.kind {
+                SocialEventKind::PrivateChannelMessage {
+                    channel_id,
+                    channel_epoch,
+                    sealed,
+                } => (channel_id, *channel_epoch, sealed, false),
+                SocialEventKind::PrivateChannelAttachment {
+                    channel_id,
+                    channel_epoch,
+                    sealed,
+                } => (channel_id, *channel_epoch, sealed, true),
+                _ => continue,
             };
             if !author_can_write(epochs, item.epoch, &item.author_pubkey_hash) {
                 continue;
@@ -245,7 +252,7 @@ impl PrivateChannelLedger {
             let Some(bundle) = channel
                 .bundles
                 .iter()
-                .find(|b| b.channel_epoch == *channel_epoch)
+                .find(|b| b.channel_epoch == channel_epoch)
             else {
                 continue;
             };
@@ -255,7 +262,7 @@ impl PrivateChannelLedger {
             // Reject stale channel_epoch claims made after a newer channel epoch rotated on a
             // strictly earlier project epoch.
             let stale_after_rotation = channel.bundles.iter().any(|later| {
-                later.channel_epoch > *channel_epoch && later.project_epoch_ref < item.epoch
+                later.channel_epoch > channel_epoch && later.project_epoch_ref < item.epoch
             });
             if stale_after_rotation {
                 continue;
@@ -264,31 +271,63 @@ impl PrivateChannelLedger {
             if item.epoch < bundle.project_epoch_ref {
                 continue;
             }
-            let Some(key) = channel.keys.get(channel_epoch) else {
+            let Some(key) = channel.keys.get(&channel_epoch) else {
                 continue;
             };
             let Ok(plaintext) = open_private_channel_message(repo_id, channel_id, key, sealed)
             else {
                 continue;
             };
-            let Ok(payload) = postcard::from_bytes::<PrivateChannelMessagePayload>(&plaintext)
-            else {
-                continue;
-            };
-            if payload.channel_id != *channel_id || payload.channel_epoch != *channel_epoch {
-                continue;
+            if is_attachment {
+                let Ok(payload) =
+                    postcard::from_bytes::<PrivateChannelAttachmentPayload>(&plaintext)
+                else {
+                    continue;
+                };
+                if payload.channel_id != *channel_id
+                    || payload.channel_epoch != channel_epoch
+                    || payload.attachments.is_empty()
+                    || payload.attachments.len() > MAX_ATTACHMENTS_PER_MESSAGE
+                    || payload
+                        .attachments
+                        .iter()
+                        .any(|att| att.channel_id != *channel_id)
+                {
+                    continue;
+                }
+                channel.messages.push(DecryptedPrivateMessage {
+                    event_hash: item.event_hash,
+                    seq: item.seq,
+                    project_epoch: item.epoch,
+                    channel_id: payload.channel_id,
+                    channel_epoch: payload.channel_epoch,
+                    author_pubkey_hash: item.author_pubkey_hash,
+                    author_display_hint: payload.author_display_hint,
+                    created_at_unix: payload.created_at_unix,
+                    message: payload.caption,
+                    attachments: payload.attachments,
+                });
+            } else {
+                let Ok(payload) = postcard::from_bytes::<PrivateChannelMessagePayload>(&plaintext)
+                else {
+                    continue;
+                };
+                if payload.channel_id != *channel_id || payload.channel_epoch != channel_epoch {
+                    continue;
+                }
+                channel.messages.push(DecryptedPrivateMessage {
+                    event_hash: item.event_hash,
+                    seq: item.seq,
+                    project_epoch: item.epoch,
+                    channel_id: payload.channel_id,
+                    channel_epoch: payload.channel_epoch,
+                    author_pubkey_hash: item.author_pubkey_hash,
+                    author_display_hint: payload.author_display_hint,
+                    created_at_unix: payload.created_at_unix,
+                    message: payload.message,
+                    attachments: Vec::new(),
+                });
             }
-            channel.messages.push(DecryptedPrivateMessage {
-                event_hash: item.event_hash,
-                seq: item.seq,
-                project_epoch: item.epoch,
-                channel_id: payload.channel_id,
-                channel_epoch: payload.channel_epoch,
-                author_pubkey_hash: item.author_pubkey_hash,
-                author_display_hint: payload.author_display_hint,
-                created_at_unix: payload.created_at_unix,
-                message: payload.message,
-            });
         }
 
         ledger

@@ -1447,7 +1447,9 @@ pub fn format_feed_output(
             | SocialEventKind::InviteLifecycle { .. }
             | SocialEventKind::PrivateChannelEpoch { .. }
             | SocialEventKind::PrivateChannelMessage { .. }
-            | SocialEventKind::PrivateChannelCarry { .. } => {}
+            | SocialEventKind::PrivateChannelCarry { .. }
+            | SocialEventKind::AttachmentMessage { .. }
+            | SocialEventKind::PrivateChannelAttachment { .. } => {}
             SocialEventKind::ReviewComment {
                 commit_oid,
                 file_path,

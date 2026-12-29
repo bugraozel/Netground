@@ -26,6 +26,114 @@ export function chatDndKey(state) {
 }
 const channelDraftMemory = new Map();
 const replyMemory = new Map();
+const attachmentPreviewCache = new Map();
+
+function formatBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function buildAttachmentList(attachments, repoId, actions) {
+  const wrap = document.createElement("div");
+  wrap.className = "chat-attachments";
+  for (const att of attachments) {
+    const card = document.createElement("div");
+    card.className = att.previewable
+      ? "chat-attachment-card chat-attachment-card--image"
+      : "chat-attachment-card";
+    card.dataset.attachmentId = att.attachment_id;
+    card.dataset.previewable = String(Boolean(att.previewable));
+
+    const meta = document.createElement("div");
+    meta.className = "chat-attachment-meta";
+    const icon = createIcon(att.previewable ? "shield-check" : "file-text", { size: 15 });
+    const nameEl = document.createElement("span");
+    nameEl.className = "chat-attachment-name";
+    nameEl.textContent = att.display_name;
+    const infoEl = document.createElement("span");
+    infoEl.className = "text-xs text-muted mono";
+    infoEl.textContent = `${formatBytes(att.byte_len)} · ${att.mime}`;
+    meta.append(icon, nameEl, infoEl);
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "btn btn-sm";
+    saveBtn.dataset.action = "save-attachment";
+    saveBtn.append(createIcon("download", { size: 13 }), t("Kaydet"));
+    saveBtn.addEventListener("click", async () => {
+      saveBtn.disabled = true;
+      try {
+        await actions.onSaveAttachment?.(repoId, att.attachment_id);
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+
+    const head = document.createElement("div");
+    head.className = "chat-attachment-head";
+    head.append(meta, saveBtn);
+    card.append(head);
+
+    if (att.previewable) {
+      const previewSlot = document.createElement("div");
+      previewSlot.className = "chat-attachment-preview";
+      const cacheKey = `${repoId}:${att.attachment_id}`;
+      const renderPreview = view => {
+        previewSlot.replaceChildren();
+        if (
+          view?.previewable &&
+          typeof view.data_url === "string" &&
+          view.data_url.startsWith("data:image/")
+        ) {
+          const img = document.createElement("img");
+          img.className = "chat-attachment-img";
+          img.alt = att.display_name;
+          img.src = view.data_url;
+          previewSlot.append(img);
+        } else {
+          const hint = document.createElement("span");
+          hint.className = "text-xs text-muted";
+          hint.textContent = t("Önizleme güvenlik nedeniyle kapalı");
+          previewSlot.append(hint);
+        }
+      };
+      if (attachmentPreviewCache.has(cacheKey)) {
+        renderPreview(attachmentPreviewCache.get(cacheKey));
+      } else if (actions.onLoadAttachmentPreview) {
+        const loading = document.createElement("span");
+        loading.className = "text-xs text-muted";
+        loading.textContent = t("Önizleme yükleniyor…");
+        previewSlot.append(loading);
+        actions
+          .onLoadAttachmentPreview(repoId, att.attachment_id)
+          .then(view => {
+            if (view) attachmentPreviewCache.set(cacheKey, view);
+            if (previewSlot.isConnected) renderPreview(view);
+          })
+          .catch(() => {
+            if (previewSlot.isConnected) {
+              previewSlot.replaceChildren();
+              const err = document.createElement("span");
+              err.className = "text-xs text-muted";
+              err.textContent = t("Önizleme yüklenemedi.");
+              previewSlot.append(err);
+            }
+          });
+      }
+      card.append(previewSlot);
+    } else {
+      const note = document.createElement("span");
+      note.className = "text-xs text-muted";
+      note.textContent = t("Önizleme güvenlik nedeniyle kapalı");
+      card.append(note);
+    }
+
+    wrap.append(card);
+  }
+  return wrap;
+}
 
 function chatButton(label, click) {
   const button = document.createElement("button");
@@ -494,6 +602,9 @@ function buildMessageItem(msg, actions, state, chat) {
   }
 
   body.append(meta, text);
+  if (Array.isArray(msg.attachments) && msg.attachments.length > 0 && state.activeRepoId) {
+    body.append(buildAttachmentList(msg.attachments, state.activeRepoId, actions));
+  }
   if (chat.sources.has(msg.message_id)) body.append(messageMarks(msg, chat));
 
   if (msg.kind === "review_comment") {
@@ -818,7 +929,9 @@ export function renderChatView(container, activeRepo, state, actions) {
 
   const textarea = document.createElement("textarea");
   textarea.className = "textarea";
-  textarea.placeholder = t("#{channel} kanalına mesaj yaz…", {channel: displayName});
+  textarea.placeholder = channel?.is_private
+    ? t("{channel} kanalına mesaj yaz…", {channel: displayName})
+    : t("#{channel} kanalına mesaj yaz…", {channel: displayName});
   textarea.setAttribute("aria-label", t("Mesaj metni"));
   textarea.value = channelDraftMemory.get(scrollKey) ?? "";
   const suggestions = document.createElement("div");
@@ -987,8 +1100,16 @@ export function renderChatView(container, activeRepo, state, actions) {
       pingBtn.click();
     }
   });
+  const attachBtn = document.createElement("button");
+  attachBtn.type = "button";
+  attachBtn.className = "btn btn-sm";
+  attachBtn.dataset.action = "attach-file";
+  attachBtn.hidden = readOnly || privateLocked || Boolean(channel?.archived);
+  attachBtn.append(createIcon("upload", { size: 13 }), t("Dosya ekle"));
+  attachBtn.addEventListener("click", () => actions.onOpenAttachmentModal?.());
+
   share.append(summary, fields);
-  bar.append(share, sendBtn);
+  bar.append(share, attachBtn, sendBtn);
   if (readOnly) {
     setComposerBusy(true);
     textarea.placeholder = t("Salt okunur erişimle mesaj gönderemezsin.");

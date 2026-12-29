@@ -527,6 +527,10 @@ fn ui_shell_has_required_landmarks_tokens_and_core_modules() {
         "create_private_channel",
         "update_private_channel_members",
         "list_private_channels",
+        "pick_attachment_file_dialog",
+        "send_attachment",
+        "get_attachment_preview",
+        "save_attachment",
         "transfer_admin",
         "leave_request",
         "accept_leave",
@@ -1239,8 +1243,8 @@ fn bridge_commands_match_tauri_commands_and_handler_registration() {
     let bridge_cmds: BTreeSet<String> = key_to_cmd.values().cloned().collect();
     assert_eq!(
         bridge_cmds.len(),
-        81,
-        "expected 81 canonical bridge commands"
+        85,
+        "expected 85 canonical bridge commands"
     );
 
     let invoked_cmds: BTreeSet<String> = bridge_args.keys().cloned().collect();

@@ -73,6 +73,28 @@ pub enum SocialEventKind {
     PrivateChannelCarry {
         bundles: Vec<ng_crypto::ChannelEpochBundle>,
     },
+    AttachmentMessage {
+        channel_id: String,
+        caption: String,
+        attachments: Vec<ng_crypto::AttachmentMeta>,
+    },
+    PrivateChannelAttachment {
+        channel_id: String,
+        channel_epoch: u64,
+        sealed: EncryptedEnvelope,
+    },
+}
+
+/// Plaintext payload sealed inside a [`SocialEventKind::PrivateChannelAttachment`] under a
+/// private channel's `ChannelEpochKey`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateChannelAttachmentPayload {
+    pub channel_id: String,
+    pub channel_epoch: u64,
+    pub author_display_hint: String,
+    pub created_at_unix: i64,
+    pub caption: String,
+    pub attachments: Vec<ng_crypto::AttachmentMeta>,
 }
 
 /// Plaintext payload sealed inside a [`SocialEventKind::PrivateChannelMessage`] under a
@@ -99,7 +121,9 @@ impl SocialEventKind {
             Self::PrivateChannelEpoch { .. } | Self::PrivateChannelCarry { .. } => {
                 ObjectType::ChannelEpochBundle
             }
-            Self::PrivateChannelMessage { .. } => ObjectType::ChannelMessage,
+            Self::PrivateChannelMessage { .. } | Self::PrivateChannelAttachment { .. } => {
+                ObjectType::ChannelMessage
+            }
             _ => ObjectType::SocialEvent,
         }
     }

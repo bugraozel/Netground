@@ -108,11 +108,17 @@ fn batch_message(
         (1..=MAX_BLOBS_PER_PAGE).contains(&chunks.len()),
         "invalid page size",
     )?;
-    let expected = context(repo_id, epoch, ObjectType::BlobChunk);
     let mut descriptors = Vec::with_capacity(chunks.len());
     for chunk in chunks {
         require(
-            chunk.epoch == epoch && chunk.envelope.aad == expected,
+            chunk.epoch == epoch
+                && chunk.envelope.aad.protocol_version == PROTOCOL_VERSION
+                && chunk.envelope.aad.repo_id == repo_id
+                && chunk.envelope.aad.epoch == epoch
+                && matches!(
+                    chunk.envelope.aad.object_type,
+                    ObjectType::BlobChunk | ObjectType::AttachmentBlob
+                ),
             "chunk binding mismatch",
         )?;
         require(

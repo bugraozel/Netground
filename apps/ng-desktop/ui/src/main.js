@@ -52,6 +52,10 @@ import {
   createPrivateChannel,
   updatePrivateChannelMembers,
   listPrivateChannels,
+  pickAttachmentFileDialog,
+  sendAttachment,
+  getAttachmentPreview,
+  saveAttachment,
   listChannels,
   listMcpGrants,
   listPendingApprovals,
@@ -1198,6 +1202,7 @@ function renderTopbar(state, activeRepo) {
   const title = document.createElement("div");
   title.className = "topbar-title";
 
+  const activeCh = state.channels.find(ch => (ch.id ?? ch.name) === state.activeChannel);
   const headings = {
     security: LABELS.security,
     mcp: LABELS.connectAi,
@@ -1205,7 +1210,9 @@ function renderTopbar(state, activeRepo) {
     p2p: t("Bağlantılar"),
     vault: LABELS.backup,
     "time-machine": LABELS.recovery,
-    chat: `#${state.channels.find(ch => (ch.id ?? ch.name) === state.activeChannel)?.name ?? state.activeChannel}`,
+    chat: activeCh?.is_private
+      ? activeCh.name
+      : `#${activeCh?.name ?? state.activeChannel}`,
     code: { files: LABELS.files, commits: LABELS.history, diff: LABELS.changes }[state.activeCodeTab],
   };
   if (activeRepo) {
@@ -2650,6 +2657,112 @@ const actions = {
         action(t("Kanalı arşivle"), "archive", ch => actions.onOpenChannelEditor(ch, true));
       }
     }});
+  },
+
+  onOpenAttachmentModal() {
+    const repo = store.selectActiveRepo();
+    const state = store.getState();
+    const channelId = state.activeChannel;
+    if (!repo || !channelId) return;
+    openActionModal({ title: t("Dosya ekle"), icon: "upload", buildBody(body, close) {
+      const form = document.createElement("form");
+      form.className = "stack";
+
+      const pathLabel = document.createElement("label");
+      pathLabel.htmlFor = "attachment-file-path";
+      pathLabel.textContent = t("Dosya yolu");
+      const pathRow = document.createElement("div");
+      pathRow.className = "row";
+      const pathInput = document.createElement("input");
+      pathInput.id = pathLabel.htmlFor;
+      pathInput.className = "input attachment-path-input";
+      pathInput.required = true;
+      const pickBtn = document.createElement("button");
+      pickBtn.type = "button";
+      pickBtn.className = "btn";
+      pickBtn.textContent = t("Dosya seç…");
+      pickBtn.addEventListener("click", async () => {
+        try {
+          const picked = await pickAttachmentFileDialog();
+          if (picked) pathInput.value = picked;
+        } catch (err) {
+          error.textContent = String(err?.message || err);
+        }
+      });
+      pathRow.append(pathInput, pickBtn);
+
+      const capLabel = document.createElement("label");
+      capLabel.htmlFor = "attachment-caption";
+      capLabel.textContent = t("Açıklama (isteğe bağlı)");
+      const capInput = document.createElement("input");
+      capInput.id = capLabel.htmlFor;
+      capInput.className = "input";
+      capInput.maxLength = 400;
+
+      const note = document.createElement("p");
+      note.className = "text-xs text-muted private-channel-note";
+      note.textContent = t("En fazla 16 MiB. Yalnızca PNG, JPEG ve WebP görseller önizlenir; SVG ve diğer dosyalar güvenle indirme kartı olarak gösterilir.");
+
+      const error = document.createElement("div");
+      error.setAttribute("role", "alert");
+
+      const toolbar = document.createElement("div");
+      toolbar.className = "row-wrap";
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "btn";
+      cancel.textContent = t("Vazgeç");
+      cancel.addEventListener("click", close);
+      const submit = document.createElement("button");
+      submit.type = "submit";
+      submit.className = "btn btn-primary";
+      submit.textContent = t("Şifreleyip gönder");
+      toolbar.append(cancel, submit);
+
+      form.append(pathLabel, pathRow, capLabel, capInput, note, error, toolbar);
+      form.addEventListener("submit", async event => {
+        event.preventDefault();
+        const filePath = pathInput.value.trim();
+        if (!filePath) {
+          error.textContent = t("Dosya eklemek için bir dosya seçin.");
+          return;
+        }
+        submit.disabled = true;
+        cancel.disabled = true;
+        pickBtn.disabled = true;
+        error.textContent = "";
+        try {
+          await sendAttachment(repo.repo_id, channelId, filePath, capInput.value.trim());
+          close();
+          if (store.getState().activeRepoId === repo.repo_id) {
+            await actions.onSelectChannel(channelId);
+          }
+          store.pushToast({ kind: "success", message: t("Dosya şifrelenip gönderildi.") });
+        } catch (err) {
+          error.textContent = String(err?.message || err);
+        } finally {
+          submit.disabled = false;
+          cancel.disabled = false;
+          pickBtn.disabled = false;
+        }
+      });
+      body.append(form);
+    }});
+  },
+
+  async onLoadAttachmentPreview(repoId, attachmentId) {
+    return getAttachmentPreview(repoId, attachmentId);
+  },
+
+  async onSaveAttachment(repoId, attachmentId) {
+    try {
+      const saved = await saveAttachment(repoId, attachmentId, null);
+      if (saved) {
+        store.pushToast({ kind: "success", message: t("Dosya kaydedildi.") });
+      }
+    } catch (err) {
+      store.pushToast({ kind: "error", message: String(err?.message || err) });
+    }
   },
 
   onOpenPrivateChannelCreator() {
