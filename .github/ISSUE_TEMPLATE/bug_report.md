@@ -1,6 +1,6 @@
 ---
-name: Bug report / Hata bildirimi
-about: Report a reproducible issue
+name: Bug report
+about: Describe a problem and how to reproduce it in Netground
 title: ''
 labels: bug
 assignees: ''
@@ -18,10 +18,11 @@ assignees: ''
 
 ## Environment
 
-- Product version:
-- OS / Android version:
-- Device:
+- Netground version or commit:
+- Operating system and version:
+- Component (desktop, CLI, server, Seed, or MCP):
+- Sync mode (peer-to-peer or server, if applicable):
 
 ## Additional context
 
-Please redact credentials, personal data, private URLs and confidential logs before submitting.
+Issues are public. Remove credentials, private URLs, personal data, and confidential project content from logs and screenshots. Never attach recovery kits, backups, keys, or invitation tickets.

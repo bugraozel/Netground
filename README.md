@@ -1,104 +1,68 @@
+<img src="apps/ng-desktop/icons/icon.png" width="64" height="64" alt="">
+
 # Netground
 
-Git projeleri için şifreli eşitleme, ekip sohbeti ve insan onaylı MCP araçları. Windows üzerinde geliştirme için Rust 1.95 veya üstü, Visual Studio C++ Build Tools, Windows SDK ve WebView2 gerekir.
+Netground is a Windows workspace for teams building software with Git. Sync encrypted project changes, discuss them in channels, and choose what AI assistants can do in each project.
 
-## Windows x64 çevrimdışı kurulum paketi
+[Download for Windows x64](https://github.com/bugraozel/Netground/releases/download/v0.1.0-alpha.1/Netground_0.1.0_x64-setup.exe) · [Release notes and checksums](https://github.com/bugraozel/Netground/releases/tag/v0.1.0-alpha.1) · [Developer guide](docs/development.md) · [Türkçe](README.tr.md)
 
-WebView2 yüklü olmayan bilgisayarlar için aşağıdaki NSIS paketini kullanın. Paket kendi WebView2 sürümünü içerir. Hedef bilgisayarda yalnızca kurulum dosyasını çalıştırın.
+> **Alpha** · Use a test project and keep a separate backup. Independent security review, cross-network testing on physical devices, and user acceptance testing are still pending.
 
-Derleme bilgisayarında Tauri CLI 2 ile proje kökünden şu komutları çalıştırın.
+## Install on Windows
+
+The **v0.1.0-alpha.1** installer includes WebView2 and works offline. It uses a self-signed test certificate, so Windows SmartScreen may display a warning. Compare the SHA-256 hash with the [release notes](https://github.com/bugraozel/Netground/releases/tag/v0.1.0-alpha.1) before running the installer.
+
+If the app opens in Turkish, go to **Ayarlar → Görünüm → Dil** and select **English**. Some advanced screens may still appear in Turkish.
+
+## Working with a team
+
+- **Share code.** Connect directly to peers or run a server. An optional Seed node stores encrypted updates so teammates can sync at different times.
+- **Review changes.** Compare branches, inspect diffs, and pull changes into your working directory. If histories diverge, you decide how to merge them.
+- **Coordinate work.** Discuss changes in project channels, share files, and link work items. Roles control access. Labels such as *Backend* and *Design* describe responsibilities and grant no permissions.
+- **Connect AI assistants.** Grant a Model Context Protocol (MCP) client access to a specific project. Require approval for actions or explicitly grant full control. Full control allows actions without individual prompts. You can revoke access while the client is connected.
+
+## Build from source
+
+Build the desktop app from source on **Windows x64** with Git, Rust 1.95 or later, Visual Studio C++ Build Tools, the Windows SDK, and Microsoft Edge WebView2.
+
+For a first run, try a local server and a disposable project. To work directly with peers, follow the [peer-to-peer setup](docs/development.md#peer-to-peer-setup) instead. Choose a setup before creating your identity.
+
+**1. Build and start the local server** in PowerShell. Leave this window open.
 
 ```powershell
-Set-Location apps/ng-desktop
-./prepare-webview2.ps1
-cargo tauri build --config tauri.offline.conf.json --bundles nsis
-```
-
-Hazırlık betiği Microsoft arşivini indirir ve SHA-256 değerini doğrular. Aynı arşivi önceden indirdiyseniz `./prepare-webview2.ps1 -Cabinet C:\paketler\webview2.cab` kullanabilirsiniz. Çıktı proje kökündeki `target/release/bundle/nsis` klasörüne yazılır. Deneme paketi için derleme komutuna `--debug` ekleyin ve `target/debug/bundle/nsis` klasörüne bakın.
-
-Sabit WebView2 sürümünün güvenlik güncellemeleri uygulama paketiyle dağıtılır. Yeni paket hazırlarken [Microsoft WebView2 sürümünü](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) kontrol edin. Sürüm değiştiğinde betikteki sürümü, indirme adresini ve doğrulanmış arşivin SHA-256 değerini birlikte güncelleyin.
-
-## Yerel deneme
-
-Proje kökünde PowerShell ile derleyin ve sunucuyu başlatın.
-
-```powershell
+git clone https://github.com/bugraozel/Netground.git
+Set-Location Netground
 cargo build --workspace --locked
 .\target\debug\netground-server.exe
 ```
 
-İkinci terminalde aynı klasörden çalıştırın. Kimlik oluşturmayı yalnızca yeni bir profilde bir kez yapın.
+**2. Open a second PowerShell window** in the cloned `Netground` directory. Run `ng identity init` only once, on a new profile.
 
 ```powershell
 $env:Path = "$(Resolve-Path .\target\debug);$env:Path"
 ng identity init --server http://127.0.0.1:8443
-ng repo init ornek --path "$env:TEMP\netground-ornek"
-ng mcp --help
+ng repo init demo --path "$env:TEMP\netground-demo"
 .\target\debug\ng-desktop.exe
 ```
 
-Masaüstünde aynı sunucuyu seçin. MCP istemcisi terminalin PATH ayarını devralmıyorsa yapılandırmadaki komut alanına ng.exe dosyasının tam yolunu girin. Paylaşmadan önce değişiklikleri ve ajan izinlerini inceleyin. Kurtarma kitini ayrı bir yerde saklayın.
+**3. Select the same server** at `http://127.0.0.1:8443` in the desktop app.
 
-Sunucu başlangıç dizininde netground-server.db ve netground-blobs klasörünü kullanır. Dış erişim için HTTPS sağlayın. Yerel çalışma verilerini Git ile paylaşmayın.
+The server writes `netground-server.db` and `netground-blobs/` in its working directory. Keep these files out of Git and store your recovery kit separately. Use HTTPS before exposing the server beyond localhost.
 
-## P2P ve Seed
+## Guides and support
 
-Faz 4B ile P2P, `ng` ve `ng-seed` üzerinden kullanılabilir. Masaüstü bağlantısı Faz 4C Görev 6–7 ile uygulanmıştır; Faz 4D genel kullanım deneyimini sadeleştirecek ve kapalı beta öncesi doğrulamayı tamamlayacaktır. Yeni bir profilde `ng identity init --p2p` çalıştırın, ardından `ng repo init --p2p ornek --path <proje>` ile depoyu oluşturun.
+- [Sync with a teammate and restore backups](docs/development.md#peer-to-peer-setup)
+- [Connect an MCP client](docs/development.md#connect-an-mcp-client)
+- [Build an offline Windows installer](docs/development.md#offline-windows-installer)
+- [Run the tests](docs/development.md#development-checks) · [Sign Windows builds](docs/development.md#windows-code-signing)
 
-1. `ng p2p status --path <proje>` çıktısından `repo_id` ve `epoch0_hash` değerlerini alın.
-2. Seed’i `ng-seed --data-dir <seed-verisi> --bind-port 9443 --allow-repo <repo_id>:<epoch0_hash>` ile başlatın. Seed varsayılan olarak izin listesi ve kota uygular.
-3. Seed’in yazdırdığı bileti `ng p2p peer add <seed-bileti> --path <proje>` ile ekleyin. `ng push --path <proje>` yerel kaydı oluşturur, `ng p2p sync --path <proje>` kayıtları eşler.
-4. Diğer geliştirici kendi profilinde `ng identity export-bundle --out <davet.json>` ile açık kimlik paketini çıkarır. `ng invite <davet.json> --role member --path <proje>` ile üyeliği ekleyip yeniden eşitleyin.
-5. `ng p2p peer list --path <proje>` çıktısından Seed düğümünün kimliğini alın. `ng p2p ticket --peer <düğüm-kimliği> --path <proje>` ile klonlama bileti üretin. Davetli geliştirici `ng clone --p2p <bilet> <hedef>` ile klonlayabilir.
+[Report a bug](https://github.com/bugraozel/Netground/issues/new?template=bug_report.md) or [suggest a feature](https://github.com/bugraozel/Netground/issues/new?template=feature_request.md). Issues are public. Remove private project content, credentials, invitation tickets, and personal information before posting.
 
-`ng backup export --path <proje> --out <dosya.ngbak>` P2P depolarında imzalı v2 arşivi oluşturur. `ng backup restore <dosya.ngbak> --to <hedef>` yerel kimlikle çevrimdışı geri yükler. Kurtarma kiti kullanmak için `--recovery <kit>` ekleyin. Sunucu kipindeki v1 arşivleri aynı geri yükleme komutunu ve kurtarma kitini kullanır.
+## Licensing
 
-Aşağıdaki testler geçici dizin, bellek içi anahtar kasası ve aynı bilgisayarda çalışan bağımsız düğümler kullanır.
+| Component | License |
+| --- | --- |
+| Core libraries and command-line client | [Apache License 2.0](LICENSE-APACHE) |
+| Desktop app, server, and Seed | [Functional Source License 1.1 with Apache 2.0 as the future license](LICENSE-FSL.md) |
 
-```powershell
-cargo test -p ng-p2p --locked --test e2e_p2p_collab
-cargo test -p ng-p2p --locked --test p2p_sync_live
-cargo test -p ng-seed --locked
-cargo test -p ng-cli --locked --test e2e_p2p_cli
-```
-
-[İstemci örneğinde](crates/ng-p2p/tests/e2e_p2p_collab.rs) bir kullanıcı proje oluşturur, diğerini davet eder ve imzalı değişiklikleri paylaşır. [Ağ örneği](crates/ng-p2p/tests/p2p_sync_live.rs) sayfalı aktarımı ve canlı bildirimleri gösterir.
-
-- Davet biletini doğrulanmış bir kanaldan iletin. İlk üyelik kaydının özeti biletten alınır. Bilet tek başına üyelik veya şifre çözme yetkisi vermez.
-- `P2pClient::push` ve `send_social_event` eş adresi verilmediğinde yerel günlüğe yazar. Eş verildiğinde önce uzak kayıtları alır ve eksik kayıtları gönderir. Çevrimdışı Git commit’leri ilk çevrimiçi gönderimde güncel anahtarla mühürlenir.
-- `fetch` değişiklikleri cihaz başına `refs/remotes/p2p/` altında tutar. `pull` açıkça seçilen dalı yalnızca güvenli ilerleme mümkünse uygular. Ayrışmış dalları elle birleştirin.
-- `FreshBaseline` yeni bir kök commit oluşturur. Eski yerel çalışma dizini korunur. Önceki geçmişi yeniden paylaşmamak için yeni kök üzerinden çalışmaya devam edin.
-
-## Geliştirme
-
-```powershell
-cargo fmt --all -- --check
-cargo clippy --workspace --locked --all-targets -- -D warnings
-cargo test --workspace --locked
-```
-
-Windows iş akışı doğrulamadan sonra üç çalıştırılabilir dosyayı derleme çıktısı olarak saklar. Otomatik yayın yapmaz. [Faz 4 planı](docs/superpowers/plans/2026-12-25-phase4-p2p-network.md) P2P kütüphanesi, CLI ve masaüstü entegrasyonlarını ayrı aşamalarda ele alır.
-
-## Windows Kod İmzalama
-
-Yerel ve kapalı beta denemeleri için `Mini Dev Works` adına self-signed (kendinden imzalı) bir test sertifikası üretip çalıştırılabilir dosyaları SHA-256 Authenticode ile imzalayabilirsiniz:
-
-```powershell
-# 1. Yerel test sertifikasını üret (yalnızca açık .cer dosyasını dışa aktarır, özel anahtar CurrentUser\My deposunda kalır)
-./scripts/new-dev-signing-cert.ps1 -ExportCerPath ./target/debug/bundle/nsis/MiniDevWorks-TestCert.cer
-
-# 2. Çevrimdışı test için ikili dosyaları imzala (çıktıdaki Thumbprint değerini kullanın)
-./scripts/sign-windows.ps1 `
-  -Files @('./target/debug/ng-desktop.exe', './target/debug/ng-seed.exe') `
-  -Thumbprint '<THUMBPRINT>' `
-  -NoTimestamp
-```
-
-- **Önemli:** Self-signed sertifikalar yalnızca yerel/kapalı beta testleri içindir. Dış Windows bilgisayarlarında SmartScreen uyarılarını kaldırmaz (test ekibi açık `.cer` dosyasını elle güvenilen köke eklemediği sürece güvenilir sayılmaz).
-- Gerçek dağıtıma geçerken kod değişikliği gerekmez: ticari OV/EV sertifikası için `NG_SIGN_THUMBPRINT` veya `NG_SIGN_PFX_PATH` + `NG_SIGN_PFX_PASSWORD` (zaman damgası için `NG_SIGN_TIMESTAMP_URL=http://timestamp.digicert.com`), Microsoft Trusted Signing / bulut HSM aracı için `NG_SIGN_COMMAND` (`%1` dosya yer tutucusuyla) ortam değişkenlerini vermeniz yeterlidir.
-- `.github/workflows/windows.yml`, `NG_SIGN_PFX_BASE64` ve `NG_SIGN_PFX_PASSWORD` secret'ları tanımlandığında release çıktılarını otomatik imzalayıp doğrular; tanımlı değilse adımı temiz şekilde atlar.
-- `.pfx`, `.p12`, `.cer`, `.crt`, `.spc` ve `.pvk` dosyaları `.gitignore` ile korunur; sertifika veya özel anahtarları asla Git'e eklemeyin.
-
-## Lisans
-
-[Apache-2.0](LICENSE-APACHE) çekirdek kütüphaneleri ve CLI için geçerlidir. Masaüstü, sunucu ve Seed için [FSL-1.1-ALv2](LICENSE-FSL.md) geçerlidir.
+Copyright 2026 [Mini Dev Works](https://minidevworks.com/netground/)

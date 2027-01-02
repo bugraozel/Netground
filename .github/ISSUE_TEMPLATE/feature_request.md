@@ -1,6 +1,6 @@
 ---
-name: Feature request / Özellik önerisi
-about: Suggest an improvement
+name: Feature request
+about: Suggest a new feature or an improvement to a Netground workflow
 title: ''
 labels: enhancement
 assignees: ''
@@ -13,3 +13,5 @@ assignees: ''
 ## Alternatives considered
 
 ## Additional context
+
+If you include examples or screenshots, remove private project content and personal information.
