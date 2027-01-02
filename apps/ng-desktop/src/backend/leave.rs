@@ -99,8 +99,7 @@ impl DesktopBackend {
                 .revoke_at_transition(&path, target, expected)
                 .await?
         };
-        self.rotate_private_channels_after_removal(&path, target)
-            .await?;
+        Box::pin(self.rotate_private_channels_after_removal(&path, target)).await?;
         Ok(next_epoch)
     }
 }

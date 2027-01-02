@@ -1113,9 +1113,10 @@ impl DesktopBackend {
         let repo_path = self.resolve_repo_path(repo_id)?;
         self.require_conversation_access(repo_id)?;
         if channel_filter.is_some_and(private_channels::is_private_channel_id) {
-            return self
-                .read_private_channel_messages(repo_id, channel_filter.unwrap_or_default())
-                .await;
+            return Box::pin(
+                self.read_private_channel_messages(repo_id, channel_filter.unwrap_or_default()),
+            )
+            .await;
         }
         let items = self.feed_for_path(&repo_path).await?;
         let state = load_repo_state(&repo_path)?;
@@ -1427,8 +1428,7 @@ impl DesktopBackend {
         let repo_path = self.resolve_repo_path(repo_id)?;
         let _write = self.channel_write.lock().await;
         if private_channels::is_private_channel_id(&normalized) {
-            return self
-                .send_private_channel_message(&repo_path, &normalized, message)
+            return Box::pin(self.send_private_channel_message(&repo_path, &normalized, message))
                 .await;
         }
         self.require_open_chat_channel(&repo_path, &normalized)
@@ -2017,7 +2017,7 @@ impl DesktopBackend {
     ) -> Result<BackupExportView, DesktopBackendError> {
         let repo_path = self.resolve_repo_path(repo_id)?;
         if is_p2p(&repo_path)? {
-            return self.export_p2p_backup(&repo_path, out_file).await;
+            return Box::pin(self.export_p2p_backup(&repo_path, out_file)).await;
         }
         let client = self.build_authenticated_client().await?;
         let summary = client.export_cold_backup(&repo_path, out_file).await?;
@@ -2048,9 +2048,13 @@ impl DesktopBackend {
             .is_ok()
             && &header == ng_core::backup::COLD_BACKUP_V2_MAGIC
         {
-            return self
-                .restore_p2p_backup(backup_file, dest_dir, &recovery_kit_bytes, passphrase)
-                .await;
+            return Box::pin(self.restore_p2p_backup(
+                backup_file,
+                dest_dir,
+                &recovery_kit_bytes,
+                passphrase,
+            ))
+            .await;
         }
         let client = self.build_offline_client();
         let restored = client
@@ -2136,7 +2140,7 @@ impl DesktopBackend {
             .flat_map(|channel| channel_details::changes(&channel))
             .collect();
         let epoch = if is_p2p(&repo_path)? {
-            self.invite_p2p(&repo_path, &bundle, role).await?
+            Box::pin(self.invite_p2p(&repo_path, &bundle, role)).await?
         } else {
             self.build_authenticated_client()
                 .await?
@@ -2145,8 +2149,7 @@ impl DesktopBackend {
         };
         if let Some((_, _, name)) = name {
             if before.current_policy()?.social_history == SocialHistoryPolicy::FromJoin
-                && self
-                    .publish_project_name(&repo_path, epoch, 0, name)
+                && Box::pin(self.publish_project_name(&repo_path, epoch, 0, name))
                     .await
                     .is_err()
             {
@@ -2156,8 +2159,7 @@ impl DesktopBackend {
             }
         }
         if !labels.is_empty()
-            && self
-                .publish_task_labels(&repo_path, 0, TaskLabelChange::Carry { labels })
+            && Box::pin(self.publish_task_labels(&repo_path, 0, TaskLabelChange::Carry { labels }))
                 .await
                 .is_err()
         {
@@ -2166,8 +2168,7 @@ impl DesktopBackend {
             ));
         }
         if !channels.is_empty()
-            && self
-                .publish_chat_channels(&repo_path, 0, channels)
+            && Box::pin(self.publish_chat_channels(&repo_path, 0, channels))
                 .await
                 .is_err()
         {
@@ -2175,27 +2176,25 @@ impl DesktopBackend {
                 "Üye eklendi. Mevcut sohbet kanalları paylaşılamadı.".into(),
             ));
         }
-        if self
-            .carry_invite_ledger_if_needed(
-                &repo_path,
-                before.current_policy()?.social_history,
-                carried_invites,
-            )
-            .await
-            .is_err()
+        if Box::pin(self.carry_invite_ledger_if_needed(
+            &repo_path,
+            before.current_policy()?.social_history,
+            carried_invites,
+        ))
+        .await
+        .is_err()
         {
             return Err(DesktopBackendError::InvalidArgument(
                 "Üye eklendi. Mevcut davet kayıtları paylaşılamadı.".into(),
             ));
         }
-        if self
-            .carry_private_channels_if_needed(
-                &repo_path,
-                before.current_policy()?.social_history,
-                carried_private_bundles,
-            )
-            .await
-            .is_err()
+        if Box::pin(self.carry_private_channels_if_needed(
+            &repo_path,
+            before.current_policy()?.social_history,
+            carried_private_bundles,
+        ))
+        .await
+        .is_err()
         {
             return Err(DesktopBackendError::InvalidArgument(
                 "Üye eklendi. Mevcut özel kanal paketleri paylaşılamadı.".into(),
@@ -2339,8 +2338,7 @@ impl DesktopBackend {
             client.revoke_member(&repo_path, target_hash).await?
         };
         let _lock = self.channel_write.lock().await;
-        self.rotate_private_channels_after_removal(&repo_path, target_hash)
-            .await?;
+        Box::pin(self.rotate_private_channels_after_removal(&repo_path, target_hash)).await?;
         Ok(epoch)
     }
 
