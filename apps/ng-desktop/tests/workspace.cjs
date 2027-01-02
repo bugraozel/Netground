@@ -273,6 +273,25 @@ const server = http.createServer(async (req, res) => {
             };
             return { added: [], modified: [], deleted: [], untracked: [],
               ...(location.hash === '#sync' ? {head_branch:'main', head_oid:'a'.repeat(40), sync_state:location.search.slice(1)} : {}) };
+            case 'set_profile_avatar':
+              window.mockAvatars = args.filePath
+                ? [{
+                    user_pubkey_hash: members[0].user_pubkey_hash,
+                    mime: 'image/png',
+                    width: 64,
+                    height: 64,
+                    data_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+                  }]
+                : [];
+              return window.mockAvatars[0] || null;
+            case 'list_member_avatars':
+              return structuredClone(window.mockAvatars || []);
+            case 'list_member_activity':
+              return members.map((m, idx) => ({
+                user_pubkey_hash: m.user_pubkey_hash,
+                last_verified_event_unix: idx === 0 ? 1767268800 : null,
+                active_p2p_peer: false,
+              }));
             case 'pick_attachment_file_dialog':
               return 'C:\\Temp\\sample.png';
             case 'send_attachment': {
@@ -453,6 +472,50 @@ const server = http.createServer(async (req, res) => {
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     const url = 'http://127.0.0.1:' + server.address().port;
+    if(process.env.NG_TEST_PREFS_AVATAR==='1'){
+      await page.setViewportSize({width:1024,height:680});
+      await page.goto(url+'/#prefs');
+      await page.locator('.chat-composer textarea').waitFor();
+      // Favorite #genel via channel menu and confirm persistence after reload.
+      await page.locator('[data-nav-key="channel-menu:genel"]').click();
+      await page.getByRole('button',{name:'Favorilere ekle',exact:true}).click();
+      await page.getByText('Favori kanallar').waitFor();
+      // Open members inspector -> click self -> verify honest activity (zero green Online/Çevrimiçi).
+      await page.getByRole('button',{name:'Üyeler',exact:true}).click();
+      await page.locator('.person-row').first().click();
+      await page.getByText(/Son etkinlik:/).waitFor();
+      assert.doesNotMatch(await page.textContent('body'),/Çevrimiçi|Online/);
+      await page.keyboard.press('Escape');
+      // Settings -> Profile: upload raster avatar.
+      await page.getByRole('button',{name:'Ayarlar',exact:true}).click();
+      await page.locator('#avatar-file-path').fill('C:\\Temp\\avatar.png');
+      await page.getByRole('button',{name:'Avatarı yükle',exact:true}).click();
+      await page.getByText('Avatar güncellendi.').waitFor();
+      await page.locator('.avatar-card img.person-avatar-img').waitFor();
+      // Settings -> Appearance: reject reserved Ctrl+K/Ctrl+F, save valid Alt+M.
+      await page.locator('button[data-category="appearance"]').click();
+      const scInput=page.locator('#shortcut-focus_composer');
+      await scInput.fill('Ctrl+K');
+      await page.locator('[data-save-shortcut="focus_composer"]').click();
+      await page.locator('#shortcut-status').getByText(/sistem tarafından ayrılmıştır/).waitFor();
+      await scInput.fill('Ctrl+F');
+      await page.locator('[data-save-shortcut="focus_composer"]').click();
+      await page.locator('#shortcut-status').getByText(/sistem tarafından ayrılmıştır/).waitFor();
+      await scInput.fill('Alt+M');
+      await page.locator('[data-save-shortcut="focus_composer"]').click();
+      await page.locator('#shortcut-status').getByText(/Alt\+M/).waitFor();
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>document.documentElement.clientWidth),false,'unexpected horizontal overflow at 1024x680');
+      // Reload persists both favorite channel and custom shortcut.
+      await page.reload();
+      await page.locator('.chat-composer textarea').waitFor();
+      await page.getByText('Favori kanallar').waitFor();
+      await page.getByRole('button',{name:'Ayarlar',exact:true}).click();
+      await page.locator('button[data-category="appearance"]').click();
+      assert.equal(await page.locator('#shortcut-focus_composer').inputValue(),'Alt+M');
+      assert.deepEqual(errors,[]);
+      console.log('PASS favorite persistence, honest activity, avatar render, shortcut conflict check and no overflow');
+      return;
+    }
     if(process.env.NG_TEST_ATTACHMENTS==='1'){
       await page.setViewportSize({width:1024,height:680});
       await page.goto(url+'/#attachments');

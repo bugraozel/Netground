@@ -1766,3 +1766,107 @@ fn attachment_chunks_mime_sniffing_scope_isolation_and_filename_validation() {
     )
     .is_err());
 }
+
+#[test]
+fn profile_avatar_sanitization_exif_stripping_bounds_and_owner_binding() {
+    use ng_crypto::{
+        open_profile_avatar, sanitize_and_validate_avatar, seal_profile_avatar, AllowedMime,
+        MAX_AVATAR_BYTES,
+    };
+
+    assert_eq!(ObjectType::ProfileAvatar as u8, 19);
+
+    let png_chunk = |ctype: &[u8; 4], data: &[u8]| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(ctype);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0u8; 4]);
+        out
+    };
+    let build_png = |w: u32, h: u32, extra: &[u8]| -> Vec<u8> {
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        bytes.extend_from_slice(extra);
+        bytes.extend_from_slice(&png_chunk(b"IDAT", &[1, 2, 3, 4]));
+        bytes.extend_from_slice(&png_chunk(b"IEND", &[]));
+        bytes
+    };
+
+    // PNG tEXt and eXIf chunks are stripped cleanly.
+    let mut dirty_png_meta = png_chunk(b"tEXt", b"Author\0SECRET_GPS");
+    dirty_png_meta.extend_from_slice(&png_chunk(b"eXIf", b"Exif\0\0FAKE"));
+    let dirty_png = build_png(64, 64, &dirty_png_meta);
+    let clean_png = sanitize_and_validate_avatar(&dirty_png).unwrap();
+    assert_eq!(clean_png.mime, AllowedMime::ImagePng);
+    assert_eq!((clean_png.width, clean_png.height), (64, 64));
+    assert!(!clean_png
+        .bytes
+        .windows(b"SECRET_GPS".len())
+        .any(|w| w == b"SECRET_GPS"));
+    assert!(!clean_png.bytes.windows(4).any(|w| w == b"eXIf"));
+
+    // Oversized dimensions (513x64) rejected.
+    assert!(sanitize_and_validate_avatar(&build_png(513, 64, &[])).is_err());
+
+    // JPEG APP1 EXIF segment stripped cleanly.
+    let mut dirty_jpg = vec![0xFF, 0xD8];
+    let exif_payload = b"Exif\0\0GPS_DATA";
+    dirty_jpg.extend_from_slice(&[0xFF, 0xE1]);
+    dirty_jpg.extend_from_slice(&((exif_payload.len() + 2) as u16).to_be_bytes());
+    dirty_jpg.extend_from_slice(exif_payload);
+    dirty_jpg.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x40, 0x00, 0x40, 0x01, 0x01, 0x11, 0x00,
+    ]);
+    dirty_jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x00, 0x12, 0x34, 0xFF, 0xD9]);
+    let clean_jpg = sanitize_and_validate_avatar(&dirty_jpg).unwrap();
+    assert_eq!(clean_jpg.mime, AllowedMime::ImageJpeg);
+    assert_eq!((clean_jpg.width, clean_jpg.height), (64, 64));
+    assert!(!clean_jpg
+        .bytes
+        .windows(b"GPS_DATA".len())
+        .any(|w| w == b"GPS_DATA"));
+
+    // WebP EXIF chunk stripped cleanly.
+    let mut webp_body = Vec::new();
+    webp_body.extend_from_slice(b"VP8L");
+    webp_body.extend_from_slice(&5u32.to_le_bytes());
+    let bits: u32 = (63) | (63 << 14);
+    webp_body.push(0x2F);
+    webp_body.extend_from_slice(&bits.to_le_bytes());
+    webp_body.push(0); // pad to even
+    webp_body.extend_from_slice(b"EXIF");
+    webp_body.extend_from_slice(&8u32.to_le_bytes());
+    webp_body.extend_from_slice(b"WEBPEXIF");
+    let mut dirty_webp = b"RIFF".to_vec();
+    dirty_webp.extend_from_slice(&((4 + webp_body.len()) as u32).to_le_bytes());
+    dirty_webp.extend_from_slice(b"WEBP");
+    dirty_webp.extend_from_slice(&webp_body);
+    let clean_webp = sanitize_and_validate_avatar(&dirty_webp).unwrap();
+    assert_eq!(clean_webp.mime, AllowedMime::ImageWebp);
+    assert_eq!((clean_webp.width, clean_webp.height), (64, 64));
+    assert!(!clean_webp
+        .bytes
+        .windows(b"WEBPEXIF".len())
+        .any(|w| w == b"WEBPEXIF"));
+
+    // SVG-as-PNG and oversized > 256 KiB rejected.
+    assert!(
+        sanitize_and_validate_avatar(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").is_err()
+    );
+    assert!(sanitize_and_validate_avatar(&vec![0u8; MAX_AVATAR_BYTES + 1]).is_err());
+
+    // Seal/open & cross-member spoofing rejection.
+    let repo_id = Uuid::new_v4();
+    let soc_key = SocialEpochKey::generate(0);
+    let alice = [0xAA; 32];
+    let bob = [0xBB; 32];
+    let (meta, _, env) = seal_profile_avatar(repo_id, 0, alice, &soc_key, &dirty_png).unwrap();
+    let opened = open_profile_avatar(repo_id, 0, &alice, &meta, &soc_key, &env).unwrap();
+    assert_eq!(opened.bytes, clean_png.bytes);
+    assert!(open_profile_avatar(repo_id, 0, &bob, &meta, &soc_key, &env).is_err());
+}

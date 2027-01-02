@@ -4357,3 +4357,223 @@ async fn encrypted_attachments_chunks_mime_isolation_quota_and_backup() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_raster_avatars_and_honest_member_activity() {
+    let png_chunk = |ctype: &[u8; 4], data: &[u8]| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(ctype);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0u8; 4]);
+        out
+    };
+    let build_png = |w: u32, h: u32, extra: &[u8]| -> Vec<u8> {
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        bytes.extend_from_slice(extra);
+        bytes.extend_from_slice(&png_chunk(b"IDAT", &[1, 2, 3, 4]));
+        bytes.extend_from_slice(&png_chunk(b"IEND", &[]));
+        bytes
+    };
+
+    let mut dirty_meta = png_chunk(b"tEXt", b"Author\0AVATAR_EXIF_SECRET");
+    dirty_meta.extend_from_slice(&png_chunk(b"eXIf", b"Exif\0\0GPS"));
+    let dirty_png = build_png(64, 64, &dirty_meta);
+    let too_wide_png = build_png(513, 64, &[]);
+    let svg_spoof = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+
+    for hosted in [false, true] {
+        let t = TempDir::new().unwrap();
+        let (owner, owner_vault) = make_backend(t.path().join("owner"));
+        let (bob, _) = make_backend(t.path().join("bob"));
+        let (owner, bob) = if hosted {
+            (owner, bob)
+        } else {
+            (owner.with_p2p_loopback(), bob.with_p2p_loopback())
+        };
+        let mut _server = None;
+        let server_db_path = t.path().join("db.sqlite");
+        let repo_id = if hosted {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let router = ng_server::build_router(ng_server::ServerConfig {
+                bind_addr: addr,
+                db_url: format!("sqlite://{}", server_db_path.display()),
+                blob_dir: t.path().join("blobs"),
+                registration_invite_code: None,
+            })
+            .await
+            .unwrap();
+            _server = Some(tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap()
+            }));
+            let url = format!("http://{addr}");
+            owner.init_identity(&url, None).await.unwrap();
+            bob.init_identity(&url, None).await.unwrap();
+            owner
+                .init_repo(&t.path().join("a"), "Avatars", default_full_policy())
+                .await
+                .unwrap()
+                .repo_id
+        } else {
+            owner.init_identity_p2p().await.unwrap();
+            bob.init_identity_p2p().await.unwrap();
+            owner
+                .init_repo_p2p(&t.path().join("a"), "Avatars", default_full_policy())
+                .await
+                .unwrap()
+                .repo_id
+        };
+
+        let owner_hash = owner
+            .get_overview()
+            .await
+            .unwrap()
+            .identity
+            .unwrap()
+            .pubkey_hash;
+        let bob_bundle = bob.export_invite_bundle(None).unwrap();
+        let bob_hash = bob
+            .get_overview()
+            .await
+            .unwrap()
+            .identity
+            .unwrap()
+            .pubkey_hash;
+        owner
+            .invite_member(repo_id, &bob_bundle, Role::Member)
+            .await
+            .unwrap();
+        if hosted {
+            bob.clone_repo(repo_id, &t.path().join("b")).await.unwrap();
+        } else {
+            let ticket = owner.get_repo_p2p_ticket(repo_id, None).await.unwrap();
+            bob.clone_repo_p2p(&ticket, &t.path().join("b"))
+                .await
+                .unwrap();
+        }
+
+        // Before any event: honest activity is None and active_p2p_peer is false.
+        let initial_activity = owner.list_member_activity(repo_id).await.unwrap();
+        let bob_initial = initial_activity
+            .iter()
+            .find(|a| a.user_pubkey_hash == bob_hash)
+            .unwrap();
+        assert!(bob_initial.last_verified_event_unix.is_none());
+        assert!(!bob_initial.active_p2p_peer);
+
+        let inputs = t.path().join("inputs");
+        std::fs::create_dir_all(&inputs).unwrap();
+        let avatar_path = inputs.join("avatar.png");
+        let wide_path = inputs.join("wide.png");
+        let svg_path = inputs.join("spoof.png");
+        let huge_path = inputs.join("huge.png");
+        std::fs::write(&avatar_path, &dirty_png).unwrap();
+        std::fs::write(&wide_path, &too_wide_png).unwrap();
+        std::fs::write(&svg_path, svg_spoof).unwrap();
+        std::fs::write(&huge_path, vec![0u8; ng_crypto::MAX_AVATAR_BYTES + 1]).unwrap();
+
+        // Reject oversized dimension, oversized bytes, and SVG.
+        assert!(owner
+            .set_profile_avatar(repo_id, Some(&wide_path))
+            .await
+            .is_err());
+        assert!(owner
+            .set_profile_avatar(repo_id, Some(&huge_path))
+            .await
+            .is_err());
+        assert!(owner
+            .set_profile_avatar(repo_id, Some(&svg_path))
+            .await
+            .is_err());
+
+        // Upload valid PNG containing tEXt + eXIf; verify stripped on peer and zero plaintext on server.
+        let uploaded = owner
+            .set_profile_avatar(repo_id, Some(&avatar_path))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((uploaded.width, uploaded.height), (64, 64));
+        assert!(uploaded.data_url.starts_with("data:image/png;base64,"));
+
+        if !hosted {
+            bob.sync_p2p_repo(repo_id).await.unwrap();
+        } else {
+            bob.fetch_repo(repo_id).await.unwrap();
+            let db_bytes = std::fs::read(&server_db_path).unwrap();
+            assert!(!db_bytes
+                .windows(b"AVATAR_EXIF_SECRET".len())
+                .any(|w| w == b"AVATAR_EXIF_SECRET"));
+        }
+
+        let bob_avatars = bob.list_member_avatars(repo_id).await.unwrap();
+        assert_eq!(bob_avatars.len(), 1);
+        assert_eq!(bob_avatars[0].user_pubkey_hash, owner_hash);
+        let decoded = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            bob_avatars[0]
+                .data_url
+                .strip_prefix("data:image/png;base64,")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!decoded
+            .windows(b"AVATAR_EXIF_SECRET".len())
+            .any(|w| w == b"AVATAR_EXIF_SECRET"));
+        assert!(!decoded.windows(4).any(|w| w == b"eXIf"));
+
+        // Activity now records verified event timestamp for owner.
+        let act = bob.list_member_activity(repo_id).await.unwrap();
+        let owner_act = act
+            .iter()
+            .find(|a| a.user_pubkey_hash == owner_hash)
+            .unwrap();
+        assert!(owner_act.last_verified_event_unix.is_some());
+        assert!(!owner_act.active_p2p_peer);
+
+        // P2P .ngbak v2 restore preserves avatar before clearing.
+        if !hosted {
+            let archive = t.path().join("avatar.ngbak");
+            let kit = t.path().join("owner.ngkit");
+            let pass = "correct horse battery staple";
+            owner.export_recovery_kit(pass, &kit).unwrap();
+            owner.export_cold_backup(repo_id, &archive).await.unwrap();
+            let restored = DesktopBackend::new(
+                t.path().join("restored"),
+                owner_vault.clone(),
+                Arc::new(AllowAllGate),
+            )
+            .with_p2p_loopback();
+            restored
+                .restore_cold_backup(&archive, &kit, pass, &t.path().join("r"))
+                .await
+                .unwrap();
+            let res_avatars = restored.list_member_avatars(repo_id).await.unwrap();
+            assert_eq!(res_avatars.len(), 1);
+            assert_eq!(res_avatars[0].user_pubkey_hash, owner_hash);
+            restored.shutdown_p2p().await.unwrap();
+        }
+
+        // Clearing avatar removes it from peer projection.
+        assert!(owner
+            .set_profile_avatar(repo_id, None)
+            .await
+            .unwrap()
+            .is_none());
+        if !hosted {
+            bob.sync_p2p_repo(repo_id).await.unwrap();
+        } else {
+            bob.fetch_repo(repo_id).await.unwrap();
+        }
+        assert!(bob.list_member_avatars(repo_id).await.unwrap().is_empty());
+        if !hosted {
+            owner.shutdown_p2p().await.unwrap();
+            bob.shutdown_p2p().await.unwrap();
+        }
+    }
+}

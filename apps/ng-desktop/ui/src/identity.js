@@ -35,11 +35,19 @@ export function profileStatus(member, members) {
     ? t("Kaydedildi") : t("@{username} · Eşitlenmeyi bekliyor", {username: draft.requested_username});
 }
 
-export function avatar(person) {
+export function avatar(person, avatarDataUrl = null) {
   const el = document.createElement("span");
   el.className = "person-avatar";
-  el.textContent = person.initials;
   el.setAttribute("aria-hidden", "true");
+  if (typeof avatarDataUrl === "string" && avatarDataUrl.startsWith("data:image/")) {
+    const img = document.createElement("img");
+    img.className = "person-avatar-img";
+    img.alt = "";
+    img.src = avatarDataUrl;
+    el.append(img);
+    return el;
+  }
+  el.textContent = person.initials;
   return el;
 }
 

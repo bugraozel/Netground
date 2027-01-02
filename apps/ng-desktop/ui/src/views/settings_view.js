@@ -1,6 +1,11 @@
 import { LANGUAGES, t } from "../i18n.js";
 import { createIcon } from "../icons.js";
-import { profileEditor } from "../identity.js";
+import { avatar, identity, profileEditor } from "../identity.js";
+import {
+  getChannelNotificationRule,
+  getShortcuts,
+  getSoundEnabled,
+} from "../preferences.js";
 import { buildMembersInspector, buildProfileExchange, memberRoles } from "./inspector.js";
 import { renderVaultView, renderSecurityView } from "./vault_security_view.js";
 import { renderP2pView } from "./p2p_view.js";
@@ -142,8 +147,66 @@ export function renderSettingsView(container, state, actions) {
 
   switch (id) {
     case "profile":
-      if (state.identity) content.append(profileEditor(state, actions));
-      else content.append(button(t("Profil oluştur"), "user", actions.onBack));
+      if (state.identity) {
+        content.append(profileEditor(state, actions));
+        if (repo) {
+          const avCard = node("div", "", "card avatar-card stack");
+          avCard.append(node("h2", t("Profil görseli (Avatar)")));
+          const selfAvatar = state.memberAvatars?.find(a => a.user_pubkey_hash === self?.user_pubkey_hash)?.data_url || null;
+          const selfPerson = identity(self || { is_self: true }, state);
+          const avPreview = node("div", "", "row-wrap");
+          avPreview.append(avatar(selfPerson, selfAvatar), node("span", t("En fazla 256 KiB, 512×512 px. PNG, JPEG veya WebP kabul edilir; EXIF ve üst veriler yükleme öncesi silinir."), "text-xs text-muted"));
+          const avLabel = node("label", t("Görsel dosyası"));
+          avLabel.htmlFor = "avatar-file-path";
+          const avRow = node("div", "", "row");
+          const avInput = node("input", "", "input attachment-path-input");
+          avInput.id = avLabel.htmlFor;
+          const avStatus = node("p", "", "text-xs text-muted");
+          avStatus.setAttribute("role", "status");
+          const pickBtn = button(t("Görsel seç…"), "upload", async () => {
+            try {
+              const picked = await actions.onPickAvatarFile?.();
+              if (picked) avInput.value = picked;
+            } catch (err) {
+              avStatus.textContent = String(err?.message || err);
+            }
+          });
+          avRow.append(avInput, pickBtn);
+          const avBtns = node("div", "", "row-wrap");
+          const uploadBtn = button(t("Avatarı yükle"), "shield-check", async () => {
+            const fp = avInput.value.trim();
+            if (!fp) {
+              avStatus.textContent = t("Önce bir görsel dosyası seçin.");
+              return;
+            }
+            uploadBtn.disabled = true;
+            avStatus.textContent = "";
+            try {
+              await actions.onSetProfileAvatar?.(repo.repo_id, fp);
+              avStatus.textContent = t("Avatar güncellendi.");
+            } catch (err) {
+              avStatus.textContent = String(err?.message || err);
+            } finally {
+              uploadBtn.disabled = false;
+            }
+          }, "btn btn-primary");
+          const clearBtn = button(t("Avatarı kaldır"), "x", async () => {
+            clearBtn.disabled = true;
+            avStatus.textContent = "";
+            try {
+              await actions.onSetProfileAvatar?.(repo.repo_id, null);
+              avStatus.textContent = t("Avatar kaldırıldı.");
+            } catch (err) {
+              avStatus.textContent = String(err?.message || err);
+            } finally {
+              clearBtn.disabled = false;
+            }
+          });
+          avBtns.append(uploadBtn, clearBtn);
+          avCard.append(avPreview, avLabel, avRow, avBtns, avStatus);
+          content.append(avCard);
+        }
+      } else content.append(button(t("Profil oluştur"), "user", actions.onBack));
       break;
     case "appearance": {
       const themes = node("div", "", "theme-options");
@@ -170,6 +233,78 @@ export function renderSettingsView(container, state, actions) {
         node("p", t("Ana ekranlar çevrildi. Bazı gelişmiş ekranlar Türkçe kalabilir."), "text-secondary"));
       content.append(node("h2", t("Tema")), themes, actions.modeSwitch(state),
         node("p", t("Dosya ve bağlantı ayrıntılarını varsayılan olarak açık tutar."), "text-secondary"));
+      {
+        const userHash = state.identity?.pubkey_hash || "local";
+        const prefsCard = node("div", "", "card prefs-card stack");
+        prefsCard.append(node("h2", t("Bildirimler ve kısayollar")));
+        prefsCard.append(node("p", t("Bu ayarlar yalnızca bu cihazda saklanır."), "text-xs text-muted"));
+
+        const soundLabel = node("label", "", "technical-preference");
+        const soundCb = document.createElement("input");
+        soundCb.type = "checkbox";
+        soundCb.id = "pref-sound-enabled";
+        soundCb.checked = getSoundEnabled(userHash);
+        soundCb.addEventListener("change", () => actions.onSetSoundEnabled?.(soundCb.checked));
+        soundLabel.append(soundCb, t("Yerel bildirim sesi"));
+        prefsCard.append(soundLabel);
+
+        if (repo && state.activeChannel) {
+          const ruleLabel = node("label", t("Aktif kanal bildirim kuralı"));
+          ruleLabel.htmlFor = "pref-channel-notify";
+          const ruleSelect = node("select", "", "input");
+          ruleSelect.id = ruleLabel.htmlFor;
+          for (const [val, lbl] of [
+            ["all", t("Tüm mesajlar")],
+            ["mentions", t("Yalnızca bahsedilmeler")],
+            ["muted", t("Sessiz")],
+          ]) {
+            const opt = node("option", lbl);
+            opt.value = val;
+            ruleSelect.append(opt);
+          }
+          ruleSelect.value = getChannelNotificationRule(userHash, repo.repo_id, state.activeChannel);
+          ruleSelect.addEventListener("change", () =>
+            actions.onSetChannelNotificationRule?.(repo.repo_id, state.activeChannel, ruleSelect.value),
+          );
+          prefsCard.append(ruleLabel, ruleSelect);
+        }
+
+        const shortcuts = getShortcuts(userHash);
+        const scStatus = node("p", "", "text-xs text-muted");
+        scStatus.id = "shortcut-status";
+        scStatus.setAttribute("role", "status");
+        const shortcutRows = [
+          ["toggle_inspector", t("Sağ paneli aç/kapat")],
+          ["open_settings", t("Ayarları aç")],
+          ["focus_composer", t("Mesaj kutusuna odaklan")],
+        ];
+        for (const [actionKey, labelText] of shortcutRows) {
+          const row = node("div", "", "shortcut-row");
+          const lbl = node("label", labelText);
+          lbl.htmlFor = `shortcut-${actionKey}`;
+          const input = node("input", "", "input mono");
+          input.id = lbl.htmlFor;
+          input.value = shortcuts[actionKey] || "";
+          const saveBtn = button(t("Kaydet"), null, () => {
+            const res = actions.onSetShortcut?.(actionKey, input.value);
+            if (!res?.ok) {
+              scStatus.textContent = res?.reason === "reserved"
+                ? t("Bu kısayol sistem tarafından ayrılmıştır (Ctrl+K, Ctrl+F, Esc, Shift+F10).")
+                : res?.reason === "duplicate"
+                  ? t("Bu kısayol başka bir işlem için zaten kullanılıyor.")
+                  : t("Geçersiz kısayol bileşimi.");
+            } else {
+              input.value = res.combo;
+              scStatus.textContent = t("Kısayol kaydedildi: {combo}", { combo: res.combo });
+            }
+          }, "btn btn-sm");
+          saveBtn.dataset.saveShortcut = actionKey;
+          row.append(lbl, input, saveBtn);
+          prefsCard.append(row);
+        }
+        prefsCard.append(scStatus);
+        content.append(prefsCard);
+      }
       break;
     }
     case "server": content.append(actions.serverForm(state), button(t("Durumu yenile"), "refresh", actions.onReload)); break;

@@ -1644,6 +1644,7 @@ impl<T: SyncTransport> McpRouter<T> {
                         | SocialEventKind::PrivateChannelCarry { .. }
                         | SocialEventKind::AttachmentMessage { .. }
                         | SocialEventKind::PrivateChannelAttachment { .. }
+                        | SocialEventKind::ProfileAvatar { .. }
                 )
             })
             .collect();
@@ -2028,7 +2029,8 @@ fn feed_item_json(item: &DecryptedFeedItem, hidden: bool) -> Value {
         | SocialEventKind::PrivateChannelMessage { .. }
         | SocialEventKind::PrivateChannelCarry { .. }
         | SocialEventKind::AttachmentMessage { .. }
-        | SocialEventKind::PrivateChannelAttachment { .. } => {
+        | SocialEventKind::PrivateChannelAttachment { .. }
+        | SocialEventKind::ProfileAvatar { .. } => {
             json!({ "type": "chat_visibility" })
         }
         SocialEventKind::ReviewComment {

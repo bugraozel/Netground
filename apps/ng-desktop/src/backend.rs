@@ -12,6 +12,7 @@ use ng_core::store::MemberProfileDraft;
 use ng_core::task_labels::TaskLabels;
 
 mod attachments;
+mod avatars;
 mod channel_details;
 mod invites;
 mod marks;
@@ -20,6 +21,7 @@ mod work;
 pub use attachments::{
     AttachmentPreviewView, AttachmentSendResult, AttachmentView, SavedAttachmentView,
 };
+pub use avatars::{MemberActivityView, MemberAvatarView};
 pub use invites::{InviteAuditView, InviteGrantView, InviteOverviewView};
 pub use private_channels::PrivateChannelView;
 pub use work::{WorkCard, WorkChange, WorkDraft, WorkStatus};
@@ -1210,7 +1212,8 @@ impl DesktopBackend {
                     | SocialEventKind::PrivateChannelEpoch { .. }
                     | SocialEventKind::PrivateChannelMessage { .. }
                     | SocialEventKind::PrivateChannelCarry { .. }
-                    | SocialEventKind::PrivateChannelAttachment { .. } => continue,
+                    | SocialEventKind::PrivateChannelAttachment { .. }
+                    | SocialEventKind::ProfileAvatar { .. } => continue,
                     SocialEventKind::ReviewComment {
                         commit_oid,
                         file_path,

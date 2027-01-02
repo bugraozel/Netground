@@ -10,6 +10,15 @@ import { profileEditor, profileStatus } from "./identity.js";
 
 import { initApprovalModal } from "./approval_modal.js";
 import {
+  getFavoriteChannels,
+  getShortcuts,
+  matchesShortcutEvent,
+  setChannelNotificationRule,
+  setShortcut,
+  setSoundEnabled,
+  toggleFavoriteChannel,
+} from "./preferences.js";
+import {
   EVENTS,
   addP2pPeer,
   cloneRepo,
@@ -56,6 +65,9 @@ import {
   sendAttachment,
   getAttachmentPreview,
   saveAttachment,
+  setProfileAvatar,
+  listMemberAvatars,
+  listMemberActivity,
   listChannels,
   listMcpGrants,
   listPendingApprovals,
@@ -1323,6 +1335,8 @@ async function loadRepoData(repoId, { keepSelectedFile = true } = {}) {
     membersRes,
     snapshotsRes,
     taskLabelsRes,
+    avatarsRes,
+    activityRes,
   ] = await Promise.allSettled([
     listRepoFiles(repoId, null),
     getRepoStatus(repoId),
@@ -1334,13 +1348,20 @@ async function loadRepoData(repoId, { keepSelectedFile = true } = {}) {
     listRepoMembers(repoId),
     listSnapshots(repoId),
     listTaskLabels(repoId),
+    listMemberAvatars(repoId),
+    listMemberActivity(repoId),
   ]);
 
   if (seq !== repoLoadSeq || store.getState().activeRepoId !== repoId) {
     return;
   }
 
-  const patch = { lastError: null };
+  const patch = {
+    lastError: null,
+    favoriteChannels: getFavoriteChannels(store.getState().identity?.pubkey_hash || "local", repoId),
+  };
+  if (avatarsRes.status === "fulfilled") patch.memberAvatars = avatarsRes.value;
+  if (activityRes.status === "fulfilled") patch.memberActivity = activityRes.value;
   if (taskLabelsRes.status === "fulfilled") patch.taskLabels = taskLabelsRes.value;
   if (filesRes.status === "fulfilled") {
     patch.repoFiles = filesRes.value;
@@ -2644,6 +2665,12 @@ const actions = {
         list.append(button);
       }
       action(t("Kanalı aç"), channel.is_private ? "lock" : "hash", () => actions.onSelectChannel(id));
+      const userHash = store.getState().identity?.pubkey_hash || "local";
+      const isFav = getFavoriteChannels(userHash, repoId).includes(id);
+      action(isFav ? t("Favorilerden çıkar") : t("Favorilere ekle"), "star", () => {
+        const nextFavs = toggleFavoriteChannel(userHash, repoId, id);
+        store.setState({ favoriteChannels: nextFavs });
+      });
       if (channel.is_private) {
         if (store.getState().members.some(m => m.is_self && m.role === "Admin")) {
           action(t("Özel kanal üyeleri"), "users", ch => actions.onOpenPrivateChannelMembers(ch));
@@ -3686,16 +3713,48 @@ const actions = {
     }
     return code;
   },
+  async onPickAvatarFile() {
+    return pickAttachmentFileDialog();
+  },
+  async onSetProfileAvatar(repoId, filePath) {
+    await setProfileAvatar(repoId, filePath);
+    const memberAvatars = await listMemberAvatars(repoId);
+    if (store.getState().activeRepoId === repoId) {
+      store.setState({ memberAvatars });
+    }
+    store.pushToast({
+      kind: "success",
+      message: filePath ? t("Avatar güncellendi.") : t("Avatar kaldırıldı."),
+    });
+  },
+  onSetSoundEnabled(enabled) {
+    const userHash = store.getState().identity?.pubkey_hash || "local";
+    setSoundEnabled(userHash, enabled);
+  },
+  onSetChannelNotificationRule(repoId, channelId, rule) {
+    const userHash = store.getState().identity?.pubkey_hash || "local";
+    setChannelNotificationRule(userHash, repoId, channelId, rule);
+  },
+  onSetShortcut(actionKey, rawCombo) {
+    const userHash = store.getState().identity?.pubkey_hash || "local";
+    return setShortcut(userHash, actionKey, rawCombo);
+  },
   async onRefreshMemberProfiles(repoId) {
     const channel = store.getState().activeChannel;
-    const [members, messages, taskLabels] = await Promise.all([
+    const [members, messages, taskLabels, memberAvatars, memberActivity] = await Promise.all([
       listRepoMembers(repoId),
       readChannelMessages(repoId, channel),
       listTaskLabels(repoId),
+      listMemberAvatars(repoId).catch(() => []),
+      listMemberActivity(repoId).catch(() => []),
     ]);
     const current = store.getState();
     if (current.activeRepoId === repoId) {
-      store.setState(channel === current.activeChannel ? { members, messages, taskLabels } : { members, taskLabels });
+      store.setState(
+        channel === current.activeChannel
+          ? { members, messages, taskLabels, memberAvatars, memberActivity }
+          : { members, taskLabels, memberAvatars, memberActivity },
+      );
     }
   },
 };
@@ -3802,6 +3861,8 @@ store.subscribe((nextState, prevState) => {
       "activeCodeTab",
       "activeChannel",
       "channels",
+      "favoriteChannels",
+      "memberAvatars",
       "members",
       "cryptoProof",
     ])
@@ -3832,6 +3893,8 @@ store.subscribe((nextState, prevState) => {
       "uiMode",
       "workspaces",
       "members",
+      "memberAvatars",
+      "memberActivity",
       "taskLabels",
       "inspectorOpen",
       "cryptoProof",
@@ -3872,7 +3935,7 @@ store.subscribe((nextState, prevState) => {
     } else if (nextState.activeMode === "chat") {
       shouldRenderContent = anyChanged(nextState, prevState, [
         "syncing",
-        "messages", "members", "channels",
+        "messages", "members", "channels", "memberAvatars",
         "channelLoadStatus",
         "splitDiffCommit",
       ]);
@@ -3881,6 +3944,8 @@ store.subscribe((nextState, prevState) => {
     } else if (nextState.activeMode === "settings" && ["security", "people", "labels", "profile"].includes(nextState.category)) {
       shouldRenderContent = anyChanged(nextState, prevState, [
         "members",
+        "memberAvatars",
+        "memberActivity",
         "taskLabels",
         "inviteGrants",
         "inviteAudit",
@@ -3973,6 +4038,25 @@ document.addEventListener("keydown", (event) => {
       target.tagName === "SELECT" ||
       target.isContentEditable);
 
+  const shortcuts = getShortcuts(store.getState().identity?.pubkey_hash || "local");
+  if (!inInput && matchesShortcutEvent(event, shortcuts.toggle_inspector)) {
+    event.preventDefault();
+    actions.onToggleInspector();
+    return;
+  }
+  if (!inInput && matchesShortcutEvent(event, shortcuts.open_settings)) {
+    event.preventDefault();
+    actions.onNavigateMode("settings");
+    return;
+  }
+  if (!inInput && matchesShortcutEvent(event, shortcuts.focus_composer)) {
+    const composer = document.querySelector(".chat-composer textarea");
+    if (composer) {
+      event.preventDefault();
+      composer.focus();
+      return;
+    }
+  }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "b" && !inInput) {
     event.preventDefault();
     actions.onToggleInspector();

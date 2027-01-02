@@ -83,6 +83,9 @@ pub enum SocialEventKind {
         channel_epoch: u64,
         sealed: EncryptedEnvelope,
     },
+    ProfileAvatar {
+        avatar: Option<ng_crypto::ProfileAvatarMeta>,
+    },
 }
 
 /// Plaintext payload sealed inside a [`SocialEventKind::PrivateChannelAttachment`] under a
@@ -124,6 +127,7 @@ impl SocialEventKind {
             Self::PrivateChannelMessage { .. } | Self::PrivateChannelAttachment { .. } => {
                 ObjectType::ChannelMessage
             }
+            Self::ProfileAvatar { .. } => ObjectType::ProfileAvatar,
             _ => ObjectType::SocialEvent,
         }
     }
@@ -131,7 +135,9 @@ impl SocialEventKind {
 
 pub fn role_allows_event(role: ng_crypto::Role, object_type: ObjectType) -> bool {
     match object_type {
-        ObjectType::SocialEvent | ObjectType::ChannelMessage => role.can_write(),
+        ObjectType::SocialEvent | ObjectType::ChannelMessage | ObjectType::ProfileAvatar => {
+            role.can_write()
+        }
         ObjectType::ChatModeration | ObjectType::ProjectChatChannels => role.can_moderate(),
         ObjectType::ProjectTaskLabels
         | ObjectType::InviteGrant
@@ -243,6 +249,7 @@ impl SignedSocialEvent {
                 | ObjectType::InviteRevocation
                 | ObjectType::ChannelEpochBundle
                 | ObjectType::ChannelMessage
+                | ObjectType::ProfileAvatar
         ) && aad.protocol_version == PROTOCOL_VERSION
             && aad.repo_id == self.repo_id
             && aad.epoch == self.epoch

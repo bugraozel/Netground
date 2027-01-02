@@ -1591,3 +1591,47 @@ pub async fn save_attachment(
     })
     .await
 }
+
+#[tauri::command]
+pub async fn set_profile_avatar(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+    file_path: Option<String>,
+) -> Result<Option<crate::backend::MemberAvatarView>, String> {
+    let parsed_path = match file_path {
+        Some(raw) if !raw.trim().is_empty() => Some(validate_non_empty_path(raw, "file_path")?),
+        _ => None,
+    };
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend
+            .set_profile_avatar(repo_id, parsed_path.as_deref())
+            .await
+            .map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_member_avatars(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+) -> Result<Vec<crate::backend::MemberAvatarView>, String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend.list_member_avatars(repo_id).await.map_err(err_str)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_member_activity(
+    state: State<'_, AppState>,
+    repo_id: Uuid,
+) -> Result<Vec<crate::backend::MemberActivityView>, String> {
+    let backend = state.backend()?;
+    run_blocking_async(move || async move {
+        backend.list_member_activity(repo_id).await.map_err(err_str)
+    })
+    .await
+}

@@ -348,6 +348,21 @@ function buildTaskLabelAssignments(member, labels, canManage, actions) {
   return section;
 }
 
+function memberAvatarUrl(state, member) {
+  if (!member?.user_pubkey_hash || !Array.isArray(state?.memberAvatars)) return null;
+  return state.memberAvatars.find(a => a.user_pubkey_hash === member.user_pubkey_hash)?.data_url || null;
+}
+
+function memberActivityText(state, member) {
+  const entry = Array.isArray(state?.memberActivity)
+    ? state.memberActivity.find(a => a.user_pubkey_hash === member?.user_pubkey_hash)
+    : null;
+  if (entry?.last_verified_event_unix) {
+    return t("Son etkinlik: {time}", { time: formatUnixTime(entry.last_verified_event_unix) });
+  }
+  return t("Henüz doğrulanmış etkinlik yok");
+}
+
 function personRow(member, state) {
   const person = identity(member, state);
   const row = document.createElement("button");
@@ -360,7 +375,7 @@ function personRow(member, state) {
   const labels = state.taskLabels.filter(entry => entry.member_hashes.includes(member.user_pubkey_hash));
   secondary.textContent = [person.handle, ...labels.map(entry => entry.name)].filter(Boolean).join(" · ");
   text.append(name, secondary);
-  row.append(avatar(person), text);
+  row.append(avatar(person, memberAvatarUrl(state, member)), text);
   row.title = [person.name, secondary.textContent].filter(Boolean).join(" · ");
   if (member.is_self) {
     const self = document.createElement("small");
@@ -380,8 +395,11 @@ export function renderMemberCard(body, member, state, actions) {
   heading.append(...row.childNodes);
   const role = document.createElement("strong");
   role.textContent = memberRoles[member.role]?.label || t("Rol doğrulanamadı");
+  const activity = document.createElement("p");
+  activity.className = "text-xs text-muted member-activity";
+  activity.textContent = memberActivityText(state, member);
   const access = buildMemberAccess(member, manage, last, actions);
-  body.append(heading, role, access.querySelector("p"));
+  body.append(heading, role, activity, access.querySelector("p"));
   function action(label, handler) {
     const button = taskLabelButton(label);
     button.addEventListener("click", handler);

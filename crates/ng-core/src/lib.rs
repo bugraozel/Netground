@@ -1424,6 +1424,19 @@ impl<T: SyncTransport> NetgroundClient<T> {
         .await
     }
 
+    pub async fn publish_profile_avatar(
+        &self,
+        path: &Path,
+        avatar: Option<ng_crypto::ProfileAvatarMeta>,
+    ) -> Result<u64, CoreError> {
+        self.send_social_event(
+            path,
+            SocialEventKind::ProfileAvatar { avatar },
+            "Profil avatarını güncelle".into(),
+        )
+        .await
+    }
+
     async fn send_social_event(
         &self,
         path: &Path,

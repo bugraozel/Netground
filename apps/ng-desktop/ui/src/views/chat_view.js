@@ -510,7 +510,16 @@ function buildMessageItem(msg, actions, state, chat) {
 
   const avatar = document.createElement("div");
   avatar.className = "chat-msg-avatar";
-  avatar.textContent = person.initials;
+  const avatarUrl = state.memberAvatars?.find(a => a.user_pubkey_hash === msg.author_pubkey_hash)?.data_url || null;
+  if (avatarUrl && avatarUrl.startsWith("data:image/")) {
+    const img = document.createElement("img");
+    img.className = "person-avatar-img";
+    img.alt = "";
+    img.src = avatarUrl;
+    avatar.append(img);
+  } else {
+    avatar.textContent = person.initials;
+  }
 
   const body = document.createElement("div");
   body.className = "chat-msg-body";

@@ -244,13 +244,12 @@ export function renderSidebar(container, state, actions) {
     };
   }
   if (repo) {
-    const team = group(t("Sohbet ve ekip"));
     const channels = state.channels.length ? state.channels :
       (repo.channels?.length ? repo.channels : DEFAULT_CHANNEL_NAMES).map(name => ({ name }));
-    function channelLink(group, ch) {
+    function channelLink(targetGroup, ch) {
       const id = ch.id ?? ch.name;
       const icon = ch.archived ? "archive" : ch.is_private ? "lock" : "hash";
-      const button = group(icon, ch.name, () => actions.onSelectChannel(id),
+      const button = targetGroup(icon, ch.name, () => actions.onSelectChannel(id),
         state.activeMode === "chat" && state.activeChannel === id,
         ch.resume?.draft ? t("Taslak") : !ch.resume?.muted && ch.unread ? String(ch.unread) : null);
       const row = document.createElement("div");
@@ -278,6 +277,15 @@ export function renderSidebar(container, state, actions) {
       button.replaceWith(row);
       row.append(button, more);
     }
+    const favIds = Array.isArray(state.favoriteChannels) ? state.favoriteChannels : [];
+    const favorites = favIds
+      .map(fid => channels.find(ch => (ch.id ?? ch.name) === fid && !ch.archived))
+      .filter(Boolean);
+    if (favorites.length) {
+      const favGroup = group(t("Favori kanallar"));
+      for (const ch of favorites) channelLink(favGroup, ch);
+    }
+    const team = group(t("Sohbet ve ekip"));
     const categories = new Map();
     for (const ch of channels.filter(ch => !ch.archived)) {
       const category = ch.details?.category;
@@ -325,7 +333,8 @@ export function renderSidebar(container, state, actions) {
       icon: "user", label: person.name,
       onClick: () => actions.onSettings("profile"),
     });
-    profile.firstChild.replaceWith(avatar(person));
+    const selfAvatar = state.memberAvatars?.find(a => a.user_pubkey_hash === self?.user_pubkey_hash)?.data_url || null;
+    profile.firstChild.replaceWith(avatar(person, selfAvatar));
     profile.title = t("Profilimi düzenle");
     profile.setAttribute("aria-label", profile.title);
     footer.append(profile);

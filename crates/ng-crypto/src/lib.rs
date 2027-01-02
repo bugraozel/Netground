@@ -7,6 +7,7 @@ use chrono as _;
 use serde_json as _;
 
 pub mod attachment;
+pub mod avatar;
 pub mod envelope;
 pub mod epoch;
 pub mod hybrid_kem;
@@ -21,6 +22,10 @@ pub use attachment::{
     validate_attachment_filename, AllowedMime, AttachmentChunkRef, AttachmentMeta,
     AttachmentScopeKey, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES,
     MAX_ATTACHMENT_CHUNK_BYTES, MAX_ATTACHMENT_NAME_CHARS, MAX_INLINE_PREVIEW_BYTES,
+};
+pub use avatar::{
+    open_profile_avatar, sanitize_and_validate_avatar, seal_profile_avatar, ProfileAvatarMeta,
+    SanitizedAvatar, SealedAvatar, MAX_AVATAR_BYTES, MAX_AVATAR_DIM,
 };
 pub use envelope::{
     open_envelope, seal_envelope, unwrap_secret, wrap_secret_for_recipient, AadContext,

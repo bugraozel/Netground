@@ -401,7 +401,8 @@ async fn run(
                     | SocialEventKind::PrivateChannelMessage { .. }
                     | SocialEventKind::PrivateChannelCarry { .. }
                     | SocialEventKind::AttachmentMessage { .. }
-                    | SocialEventKind::PrivateChannelAttachment { .. } => continue,
+                    | SocialEventKind::PrivateChannelAttachment { .. }
+                    | SocialEventKind::ProfileAvatar { .. } => continue,
                     SocialEventKind::ReviewComment {
                         file_path, body, ..
                     } => format!("review {file_path} {body}"),

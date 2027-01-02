@@ -647,7 +647,8 @@ async fn from_join_social_history_isolation_holds_across_multiple_invites() {
                 | SocialEventKind::PrivateChannelMessage { .. }
                 | SocialEventKind::PrivateChannelCarry { .. }
                 | SocialEventKind::AttachmentMessage { .. }
-                | SocialEventKind::PrivateChannelAttachment { .. } => {
+                | SocialEventKind::PrivateChannelAttachment { .. }
+                | SocialEventKind::ProfileAvatar { .. } => {
                     panic!("unexpected project metadata in message-only history")
                 }
             })

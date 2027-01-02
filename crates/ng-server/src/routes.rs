@@ -740,7 +740,7 @@ fn validate_blob_chunk(
         || chunk.envelope.aad.epoch != chunk.epoch
         || !matches!(
             chunk.envelope.aad.object_type,
-            ObjectType::BlobChunk | ObjectType::AttachmentBlob
+            ObjectType::BlobChunk | ObjectType::AttachmentBlob | ObjectType::ProfileAvatar
         )
     {
         return Err(ApiError::BadRequest("blob chunk AAD mismatch".into()));

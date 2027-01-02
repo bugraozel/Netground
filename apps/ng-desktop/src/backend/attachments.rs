@@ -70,7 +70,7 @@ enum LocatedAttachment {
     },
 }
 
-fn unwrap_social_keys(
+pub(super) fn unwrap_social_keys(
     state: &LocalRepoState,
     kems: &[&ng_crypto::HybridKemKeypair],
 ) -> HashMap<u64, SocialEpochKey> {

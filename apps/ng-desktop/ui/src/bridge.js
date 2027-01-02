@@ -49,6 +49,9 @@ export const COMMANDS = Object.freeze({
   SEND_ATTACHMENT: "send_attachment",
   GET_ATTACHMENT_PREVIEW: "get_attachment_preview",
   SAVE_ATTACHMENT: "save_attachment",
+  SET_PROFILE_AVATAR: "set_profile_avatar",
+  LIST_MEMBER_AVATARS: "list_member_avatars",
+  LIST_MEMBER_ACTIVITY: "list_member_activity",
   READ_CHANNEL_MESSAGES: "read_channel_messages",
   SET_MESSAGE_MARK: "set_message_mark",
   SEND_CHANNEL_MESSAGE: "send_channel_message",
@@ -635,4 +638,16 @@ export function saveAttachment(repoId, attachmentId, destPath = null) {
     attachmentId,
     destPath,
   });
+}
+
+export function setProfileAvatar(repoId, filePath = null) {
+  return invokeCommand(COMMANDS.SET_PROFILE_AVATAR, { repoId, filePath });
+}
+
+export function listMemberAvatars(repoId) {
+  return invokeCommand(COMMANDS.LIST_MEMBER_AVATARS, { repoId });
+}
+
+export function listMemberActivity(repoId) {
+  return invokeCommand(COMMANDS.LIST_MEMBER_ACTIVITY, { repoId });
 }

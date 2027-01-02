@@ -531,6 +531,9 @@ fn ui_shell_has_required_landmarks_tokens_and_core_modules() {
         "send_attachment",
         "get_attachment_preview",
         "save_attachment",
+        "set_profile_avatar",
+        "list_member_avatars",
+        "list_member_activity",
         "transfer_admin",
         "leave_request",
         "accept_leave",
@@ -1243,8 +1246,8 @@ fn bridge_commands_match_tauri_commands_and_handler_registration() {
     let bridge_cmds: BTreeSet<String> = key_to_cmd.values().cloned().collect();
     assert_eq!(
         bridge_cmds.len(),
-        85,
-        "expected 85 canonical bridge commands"
+        88,
+        "expected 88 canonical bridge commands"
     );
 
     let invoked_cmds: BTreeSet<String> = bridge_args.keys().cloned().collect();

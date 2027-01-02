@@ -117,7 +117,7 @@ fn batch_message(
                 && chunk.envelope.aad.epoch == epoch
                 && matches!(
                     chunk.envelope.aad.object_type,
-                    ObjectType::BlobChunk | ObjectType::AttachmentBlob
+                    ObjectType::BlobChunk | ObjectType::AttachmentBlob | ObjectType::ProfileAvatar
                 ),
             "chunk binding mismatch",
         )?;

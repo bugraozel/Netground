@@ -748,6 +748,7 @@ impl P2pClient {
                         SocialEventKind::PrivateChannelAttachment { .. } => {
                             "Özel kanala şifreli dosya eki gönder".into()
                         }
+                        SocialEventKind::ProfileAvatar { .. } => "Profil avatarını güncelle".into(),
                         _ => format!("{kind:?}"),
                     },
                 },
