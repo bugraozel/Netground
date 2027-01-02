@@ -14,6 +14,25 @@ jobs:
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --locked --release
+      - name: Sign Windows binaries (optional)
+        if: github.event_name != 'pull_request' && env.NG_SIGN_PFX_BASE64 != '' && env.NG_SIGN_PFX_PASSWORD != ''
+        shell: pwsh
+        env:
+          NG_SIGN_PFX_BASE64: ${{ secrets.NG_SIGN_PFX_BASE64 }}
+          NG_SIGN_PFX_PASSWORD: ${{ secrets.NG_SIGN_PFX_PASSWORD }}
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:NG_SIGN_PFX_BASE64))
+          try {
+            & ./scripts/sign-windows.ps1 `
+              -Files @('target/release/ng.exe', 'target/release/netground-server.exe', 'target/release/ng-desktop.exe') `
+              -PfxPath $pfxPath `
+              -PfxPassword $env:NG_SIGN_PFX_PASSWORD `
+              -TimestampUrl 'http://timestamp.digicert.com' `
+              -RequireTrustedChain
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: netground-windows

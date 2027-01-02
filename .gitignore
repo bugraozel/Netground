@@ -17,3 +17,9 @@ netground-blobs/
 p2p-blobs/
 p2p_peers.json
 p2p_node.seed
+*.pfx
+*.p12
+*.cer
+*.crt
+*.spc
+*.pvk

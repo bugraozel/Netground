@@ -79,6 +79,26 @@ cargo test --workspace --locked
 
 Windows iş akışı doğrulamadan sonra üç çalıştırılabilir dosyayı derleme çıktısı olarak saklar. Otomatik yayın yapmaz. [Faz 4 planı](docs/superpowers/plans/2026-12-25-phase4-p2p-network.md) P2P kütüphanesi, CLI ve masaüstü entegrasyonlarını ayrı aşamalarda ele alır.
 
+## Windows Kod İmzalama
+
+Yerel ve kapalı beta denemeleri için `Mini Dev Works` adına self-signed (kendinden imzalı) bir test sertifikası üretip çalıştırılabilir dosyaları SHA-256 Authenticode ile imzalayabilirsiniz:
+
+```powershell
+# 1. Yerel test sertifikasını üret (yalnızca açık .cer dosyasını dışa aktarır, özel anahtar CurrentUser\My deposunda kalır)
+./scripts/new-dev-signing-cert.ps1 -ExportCerPath ./target/debug/bundle/nsis/MiniDevWorks-TestCert.cer
+
+# 2. Çevrimdışı test için ikili dosyaları imzala (çıktıdaki Thumbprint değerini kullanın)
+./scripts/sign-windows.ps1 `
+  -Files @('./target/debug/ng-desktop.exe', './target/debug/ng-seed.exe') `
+  -Thumbprint '<THUMBPRINT>' `
+  -NoTimestamp
+```
+
+- **Önemli:** Self-signed sertifikalar yalnızca yerel/kapalı beta testleri içindir. Dış Windows bilgisayarlarında SmartScreen uyarılarını kaldırmaz (test ekibi açık `.cer` dosyasını elle güvenilen köke eklemediği sürece güvenilir sayılmaz).
+- Gerçek dağıtıma geçerken kod değişikliği gerekmez: ticari OV/EV sertifikası için `NG_SIGN_THUMBPRINT` veya `NG_SIGN_PFX_PATH` + `NG_SIGN_PFX_PASSWORD` (zaman damgası için `NG_SIGN_TIMESTAMP_URL=http://timestamp.digicert.com`), Microsoft Trusted Signing / bulut HSM aracı için `NG_SIGN_COMMAND` (`%1` dosya yer tutucusuyla) ortam değişkenlerini vermeniz yeterlidir.
+- `.github/workflows/windows.yml`, `NG_SIGN_PFX_BASE64` ve `NG_SIGN_PFX_PASSWORD` secret'ları tanımlandığında release çıktılarını otomatik imzalayıp doğrular; tanımlı değilse adımı temiz şekilde atlar.
+- `.pfx`, `.p12`, `.cer`, `.crt`, `.spc` ve `.pvk` dosyaları `.gitignore` ile korunur; sertifika veya özel anahtarları asla Git'e eklemeyin.
+
 ## Lisans
 
 [Apache-2.0](LICENSE-APACHE) çekirdek kütüphaneleri ve CLI için geçerlidir. Masaüstü, sunucu ve Seed için [FSL-1.1-ALv2](LICENSE-FSL.md) geçerlidir.
