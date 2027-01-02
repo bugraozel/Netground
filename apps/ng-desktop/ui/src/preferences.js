@@ -131,6 +131,12 @@ export function validateShortcut(action, rawCombo, currentShortcuts) {
   if (RESERVED_SHORTCUTS.some(r => r.toLowerCase() === normalized.toLowerCase())) {
     return { ok: false, reason: "reserved" };
   }
+  const parts = normalized.split("+");
+  const key = parts.at(-1);
+  const isFunctionKey = /^F(?:[1-9]|1[0-2])$/i.test(key);
+  if (!isFunctionKey && parts.length < 2) {
+    return { ok: false, reason: "invalid" };
+  }
   for (const [otherAction, otherCombo] of Object.entries(currentShortcuts || {})) {
     if (otherAction !== action && otherCombo.toLowerCase() === normalized.toLowerCase()) {
       return { ok: false, reason: "duplicate" };

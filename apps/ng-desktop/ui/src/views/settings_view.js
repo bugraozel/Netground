@@ -150,8 +150,12 @@ export function renderSettingsView(container, state, actions) {
       if (state.identity) {
         content.append(profileEditor(state, actions));
         if (repo) {
-          const avCard = node("div", "", "card avatar-card stack");
-          avCard.append(node("h2", t("Profil görseli (Avatar)")));
+          const avCard = node("div", "", "card avatar-card");
+          const avHead = node("div", "", "card-header");
+          const avTitle = node("h2", "", "card-title");
+          avTitle.append(createIcon("user", { size: 16 }), node("span", t("Profil görseli (Avatar)")));
+          avHead.append(avTitle);
+          const avBody = node("div", "", "card-body stack");
           const selfAvatar = state.memberAvatars?.find(a => a.user_pubkey_hash === self?.user_pubkey_hash)?.data_url || null;
           const selfPerson = identity(self || { is_self: true }, state);
           const avPreview = node("div", "", "row-wrap");
@@ -203,7 +207,8 @@ export function renderSettingsView(container, state, actions) {
             }
           });
           avBtns.append(uploadBtn, clearBtn);
-          avCard.append(avPreview, avLabel, avRow, avBtns, avStatus);
+          avBody.append(avPreview, avLabel, avRow, avBtns, avStatus);
+          avCard.append(avHead, avBody);
           content.append(avCard);
         }
       } else content.append(button(t("Profil oluştur"), "user", actions.onBack));
@@ -235,9 +240,13 @@ export function renderSettingsView(container, state, actions) {
         node("p", t("Dosya ve bağlantı ayrıntılarını varsayılan olarak açık tutar."), "text-secondary"));
       {
         const userHash = state.identity?.pubkey_hash || "local";
-        const prefsCard = node("div", "", "card prefs-card stack");
-        prefsCard.append(node("h2", t("Bildirimler ve kısayollar")));
-        prefsCard.append(node("p", t("Bu ayarlar yalnızca bu cihazda saklanır."), "text-xs text-muted"));
+        const prefsCard = node("div", "", "card prefs-card");
+        const prefsHead = node("div", "", "card-header");
+        const prefsTitle = node("h2", "", "card-title");
+        prefsTitle.append(createIcon("settings", { size: 16 }), node("span", t("Bildirimler ve kısayollar")));
+        prefsHead.append(prefsTitle);
+        const prefsBody = node("div", "", "card-body stack");
+        prefsBody.append(node("p", t("Bu ayarlar yalnızca bu cihazda saklanır."), "text-xs text-muted"));
 
         const soundLabel = node("label", "", "technical-preference");
         const soundCb = document.createElement("input");
@@ -246,7 +255,7 @@ export function renderSettingsView(container, state, actions) {
         soundCb.checked = getSoundEnabled(userHash);
         soundCb.addEventListener("change", () => actions.onSetSoundEnabled?.(soundCb.checked));
         soundLabel.append(soundCb, t("Yerel bildirim sesi"));
-        prefsCard.append(soundLabel);
+        prefsBody.append(soundLabel);
 
         if (repo && state.activeChannel) {
           const ruleLabel = node("label", t("Aktif kanal bildirim kuralı"));
@@ -266,7 +275,7 @@ export function renderSettingsView(container, state, actions) {
           ruleSelect.addEventListener("change", () =>
             actions.onSetChannelNotificationRule?.(repo.repo_id, state.activeChannel, ruleSelect.value),
           );
-          prefsCard.append(ruleLabel, ruleSelect);
+          prefsBody.append(ruleLabel, ruleSelect);
         }
 
         const shortcuts = getShortcuts(userHash);
@@ -300,9 +309,10 @@ export function renderSettingsView(container, state, actions) {
           }, "btn btn-sm");
           saveBtn.dataset.saveShortcut = actionKey;
           row.append(lbl, input, saveBtn);
-          prefsCard.append(row);
+          prefsBody.append(row);
         }
-        prefsCard.append(scStatus);
+        prefsBody.append(scStatus);
+        prefsCard.append(prefsHead, prefsBody);
         content.append(prefsCard);
       }
       break;

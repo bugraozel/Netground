@@ -2278,8 +2278,79 @@
   box-shadow: inset 3px 0 var(--accent-blue-border);
   color: var(--text-primary);
 }
+.card:not(:has(> .card-header, > .card-body, > .commit-list)) {
+  padding: var(--space-4);
+}
+details.card > summary.card-header {
+  cursor: pointer;
+  list-style: none;
+}
+details.card > summary.card-header::-webkit-details-marker {
+  display: none;
+}
+details.card > summary.card-header::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-right: 1.5px solid var(--text-muted);
+  border-bottom: 1.5px solid var(--text-muted);
+  transform: rotate(-45deg);
+  transition: transform var(--transition-fast);
+  margin-right: 2px;
+}
+details.card[open] > summary.card-header::after {
+  transform: rotate(45deg);
+}
+details.card:not([open]) > .card-header {
+  border-bottom: none;
+}
+details.card:not([open]) > .card-body {
+  display: none;
+}
+details.mcp-permissions > summary {
+  cursor: pointer;
+  font-weight: 550;
+  padding: var(--space-1) 0;
+}
+details.mcp-permissions[open] > .card {
+  margin-top: var(--space-2);
+}
+details.onboarding-step > summary {
+  cursor: pointer;
+  font-weight: 550;
+}
+details.onboarding-step[open] > form {
+  margin-top: var(--space-3);
+}
+.onboarding-footer {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.data-table th {
+  white-space: nowrap;
+}
 .invite-grants-card th {
   white-space: nowrap;
+}
+.invite-grants-card .mono {
+  white-space: nowrap;
+}
+.invite-audit-details {
+  padding-top: var(--space-1);
+}
+.invite-audit-details > summary {
+  cursor: pointer;
+  font-weight: 550;
+  padding: 4px 0;
+}
+.invite-audit-details > .stack-xs {
+  margin-top: var(--space-2);
+}
+.invite-audit-details .kv-row {
+  flex-wrap: wrap;
 }
 .private-member-list {
   display: flex;
@@ -2363,13 +2434,24 @@
 }
 .avatar-card,
 .prefs-card {
-  margin-top: 12px;
+  margin-top: 4px;
 }
 .shortcut-row {
   display: grid;
-  grid-template-columns: minmax(140px, 1fr) minmax(110px, 150px) auto;
+  grid-template-columns: minmax(0, 1fr) minmax(110px, 160px) auto;
   gap: 8px;
   align-items: center;
+}
+.shortcut-row > * {
+  min-width: 0;
+}
+@media (max-width: 680px) {
+  .shortcut-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .shortcut-row > label {
+    grid-column: 1 / -1;
+  }
 }
 .member-activity {
   margin: 0;

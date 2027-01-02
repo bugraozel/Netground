@@ -1100,15 +1100,21 @@ function renderOnboardingView(container, state) {
       document.getElementById("recovery-kit-heading")?.focus();
     });
     recovery.append(note, button);
-    card.append(recovery, buildProjectPicker(state, actions, { onServer: openServerProjectModal }));
+    const pickerStep = document.createElement("div");
+    pickerStep.className = "onboarding-step stack";
+    pickerStep.appendChild(buildProjectPicker(state, actions, { onServer: openServerProjectModal }));
+    card.append(recovery, pickerStep);
   }
 
+  const restoreStep = document.createElement("div");
+  restoreStep.className = "onboarding-step onboarding-footer";
   const restore = document.createElement("button");
   restore.type = "button";
   restore.className = "btn";
   restore.textContent = t("Yedekten proje aç");
   restore.addEventListener("click", () => actions.onNavigateMode("vault"));
-  card.appendChild(restore);
+  restoreStep.appendChild(restore);
+  card.appendChild(restoreStep);
   wrap.appendChild(card);
   container.replaceChildren(wrap);
 }

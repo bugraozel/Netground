@@ -472,6 +472,181 @@ const server = http.createServer(async (req, res) => {
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     const url = 'http://127.0.0.1:' + server.address().port;
+    if (process.env.NG_TEST_FRAMING === '1') {
+      const checkFraming = async (label, { minInset = 4 } = {}) => {
+        await page.waitForTimeout(80);
+        const issues = await page.evaluate(({ minInset }) => {
+          const out = [];
+          const visible = el => {
+            const st = getComputedStyle(el);
+            if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 1 && r.height > 1;
+          };
+          const desc = el => {
+            const cls = typeof el.className === 'string' ? el.className.trim().split(/\s+/).slice(0, 3).join('.') : '';
+            return `${el.tagName.toLowerCase()}${cls ? '.' + cls : ''}`;
+          };
+          const structural = new Set([
+            'card-header', 'card-body', 'commit-list',
+            'modal-header', 'modal-body', 'modal-footer',
+            'onboarding-hero', 'onboarding-step',
+            'zt-popover-header', 'zt-popover-body', 'zt-popover-footer',
+            'palette-input-row', 'palette-results', 'palette-footer',
+            'profile-editor',
+          ]);
+          const boxes = document.querySelectorAll(
+            '.card, .modal-dialog, .onboarding-card, .work-card, .chat-attachment-card, .chat-commit-card, .chat-review-card, .chat-composer, .member-row, .settings-mode-card, .approval-action-card, .zt-popover, .ai-context-preview, .ai-reply-box, .private-member-list, .audit-table-wrap, .status-banner'
+          );
+          for (const box of boxes) {
+            if (!visible(box)) continue;
+            if (box.tagName === 'DETAILS' && !box.open) {
+              const body = box.querySelector(':scope > .card-body');
+              if (body && visible(body)) out.push({ kind: 'CLOSED_DETAILS_BODY_VISIBLE', box: desc(box) });
+              continue;
+            }
+            const st = getComputedStyle(box);
+            const r = box.getBoundingClientRect();
+            const bl = parseFloat(st.borderLeftWidth) || 0;
+            const br = parseFloat(st.borderRightWidth) || 0;
+            const bt = parseFloat(st.borderTopWidth) || 0;
+            const bb = parseFloat(st.borderBottomWidth) || 0;
+            const innerL = r.left + bl;
+            const innerR = r.right - br;
+            const innerT = r.top + bt;
+            const innerB = r.bottom - bb;
+            const isTableWrap = box.classList.contains('audit-table-wrap');
+            for (const ch of box.children) {
+              if (!visible(ch)) continue;
+              const cr = ch.getBoundingClientRect();
+              if (!isTableWrap && (cr.left < innerL - 1 || cr.right > innerR + 1 || cr.top < innerT - 1 || cr.bottom > innerB + 1)) {
+                out.push({ kind: 'OVERFLOW_PARENT', box: desc(box), child: desc(ch), dl: Math.round(cr.left - innerL), dr: Math.round(innerR - cr.right), dt: Math.round(cr.top - innerT), db: Math.round(innerB - cr.bottom) });
+                continue;
+              }
+              if (isTableWrap || [...ch.classList].some(c => structural.has(c))) continue;
+              const dl = Math.round(cr.left - innerL);
+              const dr = Math.round(innerR - cr.right);
+              const dt = Math.round(cr.top - innerT);
+              const db = Math.round(innerB - cr.bottom);
+              if (dl < minInset || dr < minInset || dt < minInset || db < minInset) {
+                out.push({ kind: 'FLUSH_TO_BORDER', box: desc(box), child: desc(ch), gaps: { l: dl, r: dr, t: dt, b: db } });
+              }
+            }
+            if (box.scrollWidth > box.clientWidth + 2 && st.overflowX !== 'auto' && st.overflowX !== 'scroll') {
+              out.push({ kind: 'CLIPPED_X', box: desc(box), sw: box.scrollWidth, cw: box.clientWidth });
+            }
+          }
+          if (document.documentElement.scrollWidth > document.documentElement.clientWidth + 1) {
+            out.push({ kind: 'DOC_OVERFLOW_X', sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth });
+          }
+          return out;
+        }, { minInset });
+        assert.deepEqual(issues, [], `Framing issues on ${label}: ${JSON.stringify(issues)}`);
+      };
+      const shotDir = process.env.NG_FRAMING_SHOTS || '';
+      const maybeShot = async name => {
+        if (shotDir) await page.screenshot({ path: path.join(shotDir, `${name}.png`), fullPage: false });
+      };
+      const checkCardPadding = async selector => {
+        const res = await page.locator(selector).evaluate(card => {
+          const head = card.querySelector(':scope > .card-header');
+          const body = card.querySelector(':scope > .card-body');
+          const cr = card.getBoundingClientRect();
+          const st = getComputedStyle(card);
+          const br = body.getBoundingClientRect();
+          const bst = getComputedStyle(body);
+          const innerL = cr.left + (parseFloat(st.borderLeftWidth) || 0);
+          const innerR = cr.right - (parseFloat(st.borderRightWidth) || 0);
+          const child = body.firstElementChild?.getBoundingClientRect();
+          return {
+            hasHead: Boolean(head),
+            hasBody: Boolean(body),
+            padL: parseFloat(bst.paddingLeft) || 0,
+            padR: parseFloat(bst.paddingRight) || 0,
+            childGapL: child ? Math.round(child.left - innerL) : -1,
+            childGapR: child ? Math.round(innerR - child.right) : -1,
+            bodyW: Math.round(br.width),
+          };
+        });
+        assert(res.hasHead && res.hasBody, `${selector} must use .card-header and .card-body`);
+        assert(res.padL >= 12 && res.padR >= 12, `${selector} body padding too small: ${JSON.stringify(res)}`);
+        assert(res.childGapL >= 12 && res.childGapR >= 12, `${selector} child too close to border: ${JSON.stringify(res)}`);
+      };
+
+      for (const [w, h] of [[800, 600], [1040, 680]]) {
+        await page.setViewportSize({ width: w, height: h });
+        await page.goto(url + '/?first');
+        await page.locator('.onboarding-card').waitFor();
+        await checkFraming(`onboarding@${w}x${h}`);
+        if (w === 1040) await maybeShot('framing-onboarding-light');
+
+        await page.goto(url + '/?empty');
+        await page.locator('.onboarding-card').waitFor();
+        await checkFraming(`noproject@${w}x${h}`);
+        if (w === 1040) await maybeShot('framing-noproject-light');
+
+        await page.goto(url + '/#prefs');
+        await page.locator('.chat-composer textarea').waitFor();
+        await checkFraming(`chat@${w}x${h}`);
+
+        await page.getByRole('button', { name: 'Ayarlar', exact: true }).click();
+        await page.locator('.preferences').waitFor();
+
+        for (const theme of ['light', 'dark']) {
+          await page.locator('button[data-category="appearance"]').click();
+          await page.locator(`.theme-option[data-choice="${theme}"]`).click();
+          await checkFraming(`appearance:${theme}@${w}x${h}`);
+          await checkCardPadding('.prefs-card');
+          if (w === 1040) {
+            await page.locator('.prefs-card').scrollIntoViewIfNeeded();
+            await maybeShot(`framing-appearance-${theme}`);
+          }
+          if (w === 1040 && theme === 'light') {
+            const scInput = page.locator('#shortcut-focus_composer');
+            await scInput.fill('Ctrlk');
+            await page.locator('[data-save-shortcut="focus_composer"]').click();
+            await page.locator('#shortcut-status').getByText('Geçersiz kısayol bileşimi.').waitFor();
+            await scInput.fill('Ctrl+K');
+            await page.locator('[data-save-shortcut="focus_composer"]').click();
+            await page.locator('#shortcut-status').getByText(/sistem tarafından ayrılmıştır/).waitFor();
+            await scInput.fill('Alt+M');
+            await page.locator('[data-save-shortcut="focus_composer"]').click();
+            await page.locator('#shortcut-status').getByText(/Alt\+M/).waitFor();
+          }
+
+          await page.locator('button[data-category="profile"]').click();
+          await checkFraming(`profile:${theme}@${w}x${h}`);
+          await checkCardPadding('.avatar-card');
+          if (w === 1040 && theme === 'light') {
+            await page.locator('.avatar-card').scrollIntoViewIfNeeded();
+            await maybeShot('framing-profile-light');
+          }
+
+          await page.locator('button[data-category="mcp"]').click();
+          await checkFraming(`mcp-closed:${theme}@${w}x${h}`);
+          await page.locator('details.card > summary').first().click();
+          await checkFraming(`mcp-open:${theme}@${w}x${h}`);
+          if (w === 1040 && theme === 'light') await maybeShot('framing-mcp-light');
+          await page.locator('details.card > summary').first().click();
+
+          await page.locator('button[data-category="people"]').click();
+          await checkFraming(`people:${theme}@${w}x${h}`);
+
+          await page.locator('button[data-category="security"]').click();
+          await page.locator('.advanced-security > summary').first().click();
+          await checkFraming(`security:${theme}@${w}x${h}`);
+
+          await page.locator('button[data-category="vault"]').click();
+          await checkFraming(`vault:${theme}@${w}x${h}`);
+
+          await page.locator('button[data-category="p2p"]').click();
+          await checkFraming(`p2p:${theme}@${w}x${h}`);
+        }
+      }
+      assert.deepEqual(errors, []);
+      console.log('PASS app-wide framing checks (800x600 & 1040x680, light & dark, shortcut validation)');
+      return;
+    }
     if(process.env.NG_TEST_PREFS_AVATAR==='1'){
       await page.setViewportSize({width:1024,height:680});
       await page.goto(url+'/#prefs');
